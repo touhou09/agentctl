@@ -4,6 +4,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 # macOS has no timeout command. On timeout or interruption, stop the whole process group.
+# The pre-push hook has a copy of this supervisor and passes --limited, so only one runs.
 limit=600
 if [ "${1-}" != --limited ]; then
   exec perl -e '

@@ -12,6 +12,28 @@ trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 # A shared target directory could reuse results from another checkout.
 export CARGO_TARGET_DIR="$work/target"
+# The commit's script can predate these protections, so the hook applies them itself.
+export RUSTUP_AUTO_INSTALL=0
+limit=600
+supervise() {
+  perl -e '
+    my $limit = shift;
+    defined(my $pid = fork) or die "fork: $!";
+    if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    setpgrp($pid, $pid);
+    sub stop {
+      my ($code, $why) = @_;
+      print STDERR "local CI: $why\n";
+      kill "TERM", -$pid; sleep 1; kill "KILL", -$pid;
+      exit $code;
+    }
+    $SIG{ALRM} = sub { stop(124, "stopped after $limit seconds") };
+    $SIG{$_} = sub { stop(130, "interrupted") } for qw(INT TERM HUP);
+    alarm $limit;
+    waitpid $pid, 0;
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+  ' "$@"
+}
 
 seen=
 while read -r _ oid ref _; do
@@ -34,6 +56,11 @@ while read -r _ oid ref _; do
       echo "local CI: $commit ($ref) removed scripts/ci.sh; push refused" >&2
       exit 1
     fi
+    if [ "$(git -C "$repo" rev-parse --is-shallow-repository)" != false ]; then
+      echo "local CI: $commit ($ref) has no scripts/ci.sh, and this shallow clone cannot show" >&2
+      echo "whether it was removed; push refused. Run: git fetch --unshallow" >&2
+      exit 1
+    fi
     mkdir -p "$tree/scripts"
     git -C "$repo" show refs/remotes/origin/main:scripts/ci.sh > "$tree/scripts/ci.sh" || {
       echo "local CI: $commit ($ref) and origin/main have no scripts/ci.sh; push refused" >&2
@@ -42,7 +69,7 @@ while read -r _ oid ref _; do
     chmod 755 "$tree/scripts/ci.sh"
     echo "local CI: $commit predates scripts/ci.sh; using the one from origin/main" >&2
   fi
-  (cd "$tree" && scripts/ci.sh) < /dev/null >&2 || {
+  (cd "$tree" && supervise "$limit" scripts/ci.sh --limited) < /dev/null >&2 || {
     echo "local CI: failed for $commit ($ref); push refused" >&2
     exit 1
   }
