@@ -588,3 +588,54 @@ pub fn holds(workflow: &Workflow) -> Vec<Hold> {
 pub fn missing(item: Prerequisite) -> Vec<Hold> {
     vec![Hold::Prerequisite(item)]
 }
+
+/// An assigned operator or worker without any extra authority.
+pub fn operator(workflows: &[&str]) -> Principal {
+    Principal {
+        name: "worker".into(),
+        project_id: "demo-project".into(),
+        caller: Caller::Operator {
+            may_admit: false,
+            workflows: paths(workflows),
+        },
+    }
+}
+
+impl World {
+    /// `principal` names the reviewer who raised the finding and tries to withdraw it.
+    pub fn withdraw_as(&mut self, principal: &Principal, finding: &str) -> bool {
+        let owner = self.owner.clone();
+        let workflow = finding.split('/').next().unwrap();
+        let stored = self.store.load(&owner, workflow).unwrap();
+        let reviewer = stored.ledger.findings[finding].reviewer.clone();
+        let at = Some(self.now());
+        let store = &mut self.store;
+        store
+            .withdraw(principal, finding, &reviewer, "a reason", at)
+            .is_ok()
+    }
+}
+
+/// A small generator, so that a seed always gives the same sequence.
+pub struct Random(u64);
+
+impl Random {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    pub fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 8) % limit
+    }
+
+    pub fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+
+    pub fn pick<'a, T>(&mut self, values: &'a [T]) -> &'a T {
+        &values[self.below(values.len() as u64) as usize]
+    }
+}

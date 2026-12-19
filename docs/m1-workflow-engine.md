@@ -42,6 +42,29 @@ Observation                      pure, no IO, no clock
 | What if another open workflow has the PR? | Rule 4 does not run. Hold `conflict` opens, and it clears when the other workflow has ended. |
 | What happens to a planned effect that is no longer needed? | It gets the state `dropped` and stays in the table |
 
+## Invariants
+
+These statements come from the [architecture](m0-architecture.md). They hold for every order, repetition and combination of facts, and not only for the acceptance cases. Write the test for an invariant before the code that keeps it.
+
+| ID | Invariant |
+| --- | --- |
+| I1 | A merge is accepted only if an approval came before it and no fact that voids this approval has a date up to the merge. The order in which the facts arrive does not matter, also after the delivery. A fact without a provable date counts as earlier. |
+| I2 | When a source corrects a fact, every conclusion from the old value loses its effect: the round, the Gate, the approval and the accepted delivery. A correction never creates an approval and never ends a finding. |
+| I3 | A blocking finding from a verdict that counted is stored, also if the round never completes |
+| I4 | Only the authenticated reviewer who raised a finding can withdraw it. Knowing the name of the reviewer is not enough. |
+| I5 | If several jobs report for one check, the worst report counts |
+| I6 | Every input of the review decision is part of the binding or of the evidence digest. A changed input therefore voids the Gate and the approval. |
+| I7 | An effect that can be claimed belongs to the current binding, and it is inside the current scope and limits |
+| I8 | A PR has at most one workflow that has not ended, however the workflow got the PR |
+| I9 | The same key with another payload is a conflict, also for a merge. A Gate choice that the Gate does not offer is not its decision. |
+| I10 | Facts that wait for the merge state are applied in the order in which their source gave them |
+| I11 | A ticket write needs its own authority |
+| I12 | A workflow starts at most one supplement, also if that attempt fails |
+| I13 | Each answer is stored exactly once for its workflow, round, recheck and slot |
+| I14 | The Gate contains the verdict of every slot and the digest of the review outcome |
+| I15 | A receipt or a verdict counts only for the request that it answers |
+| I16 | A value without a version that changes back is a new fact |
+
 ## Scenario and test map
 
 Each test asserts the expected state or the rules that ran. `tests/workflow/traceability.rs` compares this map with the architecture and with the test sources. It fails if a case, rule or hold has no row, or if a named test does not exist.

@@ -5,6 +5,8 @@
 
 mod cases;
 mod findings;
+mod invariants;
+mod properties;
 mod rules;
 mod storage;
 mod support;

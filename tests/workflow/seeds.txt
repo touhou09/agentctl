@@ -1,0 +1,7 @@
+# Seeds that found a defect, one per line: the name of the property and the seed.
+# They run before the generated seeds. Add the line that a failed property prints.
+merge-order 22
+review-level 8
+review-round 4
+source-order 13
+state-machine 10
