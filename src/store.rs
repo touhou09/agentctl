@@ -196,8 +196,7 @@ impl Store {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Observe, workflow_id)?;
         permit_facts(principal, &before, observation)?;
-        let decision = engine::decide(&before, observation);
-        commit(&tx, &before, &decision)?;
+        let decision = commit(&tx, &before, engine::decide(&before, observation))?;
         tx.commit()?;
         Ok(decision)
     }
@@ -212,8 +211,7 @@ impl Store {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
         permit_facts(principal, &before, observation)?;
-        let decision = engine::decide(&before, observation);
-        commit(&tx, &before, &decision)?;
+        let decision = commit(&tx, &before, engine::decide(&before, observation))?;
         let workflow = decision.workflow;
         let project = &workflow.admission.project_id;
         let writes_tickets = principal.may(Capability::WriteTicket, project, Some(workflow_id));
@@ -230,7 +228,7 @@ impl Store {
                 continue;
             }
             let next = engine::claim(&workflow, effect.sequence, merge_known);
-            commit(&tx, &workflow, &next)?;
+            let next = commit(&tx, &workflow, next)?;
             if readable {
                 for scope in &effect.scopes {
                     tx.execute(
@@ -262,7 +260,7 @@ impl Store {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
         let decision = engine::settle_effect(&before, sequence, result)?;
-        commit(&tx, &before, &decision)?;
+        let decision = commit(&tx, &before, decision)?;
         tx.commit()?;
         Ok(decision)
     }
@@ -271,8 +269,7 @@ impl Store {
     pub fn recover(&mut self, principal: &Principal, workflow_id: &str) -> Result<Workflow> {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
-        let decision = engine::recover(&before);
-        commit(&tx, &before, &decision)?;
+        let decision = commit(&tx, &before, engine::recover(&before))?;
         tx.commit()?;
         Ok(decision.workflow)
     }
@@ -494,12 +491,16 @@ fn load_findings(
 // Writing
 
 /// Saves a decision and tells the other open candidates about changed findings and PRs.
-fn commit(tx: &Transaction<'_>, before: &Workflow, decision: &Decision) -> Result<()> {
-    let after = &decision.workflow;
-    save(tx, before, after)?;
-    let repository = after.admission.repository_key();
-    let id = Some(after.admission.workflow_id.as_str());
-    notify(tx, &repository, id, &decision.moves)
+fn commit(tx: &Transaction<'_>, before: &Workflow, mut decision: Decision) -> Result<Decision> {
+    save(tx, before, &decision.workflow)?;
+    if !decision.moves.is_empty() {
+        let repository = before.admission.repository_key();
+        let id = &before.admission.workflow_id;
+        notify(tx, &repository, Some(id), &decision.moves)?;
+        // What the others did can change the inputs of this workflow in turn.
+        decision.workflow = load(tx, id)?;
+    }
+    Ok(decision)
 }
 
 /// Computes the decision inputs of every other open candidate again. Each one gets the date of
@@ -510,9 +511,6 @@ fn notify(
     except: Option<&str>,
     moves: &[Move],
 ) -> Result<()> {
-    if moves.is_empty() {
-        return Ok(());
-    }
     let mut statement = tx.prepare(
         "SELECT workflow_id FROM workflows
          WHERE repository = ?1 AND phase NOT IN ('Completed', 'Cancelled') ORDER BY workflow_id",
@@ -550,7 +548,7 @@ fn notify(
             merge: MergeRead::Unknown,
         };
         let next = engine::decide(&workflow, &observation);
-        commit(tx, &workflow, &next)?;
+        commit(tx, &workflow, next)?;
     }
     Ok(())
 }

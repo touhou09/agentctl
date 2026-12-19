@@ -116,7 +116,7 @@ Round 1 had two independent reviewers. F1–F15 and P1-1 to P3-2 are their findi
 
 ### Findings of review round 2
 
-N1–N9 are the findings of the first reviewer, and C1–C7 are those of the second one. Commits with tests only come before the fixes. Every test of this table except the ones marked as a guard failed on the reviewed revision.
+N1–N9 are the findings of the first reviewer, and C1–C7 are those of the second one. Commits with tests only come before the fixes. Every test of the rows N1–C7 except the ones marked as a guard failed on the reviewed revision.
 
 | Finding | Cause | Tests |
 | --- | --- | --- |
@@ -136,6 +136,7 @@ N1–N9 are the findings of the first reviewer, and C1–C7 are those of the sec
 | C6 | The decision on a false merge stayed open | `i09_a_corrected_merge_leaves_one_open_decision` |
 | C7 | `scripts/ci.sh` gave the options of a single seed run to the tests | `the_entry_point_ignores_the_options_of_a_single_seed_run` in `tests/ci_environment.rs` |
 | Found by the new generated tests | A round that a correction ended kept hold `review_inconclusive` | `i02_a_round_that_a_correction_ends_leaves_no_open_question` |
+| Found while the fixes were checked | A change that came back through another PR was not in the value that the Store returned | `i06_a_change_that_comes_back_through_another_pr_is_stored_once`, and the test helpers compare each returned value with the stored one |
 
 Two generated tests of round 1 were weaker than their first version. One asked the pure engine for a claim instead of the Store, and it asks the Store again now, on a copy of the database. The other one accepts an old open Gate while the merge state cannot be read. This is correct, because the new fact waits and no effect can start.
 
