@@ -2,15 +2,55 @@
 
 ## Checks
 
-Use a scoped worktree branch, check local/native ownership before edits, and write acceptance tests before implementing new behavior. Run the repository checks at the intended review revision. The GitHub Actions Rust job runs the format, lint and test commands.
+Use a scoped worktree branch, check local/native ownership before edits, and write acceptance tests before implementing new behavior. Run the repository checks at the intended review revision. All checks run locally. There is no hosted CI job.
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features --locked -- -D warnings
-cargo test --all-targets --all-features --locked
-cargo build --locked
-git diff --check
+scripts/ci.sh
 ```
+
+It stops at the first failure and exits nonzero. It prints the revision it checked and says when the checkout has uncommitted changes. It runs these checks:
+
+```sh
+git diff --check "$(git hash-object -t tree /dev/null)"
+cargo +stable fmt --all -- --check
+cargo +stable clippy --all-targets --all-features --locked -- -D warnings
+cargo +stable test --all-targets --all-features --locked
+cargo +stable build --locked
+cargo +stable run --quiet --locked -- mcp --stdio --fixture < examples/mcp-session.jsonl
+```
+
+The `stable` toolchain needs the `rustfmt` and `clippy` components. The script never installs or updates a toolchain. Run `rustup update stable` to move to a newer stable release.
+
+### Automatic checks on push
+
+Install the pre-push hook once per clone. It applies to every worktree of that clone.
+
+```sh
+scripts/install-hook.sh
+```
+
+The installer writes only `pre-push` in the clone's own hook directory. It changes no Git configuration. It stops without a change if another `pre-push` hook exists, if the installed copy is not executable, or if `core.hooksPath` is set. The hook is a copy, so after a change to `scripts/pre-push`, remove the installed copy and install again.
+
+On each push, the hook makes a temporary clean clone of every pushed commit and runs that commit's own `scripts/ci.sh` there. Uncommitted changes in your checkout do not affect the result. Ref deletions run no checks. A failed check refuses the whole push.
+
+A branch from before the adoption of `scripts/ci.sh` has no such file in its history. The hook checks such a commit with the script from `origin/main` and says so. It refuses the push if `origin/main` has no script either, so fetch first. If the history contains the script but the commit does not, the commit removed it, and the hook refuses the push. A shallow clone cannot show the difference, so the hook refuses a commit without the script there. Run `git fetch --unshallow` first.
+
+Limits:
+
+- The checks run code from the pushed commit with your user's permissions. Do not run `scripts/ci.sh` on, or push, an external contribution that you have not read and do not trust. Nothing runs automatically for an external pull request.
+- `git push --no-verify` skips the hook, and a merge on GitHub does not run it. The hook is not server-side enforcement. After a merge, run `scripts/ci.sh` on the updated `main`.
+- The checks cover only the platform of the local machine. The retired hosted job ran on Linux.
+- Each run of `scripts/ci.sh` stops after 10 minutes and fails. The limit applies to each pushed commit, not to the whole push. It needs `perl`, which macOS includes. The hook applies the time limit and the ban on toolchain installation itself, so they also cover a commit whose script has neither.
+
+To remove the hook, delete the installed copy:
+
+```sh
+rm "$(git rev-parse --git-common-dir)/hooks/pre-push"
+```
+
+To restore hosted CI, revert the commit that removed `.github/workflows/ci.yml` and enable the workflow in the GitHub Actions settings.
+
+### Protocol smoke
 
 Run the direct protocol smoke from the checkout after building.
 
@@ -37,6 +77,7 @@ Unless a row names another file, its checks run the built `agentctl` binary as a
 | Inbound protocol framing limit | Frame with exactly 16 KiB accepted. Oversized or unterminated input produces one error, connection closes and exits nonzero. Retain a long valid ID when the outbound result exceeds the inbound bound. | `stdio_enforces_size_and_delimiter`, `inbound_frame_limit_preserves_long_response_correlation_ids` |
 | Opt-in boundary | Incomplete MCP flags, paths and unsupported CLI verbs produce nonzero exit with structured error | `cli_requires_explicit_fixture_scope_and_rejects_untrusted_arguments` |
 | Reproducible example | Send the checked-in synthetic request file to executable and verify response IDs, list, status, preview and denied calls | `documented_session_is_reproducible` |
+| Local CI | `scripts/ci.sh` runs every check and fails if one fails. The hook tests the exact pushed commit, skips deletions and refuses the push on failure. The installer preserves existing hooks and configuration. These checks run the scripts with a stub `cargo` or a stub check in temporary repositories. | `tests/local_ci.rs`: all tests |
 
 Record the exact revision, relevant commands, actual results and limitations. A fixture result proves the fixture contract. Live system acceptance requires an authorized test of the intended native identity, source data and environment. Any later change to the relevant code, tests, environment or acceptance invalidates affected evidence.
 
@@ -44,4 +85,4 @@ Record the exact revision, relevant commands, actual results and limitations. A 
 
 Screen staged changes, commit message and PR text against the locally maintained internal-name denylist and manually inspect for private paths, identities, endpoints, tickets, logs and credentials. Check the public Git identity and respect applicable signing requirements. Use only generic, synthetic examples in this repository.
 
-Have the required independent reviewers inspect the exact repository/PR, target/base SHA, head SHA, requirements, security boundary and applicable checks. Record each reviewer's binding, settlement, findings, disposition and limits. Aggregate a round as passing only after all required reviewers have settled with applicable passing verdicts. Reevaluate checks, review applicability and owner decision after a newer result of a required check, and after changes to the PR target/base, head, acceptance, required evidence or relevant policy. A revoked Gate requires an actual fresh owner decision. When only the base, PR identity, evidence set or policy moved, every reviewer may confirm the new binding as a recheck of the same round. A changed patch, acceptance or reviewer set needs a full round. Limit full review rounds to three, then record follow-up and obtain the applicable owner decision. Missing independent evidence is inconclusive. After opening a PR, observe the applicable CI and reviews, address actionable findings and report pending items. The owner merges after the required checks and decision.
+Have the required independent reviewers inspect the exact repository/PR, target/base SHA, head SHA, requirements, security boundary and applicable checks. Record each reviewer's binding, settlement, findings, disposition and limits. Aggregate a round as passing only after all required reviewers have settled with applicable passing verdicts. Reevaluate checks, review applicability and owner decision after a newer result of a required check, and after changes to the PR target/base, head, acceptance, required evidence or relevant policy. A revoked Gate requires an actual fresh owner decision. When only the base, PR identity, evidence set or policy moved, every reviewer may confirm the new binding as a recheck of the same round. A changed patch, acceptance or reviewer set needs a full round. Limit full review rounds to three, then record follow-up and obtain the applicable owner decision. Missing independent evidence is inconclusive. After opening a PR, record the local CI result for the exact head, observe the reviews, address actionable findings and report pending items. The owner merges after the required checks and decision.

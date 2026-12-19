@@ -27,7 +27,7 @@ target/debug/agentctl fixture preview-request demo-project DEMO-1 sample-request
 
 ```sh
 target/debug/agentctl mcp --stdio --fixture < examples/mcp-session.jsonl
-cargo test --all-targets --all-features --locked
+scripts/ci.sh
 ```
 
 예제는 응답 여섯 개를 출력합니다. 마지막 두 응답은 일부러 거부되는 요청입니다. 하나는 없는 승인 도구를 호출하고, 다른 하나는 허용하지 않는 명령 인자를 보냅니다. 입력이 끝나면 프로세스도 끝납니다.
