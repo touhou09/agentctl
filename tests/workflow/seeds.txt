@@ -2,11 +2,16 @@
 # They run before the generated seeds. Add the line that a failed property prints.
 merge-order 22
 merge-others 1
+merge-others 1233
 review-level 8
 review-round 4
 source-order 13
 stale-attempt 2
+stale-attempt 2743
 state-machine 10
 state-machine 540
 state-machine 3307
 verdict-order 1
+verdict-order 5
+verdict-order 8
+verdict-order 628

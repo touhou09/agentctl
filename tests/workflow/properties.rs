@@ -963,6 +963,10 @@ fn a_verdict_counts_the_same_in_every_order_of_receipts_and_corrections() {
             }
             let claimed = world.claim(W);
             complete &= claimed.is_some();
+            // If the other slot blocks, the round is closed and needs no second reviewer.
+            let reviews =
+                |effect: &Effect| matches!(effect.intent, Intent::DispatchReviewer { .. });
+            let claimed = claimed.filter(reviews);
             let mut late = Vec::new();
             if random.one_in(2) {
                 let class = format!("late-{slot}");
@@ -971,6 +975,10 @@ fn a_verdict_counts_the_same_in_every_order_of_receipts_and_corrections() {
                 late.push(Step::Facts(W, vec![corrected(1600, inner)]));
                 raised.insert(class);
                 changed = true;
+                if claimed.is_none() {
+                    let (slot, answer) = (slot.clone(), resolves.clone());
+                    given.push(Given { slot, answer });
+                }
             }
             if let Some(next) = claimed {
                 let passed = fact(1700, verdict(&next, None, &resolves));
@@ -1000,8 +1008,14 @@ fn a_verdict_counts_the_same_in_every_order_of_receipts_and_corrections() {
             }
             Some(gate) => {
                 counted.borrow_mut()[1] += 1;
-                assert_eq!((w.rounds_used, gate.outcome), (3, ReviewOutcome::Blocked));
-                assert!(own);
+                // Rules 11 and 14: `blocked` names an unresolved finding.
+                let expected = if own || unanswered {
+                    ReviewOutcome::Blocked
+                } else {
+                    ReviewOutcome::Exhausted
+                };
+                assert_eq!((w.rounds_used, gate.outcome), (3, expected));
+                assert!(own || unanswered || changed);
             }
             None if own && round < 3 => {
                 counted.borrow_mut()[2] += 1;
@@ -1206,7 +1220,6 @@ fn a_planned_attempt_starts_only_for_the_current_head_and_its_last_result() {
                 assert!(w.supplements_used == 1);
             }
             (Intent::RequestGate(_), Last::Passed) => counted.borrow_mut()[2] += 1,
-            (Intent::DispatchReviewer { .. }, Last::Incomplete) => {}
             other => panic!("{other:?}"),
         }
     });

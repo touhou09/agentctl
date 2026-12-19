@@ -1916,3 +1916,83 @@ fn i16_a_head_that_returns_after_a_read_after_settlement_is_a_new_fact() {
     assert_eq!(decision.rules, [Rule::X2]);
     assert_eq!(world.wf(W).candidate.unwrap().change.head, "head-1");
 }
+
+#[test]
+fn i01_an_earlier_date_moves_only_what_the_same_verdict_said() {
+    let mut world = two_prs(Some(1200), MIGRATION);
+    let merge = world.merge_at(W, MERGED);
+    let passed = world.verdict("w2", "review-a", Vec::new(), None);
+    let blocking = world.verdict("w2", "review-b", vec![finding("bug", ROUTINE)], None);
+    let given = vec![fact(2700, passed.clone()), fact(2800, blocking)];
+    world.see("w2", given, MergeRead::Open);
+    world.see(W, Vec::new(), merge);
+    assert_accepted(&mut world);
+    world.see("w2", vec![fact(1500, passed)], MergeRead::Open);
+    assert_accepted(&mut world);
+}
+
+#[test]
+fn i01_a_confirmed_verdict_with_an_earlier_date_counts_from_this_date() {
+    let mut world = two_prs(Some(1200), AUTHORITY);
+    let merge = world.merge_at(W, MERGED);
+    let blocking = world.verdict("w2", "review-a", vec![finding("bug", ROUTINE)], None);
+    let passed = world.verdict("w2", "review-a", Vec::new(), None);
+    world.see("w2", vec![fact(3000, blocking.clone())], MergeRead::Open);
+    world.see("w2", vec![fact(3000, passed)], MergeRead::Open);
+    world.see(W, Vec::new(), merge);
+    assert_accepted(&mut world);
+    let answer = fact(3100, corrected(1500, blocking));
+    world.see("w2", vec![answer], MergeRead::Open);
+    assert_unaccepted(&mut world);
+}
+
+#[test]
+fn i02_a_round_that_a_correction_ends_leaves_no_open_question() {
+    let mut world = reviewing(MIGRATION);
+    let Body::ReviewerSettled { dispatch, .. } = world.verdict(W, "review-a", Vec::new(), None)
+    else {
+        unreachable!()
+    };
+    let silent = Body::ReviewerSettled {
+        dispatch,
+        verdict: None,
+    };
+    let passed = world.verdict(W, "review-b", Vec::new(), None);
+    let blocking = world.verdict(W, "review-b", vec![finding("bug", MIGRATION)], None);
+    world.tell(W, [silent, passed]);
+    let slot = "review-a".to_owned();
+    let question = Hold::ReviewInconclusive { round: 1, slot };
+    assert_eq!(holds(&world.wf(W)), [question]);
+    world.tell(W, [blocking.clone(), corrected(1060, blocking)]);
+    let w = world.wf(W);
+    assert_eq!(classes(&w), ["bug"]);
+    assert_eq!((w.phase, holds(&w)), (Phase::Implementing, Vec::new()));
+}
+
+#[test]
+fn i12_a_supplement_that_never_started_can_be_planned_again() {
+    let mut world = candidate(ROUTINE);
+    let version = |base: &str| {
+        let mut next = change("head-1", &[ROUTINE]);
+        next.base = base.into();
+        pr(1, &next)
+    };
+    let incomplete = |base: &str, run| {
+        let mut report = good();
+        report.contract = Some(Contract::Incomplete {
+            missing: vec!["exit codes".into()],
+        });
+        let subject = version(base).subject();
+        check(&subject, run, JobStatus::Passed, Some(report))
+    };
+    world.tell(W, [incomplete("base-1", 10)]);
+    world.tell(W, [Body::Source(version("base-2"))]);
+    world.tell(W, [incomplete("base-2", 11)]);
+    // The stored result of the first base still asks for the supplement.
+    world.tell(W, [Body::Source(version("base-1"))]);
+    let w = world.wf(W);
+    let attempt = w.attempt.as_ref().unwrap();
+    assert_eq!((attempt.kind, attempt.number), (AttemptKind::Supplement, 2));
+    assert_eq!((w.phase, w.rounds_used), (Phase::Implementing, 0));
+    assert_eq!(world.planned(W), ["attempt:2"]);
+}
