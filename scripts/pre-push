@@ -1,0 +1,38 @@
+#!/bin/sh
+# agentctl local CI: runs each pushed commit's own scripts/ci.sh in a clean clone.
+# This executes code from that commit. Push only commits you trust.
+set -eu
+
+# Git exports repository variables to hooks. They would redirect the clone.
+repo=$(git rev-parse --show-toplevel)
+unset $(git rev-parse --local-env-vars)
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/agentctl-ci.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+# A shared target directory could reuse results from another checkout.
+export CARGO_TARGET_DIR="$work/target"
+
+seen=
+while read -r _ oid ref _; do
+  case $oid in
+    '' | *[!0]*) ;;
+    *) continue ;; # All zeros: the push deletes this ref.
+  esac
+  commit=$(git -C "$repo" rev-parse --verify --end-of-options "$oid^{commit}")
+  case " $seen " in *" $commit "*) continue ;; esac
+  seen="$seen $commit"
+
+  tree="$work/$commit"
+  git clone --quiet --shared --no-checkout --template= "$repo" "$tree"
+  git -C "$tree" checkout --quiet --detach "$commit"
+  [ "$(git -C "$tree" rev-parse HEAD)" = "$commit" ]
+  if [ ! -x "$tree/scripts/ci.sh" ]; then
+    echo "local CI: $commit ($ref) has no scripts/ci.sh; update the branch from main" >&2
+    exit 1
+  fi
+  (cd "$tree" && scripts/ci.sh) < /dev/null >&2 || {
+    echo "local CI: failed for $commit ($ref); push refused" >&2
+    exit 1
+  }
+done
