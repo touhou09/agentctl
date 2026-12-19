@@ -11,6 +11,9 @@ const SCRIPTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts");
 const STUB_CI: &str =
     "#!/bin/sh\ngit rev-parse HEAD >> \"$CI_LOG\"\ncat >/dev/null\ngrep -qx good state\n";
 
+// Records which process supervises the check of which revision.
+const SUPERVISED_CI: &str = "#!/bin/sh\necho \"$PPID $(git rev-parse HEAD)\" >> \"$CI_LOG\"\n";
+
 struct Fixture {
     root: PathBuf,
     repo: PathBuf,
@@ -234,15 +237,16 @@ fn real_entry_point(fixture: &Fixture, cargo: &str) -> String {
 // Drops its output so that a survivor cannot hold the test's pipes open until it ends.
 const HANG: &str = "#!/bin/sh\nexec > /dev/null 2>&1\ntrap '' TERM\nsleep 300 &\necho $! >> \"$CI_LOG\"\necho $$ >> \"$CI_LOG\"\nwait\n";
 
-// Loaded into the supervisor's Perl. It records the requested limit, waits until HANG has
-// logged both processes, and then lets the real timer expire. A slow start cannot lose the
-// race against the limit. The wait is bounded so that a check that never starts fails.
+// Loaded into the supervisor's Perl. It records its process ID and the requested
+// limit. With EXPIRE it also waits until HANG has logged both processes, and then lets the
+// real timer expire. A slow start cannot lose the race against the limit. The wait is
+// bounded so that a check that never starts fails.
 const GATED_ALARM: &str = r#"package GatedAlarm;
 sub lines { open(my $log, "<", $ENV{CI_LOG}) or return 0; my @lines = <$log>; return scalar @lines }
 BEGIN {
     *CORE::GLOBAL::alarm = sub {
         open(my $log, ">>", $ENV{ALARM_LOG}) or die "alarm log: $!";
-        print $log "$_[0]\n";
+        print $log "$$ $_[0]\n";
         close $log;
         return CORE::alarm($_[0]) unless $ENV{EXPIRE};
         my $deadline = time + 120;
@@ -253,7 +257,7 @@ BEGIN {
 1;
 "#;
 
-/// Loads `GatedAlarm` into the supervisor's Perl. Returns the log of requested limits.
+/// Loads `GatedAlarm` into the supervisor's Perl. Returns its log of process IDs and limits.
 fn record_alarms(fixture: &Fixture, command: &mut Command) -> PathBuf {
     let library = fixture.root.join("perl");
     let alarms = fixture.root.join("alarm.log");
@@ -264,6 +268,18 @@ fn record_alarms(fixture: &Fixture, command: &mut Command) -> PathBuf {
         .env("PERL5LIB", &library)
         .env("PERL5OPT", "-MGatedAlarm");
     alarms
+}
+
+/// Reads a log of `<process ID> <value>` lines, sorted by process ID.
+fn by_process(log: &Path) -> Vec<(String, String)> {
+    let content = fs::read_to_string(log).unwrap();
+    let pair = |line: &str| {
+        let (pid, value) = line.split_once(' ').unwrap();
+        (pid.to_owned(), value.to_owned())
+    };
+    let mut pairs: Vec<_> = content.lines().map(pair).collect();
+    pairs.sort();
+    pairs
 }
 
 /// Runs a command whose check hangs, and requires that the unmodified 600-second limit of
@@ -278,7 +294,9 @@ fn assert_stopped_by_limit(fixture: &Fixture, command: &mut Command) {
         1,
         "{stderr}"
     );
-    assert_eq!(fs::read_to_string(&alarms).unwrap(), "600\n");
+    let alarms = by_process(&alarms);
+    assert_eq!(alarms.len(), 1, "{alarms:?}");
+    assert_eq!(alarms[0].1, "600");
     let pids = fixture.tested();
     assert_eq!(pids.len(), 2);
     for pid in pids {
@@ -331,6 +349,7 @@ fn hook_time_limit_stops_every_process_of_an_entry_point_without_a_limit() {
 #[test]
 fn time_limit_applies_to_each_commit_and_not_to_the_push() {
     let fixture = Fixture::installed("limit-each");
+    write_executable(&fixture.repo.join("scripts/ci.sh"), SUPERVISED_CI);
     let first = fixture.commit("good");
     fixture.ok(&["checkout", "-q", "-b", "other"]);
     let second = fixture.commit("good");
@@ -340,13 +359,20 @@ fn time_limit_applies_to_each_commit_and_not_to_the_push() {
     let alarms = record_alarms(&fixture, &mut command);
     let output = command.output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    let mut tested = fixture.tested();
+    let checks = by_process(&fixture.root.join("ci.log"));
+    let mut tested: Vec<_> = checks.iter().map(|(_, sha)| sha.clone()).collect();
     let mut expected = [first, second];
     tested.sort();
     expected.sort();
     assert_eq!(tested, expected);
-    // Each commit starts its own full limit, and nothing limits the push as a whole.
-    assert_eq!(fs::read_to_string(alarms).unwrap(), "600\n600\n");
+    assert_ne!(checks[0].0, checks[1].0, "one process ran both checks");
+    // The parent of each check is a supervisor of its own with one full limit. Any other
+    // limit, such as one for the whole push, has no matching check.
+    let limits: Vec<_> = checks
+        .iter()
+        .map(|(supervisor, _)| (supervisor.clone(), "600".to_owned()))
+        .collect();
+    assert_eq!(by_process(&alarms), limits);
 }
 
 #[test]
