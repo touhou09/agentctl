@@ -144,12 +144,12 @@ Rules that an acceptance case covers name that test.
 | 22 | `r22_a_pr_closed_without_a_merge_waits_for_the_owner` |
 | 23 | `r23_the_ticket_completes_the_workflow_whoever_moved_it` |
 | 24 | `r24_a_stop_waits_for_every_live_attempt` |
-| X1 | `x1_a_merge_before_the_approval_or_of_another_head_is_not_accepted`, `x1_a_merge_is_not_accepted_while_evidence_is_in_conflict` |
+| X1 | `x1_a_merge_before_the_approval_or_of_another_head_is_not_accepted`, `x1_a_merge_is_not_accepted_while_evidence_is_in_conflict`, `x1_equal_times_never_help_the_acceptance` |
 | X2 | `x2_same_head_retarget_and_policy_change_void_the_approval`, `x2_a_changed_acceptance_needs_a_new_decision` |
 | X3 | `x3_a_gate_revoked_before_the_merge_prevents_the_delivery` |
 | X4 | `x4_a_stop_after_the_delivery_keeps_the_receipt` |
 | X5 | `hold_effect_unknown_needs_the_receipt_or_the_proof_that_nothing_happened` |
-| X6 | `hold_prerequisite_names_the_item_and_needs_evidence_for_exactly_it` |
+| X6 | `hold_prerequisite_names_the_item_and_needs_evidence_for_exactly_it`, `an_effect_for_code_is_not_claimed_without_the_merge_state` |
 | X7 | `a25_new_evidence_or_a_moved_base_needs_a_new_decision_and_gate` |
 
 ### Holds

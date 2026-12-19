@@ -183,6 +183,31 @@ fn only_one_of_many_concurrent_callers_claims_an_effect() {
 }
 
 #[test]
+fn an_effect_for_code_is_not_claimed_without_the_merge_state() {
+    let files = Files::new("merge-state");
+    let mut world = files.world();
+    world.start(W, policy());
+    world.candidate(W, 1, &change("head-1", &[ROUTINE]));
+    world.pass(W, 10);
+    let unreadable = Observation {
+        facts: Vec::new(),
+        merge: MergeRead::Unknown,
+    };
+    let owner = owner();
+    let claimed = world.store.claim(&owner, W, &unreadable).unwrap();
+    assert_eq!(claimed, None);
+    assert_eq!(holds(&world.wf(W)), missing(Prerequisite::MergeState));
+    assert_eq!(world.planned(W), ["gate:1"], "still planned, not in flight");
+    let locks = "SELECT count(*) FROM effect_locks";
+    assert_eq!(count(&files.database(), locks), 0);
+
+    // A read that works clears the hold, and the same effect is claimed.
+    assert_eq!(world.claim(W).unwrap().key, "gate:1");
+    assert!(world.wf(W).holds.is_empty());
+    assert_eq!(count(&files.database(), locks), 1);
+}
+
+#[test]
 fn concurrent_facts_are_all_kept_and_a_duplicate_is_applied_once() {
     let files = Files::new("facts");
     let mut world = files.world();

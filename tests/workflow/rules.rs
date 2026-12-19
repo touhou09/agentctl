@@ -469,6 +469,36 @@ fn x1_a_merge_before_the_approval_or_of_another_head_is_not_accepted() {
 }
 
 #[test]
+fn x1_equal_times_never_help_the_acceptance() {
+    // The approval has the time of the merge.
+    let mut world = approved();
+    let at = world.wf(W).approvals[0].at.unwrap();
+    let merge = world.merge_at(W, at);
+    assert_eq!(world.see(W, Vec::new(), merge).rules, [Rule::X1]);
+    assert_eq!(world.wf(W).delivery, None);
+
+    // The revocation has the time of the merge, which is seen later.
+    let mut world = approved();
+    let gate = world.wf(W).gate.unwrap().native.unwrap();
+    let at = world.now();
+    let revoked = fact(at, Body::GateRevoked { gate });
+    let before = world.see(W, vec![revoked], MergeRead::Open);
+    assert_eq!(before.rules, [Rule::X3]);
+    let merge = world.merge_at(W, at);
+    assert_eq!(world.see(W, Vec::new(), merge).rules, [Rule::X1]);
+    assert_eq!(world.wf(W).delivery, None);
+
+    // The same revocation, seen after the delivery.
+    let mut world = delivered();
+    let gate = world.wf(W).gate.unwrap().native.unwrap();
+    let at = world.wf(W).merge.unwrap().at;
+    let revoked = fact(at, Body::GateRevoked { gate });
+    world.see(W, vec![revoked], MergeRead::Open);
+    let commit = "merge-of-1".to_owned();
+    assert_eq!(holds(&world.wf(W)), [Hold::UnacceptedMerge { commit }]);
+}
+
+#[test]
 fn x1_a_merge_is_not_accepted_while_evidence_is_in_conflict() {
     let mut world = approved();
     let failed = world.result_of(W, 10, JobStatus::Failed, failing(ROUTINE));
