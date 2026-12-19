@@ -262,7 +262,7 @@ One workflow run can hold several jobs, and they share its run ID and attempt. E
 
 Events are facts from an authority. A caller cannot submit a conclusion such as "review passed" or "review not required". The engine derives it. Each fact goes through the same steps in order, and the first match ends the process.
 
-1. **Duplicate.** The fact key is already stored. The same digest returns the stored outcome. A different digest opens a `conflict` hold.
+1. **Duplicate.** The fact key is already stored. The same digest returns the stored outcome. If the source gives another date for it, the less favorable date counts. A different digest opens a `conflict` hold.
 2. **Cross-cutting rule.** Rules X1–X7 below.
 3. **Early.** The fact names an attempt, candidate, round or Gate that the workflow does not know yet. It is stored as `pending`.
 4. **Late.** The fact names an attempt, round, Gate or binding that was superseded. It is recorded and changes nothing.
@@ -286,7 +286,7 @@ Six guards are used by name.
 | `can_repair` | The repair is inside the admitted scope, its dispatch is authorized, and attempts remain: `attempts_used < max_attempts + granted_attempts` |
 | `can_supplement` | The contract report is missing or `incomplete`, the policy has a `contract_check`, `can_repair` is true, this workflow has made no supplement attempt and opened no round, and neither another signal nor the floor already needs two slots |
 
-`attempts_used` counts every implementation attempt, including the first, every repair and a supplement. It rises in the transaction that plans the dispatch. With `max_attempts: 1` the first attempt is the only one, so no repair is dispatched without an owner grant.
+`attempts_used` counts every implementation attempt, including the first, every repair and a supplement. It rises in the transaction that plans the dispatch. With `max_attempts: 1` the first attempt is the only one, so no repair is dispatched without an owner grant. A planned attempt ends if the head, the base or its reason changes before the dispatch is claimed. The engine then judges the current candidate again, and the next plan uses the same number.
 
 | # | Phase | Fact and guard | Next phase | Effect |
 | --- | --- | --- | --- | --- |
@@ -355,8 +355,8 @@ A merge is judged by the approval and evidence that were valid when GitHub merge
 
 1. **Read the merge state first.** Before sync applies X2, X3 or X7, and before it claims a repair, supplement, recheck, check request or Gate request for code, it reads the merge state of the PR. This read starts after the read that returned the new fact. A merge that came before a rerun is therefore visible. If the merge state cannot be read, the new fact stays `pending`, X6 opens hold `prerequisite`, and no effect starts.
 2. **Split at the merge.** If the PR is merged, sync also reads the Gate and the required checks. It applies the facts dated before the merge in source order, then the merge, then the later facts. For the facts before the merge, only X2, X3, X7 and the owner decision rules 17 and 19 run. Rules 6–16 do not run, so this step plans no repair, review or Gate and uses no attempt.
-3. **Judge.** An approval is void from the date of the earliest fact that voids it, also if a later fact was seen first. Rule 21 accepts the merge if the workflow is in `AwaitingMerge` at that point, with the bound PR, base and head. Otherwise X1 applies. Accepting stores the approval, binding and evidence as of the merge in the delivery receipt.
-4. **Uncertain order.** If the source cannot order a fact and the merge, the fact is placed where it does not help acceptance. A check attempt, revocation or binding change counts as earlier. An approval counts as later. The merge is then not accepted, and the owner decides. The same applies while hold `conflict` is open.
+3. **Judge.** An approval is void from the date of the earliest fact that voids it, also if a later fact was seen first. A finding has the date of the verdict that raised it, also when it voids the approval of another PR. An approval that is read after its Gate became void still counts for a merge between these two dates. Rule 21 accepts the merge if the workflow is in `AwaitingMerge` at that point, with the bound PR, base and head. Otherwise X1 applies. Accepting stores the approval, binding and evidence as of the merge in the delivery receipt.
+4. **Uncertain order.** If the source cannot order a fact and the merge, the fact is placed where it does not help acceptance. A check attempt, revocation or binding change counts as earlier. An approval counts as later. The merge is then not accepted, and the owner decides. The same applies while hold `conflict` is open. If one fact has two dates, the earlier one counts for a fact that voids, and the later one for an approval.
 
 Later facts cannot undo an accepted delivery. A rerun that starts after the merge and fails is recorded and shown in the status. It causes no X7, no repair and no change to the delivery.
 
@@ -378,7 +378,7 @@ A hold stops effects. It does not stop facts, and it does not hide the phase. On
 | `attempt_failed` | Proof that the old attempt is settled, and `can_repair`. Without remaining attempts, only an owner grant clears it. |
 | `effect_unknown` | An authoritative receipt that the effect was applied, or proof that it was not |
 | `prerequisite` | Fresh evidence from the source for that exact prerequisite |
-| `conflict` | Reconciliation against the source. If the stored value was false, every conclusion from it loses its effect: the round, the Gate, the approval and an accepted delivery. A correction never creates an approval and never ends a finding. After a corrected owner instruction, the owner gives a new one. |
+| `conflict` | Reconciliation against the source. If the stored value was false, every conclusion from it loses its effect: the round, the Gate, the approval and an accepted delivery. A correction never creates an approval and never ends a finding. If the false value still waits for its receipt, the corrected value waits in its place. A replaced reviewer can still correct its verdict, and what it says against the change counts. After a corrected owner instruction, the owner gives a new one. |
 | `foreign_change` | A decision by the owner of the changed branch or worktree |
 | `review_inconclusive` | A replacement reviewer for the same slot, allowed by the policy or the owner. Two required slots still need different model families. The round number does not change. |
 | `owner_direction` | A new owner instruction: grant a named number of extra attempts or a named scope for this workflow, change the acceptance, request a new Gate with the purpose that the phase rules give, or stop. A grant is stored as an owner decision. It does not change the policy snapshot or the round limit. |
@@ -500,14 +500,14 @@ A timeout, an expired local lease or a missing observation does not prove that a
 | Table | Key and invariant |
 | --- | --- |
 | `workflows` | `workflow_id`. Phase, `version`, binding digest, evidence digest, policy digest, `attempts_used`, `rounds_used <= 3`, and the serialized workflow value |
-| `facts` | Unique `(workflow_id, fact_key)`. Payload digest, source receipt, outcome (`applied`, `pending`, `late` or `not_applicable`), resulting version |
+| `facts` | Unique `(workflow_id, fact_key)`. Payload digest, least favorable date, source receipt, outcome (`applied`, `pending`, `late` or `not_applicable`), resulting version |
 | `commands` | Unique `(principal, project_id, operation, idempotency_key)`. Argument digest and stored outcome |
 | `effects` | `effect_id`, unique `(workflow_id, sequence)`, global queue order. Expected identity and version, state (`planned`, `in_flight`, `unknown`, `applied`, `not_applied`, `dropped`), receipt |
 | `effect_locks` | Unique active lock per conflict scope: a worktree, a PR or a ticket |
 | `ownership` | Unique active row per `(runtime_id, worktree_id)` across projects |
 | `pr_reviews` | Unique `(repository, pull_request)`. Reviewer floor (0, 1 or 2) that never falls, the workflow and round that set it, the earlier PR with the follow-up report and open risks, and at most one nonterminal workflow. It outlives the workflow. |
 | `findings` | Unique `finding_id`, found by repository. The source finding: PR, round, reviewer and class, each change on which it blocks, paths and Feature Map entries, accepted fixes, withdrawal. It outlives its PR. An answer for another candidate never deletes or ends it. |
-| `finding_answers` | Unique `(finding_id, workflow_id, round, recheck, slot)`. Answer and reason, with the repository, the PR and head SHA or the artifact digest, and the binding and evidence digest that were judged. The digests are not in the key, because a base or policy that moves back gives the same digests again. |
+| `finding_answers` | Unique `(finding_id, workflow_id, round, recheck, slot)`. Answer and reason, with the repository, the PR and head SHA or the artifact digest, and the binding and evidence digest that were judged. The digests are not in the key, because a base or policy that moves back gives the same digests again. A corrected verdict replaces the rows of its round. |
 | `evidence` | Unique `(project_id, subject, check, run ID, attempt, job ID)`. Reports of the verification module, scenario and assertion references, command, tool versions, log reference. No log text. |
 | `deliveries` | `workflow_id`, and unique `(repository, pull_request)` or artifact digest |
 

@@ -47,6 +47,11 @@ Observation                      pure, no IO, no clock
 | Does the reviewer floor belong to the evidence digest? | Only the floor of other PRs. The floor of the own PR rises only with a round that already uses it. |
 | How does the engine judge a fact that arrives late? | Each approval keeps the candidate and the check results that were approved. Every fact is compared with them, in every phase. |
 | How does a reviewer withdraw a finding? | The trusted entry point names the caller as the reviewer session of one native dispatch. M3 must prove this identity. |
+| What is the date of a change that another PR caused? | The date of the fact that made the change, also through a third PR. If an effect is lost or a workflow restarts, the change happens now, so it never undoes an accepted delivery. |
+| What if the decision of a Gate is read after the Gate became void? | The engine keeps every offered Gate with its candidate and evidence. The approval counts with its own date for a merge, and it starts nothing. |
+| What if a corrected approval was still waiting for the receipt of its Gate? | It gives no approval. The owner gets a new Gate. |
+| What if a source moves before a planned attempt starts? | The plan ends, and the rules judge the new candidate. Another head, PR or target branch opens hold `foreign_change`. A moved base does not. |
+| When does a round with a corrected verdict pass? | Never with an open finding of the same round. Its reviewer must withdraw it. |
 | Who may claim a ticket write? | The owner, or an operator with `may_write_ticket` for that workflow. For other callers the effect stays planned. |
 
 ## Invariants
@@ -72,7 +77,6 @@ These statements come from the [architecture](m0-architecture.md). They hold for
 | I15 | A receipt or a verdict counts only for the request that it answers | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding` |
 | I16 | A value without a version that changes back is a new fact, whichever read gave the value in between | `the_last_value_of_each_source_wins_whatever_the_merge_state_was`, `a_planned_attempt_starts_only_for_the_current_head_and_its_last_result` |
 
-
 The tests of an invariant have its number as a prefix, for example `i01_`, and they are in `tests/workflow/invariants.rs`. The generated tests are in `tests/workflow/properties.rs`. Each of them has its own small model of the contract and compares the stored state with it.
 
 ```text
@@ -88,7 +92,7 @@ seed ---> facts in random order, repeated, corrected ---> Store ---> stored stat
 
 ### Findings of review round 1
 
-Round 1 had two independent reviewers. F1–F15 and P1-1 to P3-2 are their finding IDs. Each test failed on the reviewed revision before the fix.
+Round 1 had two independent reviewers. F1–F15 and P1-1 to P3-2 are their finding IDs. The tests of the first commit of that round failed on the reviewed revision before the fix. Fifteen more tests came in the same commits as their fixes, so there is no proof that they were written first. They were run afterwards on the code of the reviewed revision: 13 fail there, one does not compile there because it needs the new reviewer identity, and one passes there because the fix of that round introduced its defect.
 
 | Finding | Defect | Tests with the prefix |
 | --- | --- | --- |
@@ -109,6 +113,31 @@ Round 1 had two independent reviewers. F1–F15 and P1-1 to P3-2 are their findi
 | F14 | The Gate did not contain the verdicts | `i14_` |
 | P2-3 | The receipt of an old recheck took the slot of the new one | `i15_` |
 | P3-1 | A worker that changed back was not seen | `i16_` |
+
+### Findings of review round 2
+
+N1–N9 are the findings of the first reviewer, and C1–C7 are those of the second one. Commits with tests only come before the fixes. Every test of this table except the ones marked as a guard failed on the reviewed revision.
+
+| Finding | Cause | Tests |
+| --- | --- | --- |
+| N1 | A correction did not reach a value that waits for a receipt | `i02_a_correction_before_the_receipt_reaches_the_waiting_verdict`, `i02_a_correction_of_an_early_check_replaces_the_waiting_value`, guard `i02_a_correction_before_the_gate_receipt_gives_no_approval` |
+| N2 | A finding was stored at the end of the round and not with its verdict | `i03_a_finding_corrected_while_another_slot_is_open_stays`, `i03_the_reviewer_can_still_withdraw_a_finding_of_an_open_round` |
+| N3 | Same cause: the finding got the date of the end of the round | `i01_a_finding_counts_from_its_own_verdict_and_not_from_the_end_of_the_round`, `i01_a_verdict_that_waits_for_its_receipt_keeps_its_date` |
+| N4 | All facts of one read gave one date to the other PRs | `i01_an_older_fact_in_the_same_read_does_not_move_a_later_finding` |
+| N5 | The approval of a Gate that is void was dropped | `i01_an_approval_that_is_read_late_counts_with_its_own_date` |
+| N6 | The second date of a stored fact was ignored | `i01_the_least_favorable_date_counts_if_one_fact_has_two_dates`, `i01_a_second_date_of_a_verdict_also_counts_for_the_other_prs`, `i01_a_confirmed_verdict_with_an_earlier_date_counts_from_this_date`, guard `i01_an_earlier_date_moves_only_what_the_same_verdict_said` |
+| N7 | A planned attempt was not judged again | `i07_a_repair_that_did_not_start_ends_with_the_head_that_it_was_for`, `i07_an_attempt_that_did_not_start_ends_with_its_reason`, guard `i12_a_supplement_that_never_started_can_be_planned_again` |
+| N8, C2 | The read after the settlement was not part of the source history, and the engine stopped with a panic | `i12_a_supplement_that_left_another_head_ends_without_a_crash`, `i16_a_head_that_returns_after_a_read_after_settlement_is_a_new_fact` |
+| N9 | Answers were only added to the table | `a_corrected_verdict_leaves_no_answer_that_it_does_not_give` |
+| C1 | A corrected value gave the date of the correction to the other PRs | `i01_a_corrected_finding_of_another_pr_keeps_its_original_date` |
+| C3 | A lost effect of another workflow had no date, so it counted as earlier than the merge | `i01_a_lost_effect_of_another_workflow_does_not_undo_a_delivery` |
+| C4 | The engine forgot a replaced reviewer | `i02_a_corrected_verdict_of_a_replaced_reviewer_counts` |
+| C5 | A false check behind an approval voided it only from the date of the check | `i02_a_false_check_behind_an_approval_voids_it_whatever_its_date_is`, guard `i02_a_corrected_check_after_the_merge_does_not_undo_the_delivery` |
+| C6 | The decision on a false merge stayed open | `i09_a_corrected_merge_leaves_one_open_decision` |
+| C7 | `scripts/ci.sh` gave the options of a single seed run to the tests | `the_entry_point_ignores_the_options_of_a_single_seed_run` in `tests/ci_environment.rs` |
+| Found by the new generated tests | A round that a correction ended kept hold `review_inconclusive` | `i02_a_round_that_a_correction_ends_leaves_no_open_question` |
+
+Two generated tests of round 1 were weaker than their first version. One asked the pure engine for a claim instead of the Store, and it asks the Store again now, on a copy of the database. The other one accepts an old open Gate while the merge state cannot be read. This is correct, because the new fact waits and no effect can start.
 
 ## Scenario and test map
 
@@ -272,6 +301,7 @@ Each test opens the hold, shows that wrong evidence does not clear it or that ef
 - The Store loads the whole PR history and all findings of one repository for each call. This is simple and correct, and it gets slower with a long history.
 - The generated tests cover bounded sequences of the modelled facts. They are not a proof for every sequence.
 - A corrected owner instruction is not undone by itself. The engine voids the approval and waits for a new instruction.
-- The engine is told about a change in another PR in one step. If the change arrives through a third PR, the next call for the workflow finds it and gives it no date, so it counts as earlier than a merge.
+- An approval that is read only after its merge was judged does not change the result. The owner decides on hold `unaccepted_merge`.
+- If a source gives an earlier date for a fact other than a verdict, the complete record of that PR counts from this date for the other PRs. This can ask the owner about a merge that was valid. It never accepts one that was not.
 - An effect of a workflow with an open hold keeps its place in the global queue. It can delay a conflicting effect of another workflow, for example on the same ticket.
 - The guards of the real authorities are not proven. They belong to M3 and M4. See [Guards](m0-architecture.md#guards-that-must-be-proven-first).

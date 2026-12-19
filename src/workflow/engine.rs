@@ -7,7 +7,7 @@
 use super::model::*;
 use super::policy::{Pin, ProjectPolicy, valid_pattern};
 use super::review::{MAX_OUTPUT, distinct_families};
-use super::rules::{AttemptView, Choice, Purpose, Rule, View, matching};
+use super::rules::{AttemptView, Checks, Choice, Purpose, Rule, View, matching};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub fn admit(
         rounds_used: 0,
         supplements_used: 0,
         attempt: None,
+        previous_attempt: None,
         added_signals: BTreeSet::new(),
         dispatches: Vec::new(),
         observed: None,
@@ -62,6 +63,7 @@ pub fn admit(
         gate: None,
         gates_used: 0,
         past_gates: BTreeSet::new(),
+        offers: Vec::new(),
         approvals: Vec::new(),
         merge: None,
         delivery: None,
@@ -84,18 +86,6 @@ pub fn decide(workflow: &Workflow, observation: &Observation) -> Decision {
     let known = observation.merge != MergeRead::Unknown;
     let mut engine = Engine::new(workflow, known);
 
-    // Another workflow changed an input of the decision, and nobody reported when.
-    let waiting = workflow.pending.iter().map(|pending| &pending.fact);
-    let mut given = waiting.chain(&observation.facts);
-    let reported = given.any(|fact| matches!(fact.body, Body::FindingsChanged { .. }));
-    let moved = engine.stale() && !reported;
-    let moved = moved.then(|| Fact {
-        at: None,
-        body: Body::FindingsChanged {
-            revision: digest(&(workflow.version, workflow.evidence_digest())),
-        },
-    });
-
     let mut waiting = Vec::new();
     if known {
         engine.clear(&Hold::Prerequisite(Prerequisite::MergeState));
@@ -108,7 +98,6 @@ pub fn decide(workflow: &Workflow, observation: &Observation) -> Decision {
     let facts = waiting
         .into_iter()
         .map(|pending| (Some(pending.key), pending.fact))
-        .chain(moved.map(|fact| (None, fact)))
         .chain(observation.facts.iter().map(|fact| (None, fact.clone())));
 
     match &observation.merge {
@@ -371,11 +360,12 @@ fn judged(active: &ActiveRound, verdict: Option<&Verdict>) -> (SlotResult, Optio
     (result, Some(verdict.clone()))
 }
 
-/// `None` while the round has no outcome. An unusable verdict leaves it open.
-fn round_outcome(active: &ActiveRound) -> Option<RoundOutcome> {
+/// `None` while the round has no outcome. An unusable verdict leaves it open. `raised` tells
+/// that a finding of this round is open, also if the verdict was corrected since then.
+fn round_outcome(active: &ActiveRound, raised: bool) -> Option<RoundOutcome> {
     let results: Option<Vec<_>> = active.slots.iter().map(|slot| slot.result).collect();
     let results = results?;
-    if results.contains(&SlotResult::Blocking) {
+    if raised || results.contains(&SlotResult::Blocking) {
         Some(RoundOutcome::Blocked)
     } else if results.contains(&SlotResult::Unusable) {
         None
@@ -384,10 +374,31 @@ fn round_outcome(active: &ActiveRound) -> Option<RoundOutcome> {
     }
 }
 
+/// The date that counts for other workflows. A corrected value was true from its own date on.
+fn effective_date(fact: &Fact) -> Option<u64> {
+    match &fact.body {
+        Body::Reconciled(inner) => fact.at.min(inner.at),
+        _ => fact.at,
+    }
+}
+
+/// The prefix of the IDs of all findings of a round.
+fn place(workflow: &str, active: &ActiveRound) -> String {
+    format!("{workflow}/r{}.{}/", active.number, active.rechecks)
+}
+
 struct Engine {
     before: Workflow,
     w: Workflow,
-    answers: Vec<FindingAnswer>,
+    moves: Vec<Move>,
+    /// The history that the last entry of `moves` left.
+    seen: Ledger,
+    /// The first date of the facts since the phase rules ran.
+    since: Option<Option<u64>>,
+    /// Keys of waiting facts whose corrected value was applied before them.
+    answered: BTreeSet<String>,
+    /// False values of the current verdict. See [`Pending::earlier`].
+    earlier: Vec<Verdict>,
     outcomes: Vec<(String, Outcome)>,
     rules: Vec<Rule>,
     merge_known: bool,
@@ -406,7 +417,11 @@ impl Engine {
         Self {
             before: workflow.clone(),
             w,
-            answers: Vec::new(),
+            moves: Vec::new(),
+            seen: shared(&workflow.ledger),
+            since: None,
+            answered: BTreeSet::new(),
+            earlier: Vec::new(),
             outcomes: Vec::new(),
             rules: Vec::new(),
             merge_known,
@@ -495,16 +510,18 @@ impl Engine {
         stored.is_some_and(|stored| stored.digest == digest(&Body::Merged(merge.clone())))
     }
 
-    /// The Gate or the open round belongs to other evidence than the stored one.
-    fn stale(&self) -> bool {
-        let used = match (&self.w.gate, &self.w.active) {
-            _ if !self.judging() || self.frozen() => return false,
-            (Some(gate), _) => (&gate.binding, &gate.evidence),
-            (None, Some(active)) if !active.closed => (&active.binding, &active.evidence),
-            _ => return false,
-        };
-        let current = (self.w.binding_digest(), self.w.evidence_digest());
-        (Some(used.0), Some(used.1)) != (current.0.as_ref(), current.1.as_ref())
+    /// Remembers a change of the shared history for the other workflows.
+    fn remember(&mut self, at: Option<u64>, now: bool) {
+        let current = shared(&self.w.ledger);
+        if current != self.seen {
+            let before = std::mem::replace(&mut self.seen, current.clone());
+            self.moves.push(Move {
+                at,
+                now,
+                before,
+                after: current,
+            });
+        }
     }
 
     fn is_current(&self, subject: &Subject) -> bool {
@@ -607,7 +624,9 @@ impl Engine {
                 && stored.outcome == Outcome::NotApplicable)
         {
             let outcome = if stored.digest == payload {
-                stored.outcome
+                let outcome = stored.outcome;
+                self.dated_again(&key, fact);
+                outcome
             } else {
                 if self.hold(Hold::Conflict { key: key.clone() }) {
                     // Each conflict needs its own answer, also if the value is an old one.
@@ -619,6 +638,9 @@ impl Engine {
                 Outcome::Conflict
             };
             self.outcomes.push((key, outcome));
+            return;
+        }
+        if pending.is_some() && self.answered.contains(&key) {
             return;
         }
         let chain = match &fact.body {
@@ -643,9 +665,10 @@ impl Engine {
         {
             self.w.chains.insert(object, (value, key.clone()));
         }
-        let outcome = self.apply_or_keep(&key, fact);
+        let outcome = self.apply_or_keep(&key, fact, Vec::new());
         let recorded = Recorded {
             digest: payload,
+            at: fact.at,
             outcome,
             version: self.w.version,
         };
@@ -654,16 +677,103 @@ impl Engine {
         self.settle();
     }
 
-    fn apply_or_keep(&mut self, key: &str, fact: &Fact) -> Outcome {
+    /// The same value was read with another date. The less favorable date counts: the first one
+    /// for a fact that voids an approval, and the last one for an approval.
+    fn dated_again(&mut self, key: &str, fact: &Fact) {
+        let Some(stored) = self.w.ledger.facts.get_mut(key) else {
+            return;
+        };
+        let approval = match &fact.body {
+            Body::GateDecided {
+                gate,
+                choice: Choice::Approve,
+            } => Some(gate),
+            _ => None,
+        };
+        let at = match approval {
+            Some(_) => stored.at.zip(fact.at).map(|(a, b)| a.max(b)),
+            None => stored.at.min(fact.at),
+        };
+        if at == stored.at {
+            return;
+        }
+        stored.at = at;
+        if let Some(waiting) = self.w.pending.iter_mut().find(|p| p.key == key) {
+            waiting.fact.at = at;
+        } else if let Some(gate) = approval {
+            let mut approvals = self.w.approvals.iter_mut();
+            if let Some(approval) = approvals.find(|approval| approval.gate == *gate) {
+                approval.at = at;
+            }
+            self.doubt();
+        } else {
+            let voided = self.voided_by(&fact.body);
+            self.void_as_of(&voided, at);
+            let before = self.without(&fact.body);
+            self.moves.push(Move {
+                at,
+                now: false,
+                before,
+                after: self.seen.clone(),
+            });
+        }
+    }
+
+    /// The shared history without the part that this fact can have added to it.
+    fn without(&self, body: &Body) -> Ledger {
+        let own = &self.w.admission.workflow_id;
+        let mut history = self.seen.clone();
+        let Body::ReviewerSettled { dispatch, verdict } = body else {
+            // ponytail: no other fact adds a finding, but each one can change the record of the
+            // PR, so the whole record counts. Keep the change of each fact if that is too strict.
+            let other = |record: &LineRecord| record.active_workflow.as_ref() != Some(own);
+            history.lines.retain(|_, record| other(record));
+            return history;
+        };
+        let mut said = BTreeSet::new();
+        history.findings.retain(|id, finding| {
+            let raised = finding.workflow == *own && finding.reviewer == *dispatch;
+            if raised {
+                said.insert(id.clone());
+            }
+            !raised
+        });
+        let line = self.w.candidate.as_ref().map(|candidate| &candidate.line);
+        for (id, answer) in verdict.iter().flat_map(|verdict| &verdict.answers) {
+            if *answer == Answer::StillBlocking
+                && let Some(finding) = history.findings.get_mut(id)
+            {
+                finding.changes.retain(|(place, _)| Some(place) != line);
+                said.insert(id.clone());
+            }
+        }
+        for record in history.lines.values_mut() {
+            if record.active_workflow.as_ref() == Some(own) {
+                record.risks.retain(|risk| !said.contains(&risk.id));
+            }
+        }
+        history
+    }
+
+    fn apply_or_keep(&mut self, key: &str, fact: &Fact, earlier: Vec<Verdict>) -> Outcome {
         self.waits = false;
         key.clone_into(&mut self.key);
+        self.earlier = earlier;
         let outcome = self.apply_and_doubt(fact);
+        let earlier = std::mem::take(&mut self.earlier);
         if outcome == Outcome::Pending {
             self.w.pending.push(Pending {
                 key: key.to_owned(),
                 fact: fact.clone(),
                 needs_merge_state: self.waits,
+                earlier,
             });
+        } else {
+            let at = effective_date(fact);
+            if self.w.ledger.findings != self.seen.findings {
+                self.remember(at, false);
+            }
+            self.since = Some(self.since.map_or(at, |since| since.min(at)));
         }
         outcome
     }
@@ -729,14 +839,14 @@ impl Engine {
             }
             _ => false,
         };
-        let approvals = self.w.approvals.iter().filter(voids);
+        let approvals = self.w.approvals.iter().chain(&self.w.offers).filter(voids);
         approvals.map(|approval| approval.gate.clone()).collect()
     }
 
     /// Voids approvals as of the date of a fact. Returns true if that reopens the delivery.
     fn void_as_of(&mut self, gates: &BTreeSet<String>, at: Option<u64>) -> bool {
         let version = self.w.version;
-        for approval in &mut self.w.approvals {
+        for approval in self.w.approvals.iter_mut().chain(&mut self.w.offers) {
             if gates.contains(&approval.gate) {
                 let void = approval.void.get_or_insert(Void { at, version });
                 // `None` is the earliest date.
@@ -767,6 +877,9 @@ impl Engine {
             let accepted = accepted.or(approval.at);
             let void = approval.void.as_ref();
             void.is_some_and(|void| void.at.is_none() || accepted.is_none() || void.at <= accepted)
+                || approval.at.is_none()
+                || approval.at > accepted
+                || self.code() && approval.at == accepted
         });
         invalid && self.w.phase == Phase::Reconciling && self.reopen()
     }
@@ -774,7 +887,10 @@ impl Engine {
     /// Opens the decision on a delivery again. The receipt stays.
     fn reopen(&mut self) -> bool {
         let commit = match &self.w.delivery {
-            Some(Delivery::Merge { merge, .. }) => merge.commit.clone(),
+            // A corrected merge can be newer than the one of the delivery.
+            Some(Delivery::Merge { merge, .. }) => {
+                self.w.merge.as_ref().unwrap_or(merge).commit.clone()
+            }
             Some(Delivery::Artifact { digest, .. }) => digest.clone(),
             None => return false,
         };
@@ -840,6 +956,10 @@ impl Engine {
                     return Outcome::Late;
                 }
                 if let Some(candidate) = found {
+                    // This read and a plain one give values of the same object.
+                    let value = digest(&Body::Source(candidate.clone()));
+                    let link = self.chained("source", &value);
+                    self.w.chains.insert("source".to_owned(), (value, link));
                     self.w.observed = Some(candidate.clone());
                 }
                 let confirmed = found.is_some() && self.confirmed();
@@ -1105,8 +1225,10 @@ impl Engine {
         self.w.phase = Phase::Verifying;
     }
 
+    /// An older approval already has its own date, and only a correction changes it.
     fn void_approvals(&mut self, at: Option<u64>) {
-        let approvals = self.w.approvals.iter();
+        let approvals = self.w.approvals.iter().chain(&self.w.offers);
+        let approvals = approvals.filter(|approval| at.is_none() || approval.void.is_none());
         let gates = approvals.map(|approval| approval.gate.clone()).collect();
         self.void_as_of(&gates, at);
     }
@@ -1117,7 +1239,8 @@ impl Engine {
             self.record_round(&active, None, false);
             if let Some(round) = self.round_mut(active.number) {
                 round.outcome.get_or_insert(RoundOutcome::Superseded);
-                if active.slots.iter().any(|slot| slot.result.is_some()) {
+                let used = |slot: &SlotState| slot.result.is_some() || !slot.former.is_empty();
+                if active.slots.iter().any(used) {
                     round.history.push(active);
                 }
             }
@@ -1242,14 +1365,37 @@ impl Engine {
             return Outcome::NotApplicable;
         }
         slot.result = Some(result);
-        slot.verdict = verdict;
+        slot.verdict.clone_from(&verdict);
+        let slot = slot.slot.clone();
+        let active = active.clone();
+        let earlier = std::mem::take(&mut self.earlier);
+        let repeated = !earlier.is_empty();
+        for verdict in &earlier {
+            if let (_, Some(verdict)) = judged(&active, Some(verdict)) {
+                self.raise(&active, &slot, &native, &verdict, true);
+            }
+        }
+        if let Some(verdict) = verdict {
+            self.raise(&active, &slot, &native, &verdict, repeated);
+        }
         self.close_round();
         Outcome::Applied
     }
 
+    /// A finding of this round is open. A corrected verdict does not end it.
+    fn raised(&self, active: &ActiveRound) -> bool {
+        let place = place(&self.w.admission.workflow_id, active);
+        self.w.open_findings().any(|finding| {
+            finding.id.starts_with(&place)
+                || active.must_answer.contains(&finding.id)
+                    && finding.changes.contains(&active.judged)
+        })
+    }
+
     /// Ends the open round if every slot has a verdict that counts, or if one blocks.
     fn close_round(&mut self) {
-        let Some(outcome) = self.w.active.as_ref().and_then(round_outcome) else {
+        let outcome = |active| round_outcome(active, self.raised(active));
+        let Some(outcome) = self.w.active.as_ref().and_then(outcome) else {
             return;
         };
         let Some(mut active) = self.w.active.take() else {
@@ -1262,10 +1408,12 @@ impl Engine {
             round.history.push(active.clone());
         }
         self.w.active = Some(active);
+        // A correction can end the round while the owner is asked to replace a reviewer.
+        self.clear_where(|hold| matches!(hold, Hold::ReviewInconclusive { .. }));
     }
 
-    /// Stores the findings and answers of a round. Only a completed round resolves a finding.
-    /// After a correction the round can be stored a second time.
+    /// Applies the answers of a round. Only a completed round resolves a finding. After a
+    /// correction the round is judged a second time, and then it resolves nothing.
     fn record_round(
         &mut self,
         active: &ActiveRound,
@@ -1273,43 +1421,20 @@ impl Engine {
         corrected: bool,
     ) {
         let completed = outcome.is_some();
-        let repository = self.w.admission.repository_key();
-        let workflow = self.w.admission.workflow_id.clone();
-        let place = format!("{workflow}/r{}.{}", active.number, active.rechecks);
-        let (line, change) = &active.judged;
+        let change = &active.judged.1;
 
         for id in &active.must_answer {
-            let answers: Vec<_> = active
-                .slots
-                .iter()
-                .map(|slot| (slot, slot.verdict.as_ref().and_then(|v| v.answers.get(id))))
-                .collect();
-            for (slot, answer) in &answers {
-                if let Some(answer) = answer {
-                    self.answers.push(FindingAnswer {
-                        finding: id.clone(),
-                        workflow: workflow.clone(),
-                        repository: repository.clone(),
-                        line: line.clone(),
-                        head: change.head.clone(),
-                        round: active.number,
-                        recheck: active.rechecks,
-                        slot: slot.slot.clone(),
-                        answer: (*answer).clone(),
-                        binding: active.binding.clone(),
-                        evidence: active.evidence.clone(),
-                    });
-                }
-            }
             let every = |accept: fn(&Answer) -> bool| {
-                answers.iter().all(|(_, answer)| answer.is_some_and(accept))
+                active.slots.iter().all(|slot| {
+                    let mut given = slot.verdict.iter();
+                    given.any(|verdict| verdict.answers.get(id).is_some_and(accept))
+                })
             };
-            let still = answers
-                .iter()
-                .any(|(_, answer)| *answer == Some(&Answer::StillBlocking));
             if completed && every(Answer::resolves) {
-                self.w.resolved.insert(id.clone(), change.head.clone());
-            } else if completed || corrected || still {
+                if !corrected {
+                    self.w.resolved.insert(id.clone(), change.head.clone());
+                }
+            } else if completed || corrected {
                 self.w.resolved.remove(id);
             }
             let fixed = completed && every(|answer| *answer == Answer::Fixed);
@@ -1319,13 +1444,10 @@ impl Engine {
                 commits.find(|commit| commit.patch == *patch)
             });
             if let Some(finding) = self.w.ledger.findings.get_mut(id) {
-                if still && !finding.changes.contains(&active.judged) {
-                    finding.changes.push(active.judged.clone());
-                }
                 if corrected && !fixed {
                     finding.fixes.retain(|fix| Some(&fix.patch) != claimed);
                 }
-                if let Some(fix) = named.filter(|_| fixed) {
+                if let Some(fix) = named.filter(|_| fixed && !corrected) {
                     let fix = AcceptedFix {
                         patch: fix.patch.clone(),
                         paths: fix.paths.clone(),
@@ -1336,52 +1458,74 @@ impl Engine {
                 }
             }
         }
+    }
 
-        for slot in &active.slots {
-            let place = format!("{place}/{}/", slot.slot);
-            for raised in slot.verdict.iter().flat_map(|verdict| &verdict.findings) {
-                let findings = self.w.ledger.findings.iter();
-                let stored: Vec<_> = findings.filter(|(id, _)| id.starts_with(&place)).collect();
-                if corrected
-                    && stored.iter().any(|(_, old)| {
-                        (&old.class, &old.paths, &old.features, &old.repair_paths)
-                            == (
-                                &raised.class,
-                                &raised.paths,
-                                &raised.features,
-                                &raised.repair_paths,
-                            )
-                    })
-                {
-                    continue;
-                }
-                let index = stored.len();
-                let repeated = self.w.ledger.findings.values().any(|earlier| {
-                    earlier.class == raised.class
-                        && (&earlier.workflow, earlier.round) != (&workflow, active.number)
-                });
-                let finding = SourceFinding {
-                    id: format!("{place}{index}"),
-                    repository: repository.clone(),
-                    workflow: workflow.clone(),
-                    round: active.number,
-                    slot: slot.slot.clone(),
-                    reviewer: slot.reviewer.clone().unwrap_or_default(),
-                    class: raised.class.clone(),
-                    paths: raised.paths.clone(),
-                    features: raised.features.clone(),
-                    repair_paths: raised.repair_paths.clone(),
-                    needs_prevention: repeated,
-                    prevention_paths: raised.prevention_paths.clone(),
-                    changes: vec![active.judged.clone()],
-                    fixes: Vec::new(),
-                    withdrawn: None,
-                };
-                if repeated && !self.prevention_in_scope(&finding) {
-                    self.w.follow_ups.push(format!("prevention:{}", finding.id));
-                }
-                self.w.ledger.findings.insert(finding.id.clone(), finding);
+    /// Stores what a verdict that counted says against the change. It stays until the reviewer
+    /// withdraws it, whatever happens to the verdict, the slot or the round.
+    fn raise(
+        &mut self,
+        active: &ActiveRound,
+        slot: &str,
+        reviewer: &str,
+        verdict: &Verdict,
+        repeated_read: bool,
+    ) {
+        for (id, answer) in &verdict.answers {
+            if *answer != Answer::StillBlocking || !active.must_answer.contains(id) {
+                continue;
             }
+            self.w.resolved.remove(id);
+            if let Some(finding) = self.w.ledger.findings.get_mut(id)
+                && !finding.changes.contains(&active.judged)
+            {
+                finding.changes.push(active.judged.clone());
+            }
+        }
+        let workflow = self.w.admission.workflow_id.clone();
+        let place = format!("{}{slot}/", place(&workflow, active));
+        for raised in &verdict.findings {
+            let findings = self.w.ledger.findings.iter();
+            let stored: Vec<_> = findings.filter(|(id, _)| id.starts_with(&place)).collect();
+            let content = (
+                &raised.class,
+                &raised.paths,
+                &raised.features,
+                &raised.repair_paths,
+            );
+            if repeated_read
+                && stored.iter().any(|(_, old)| {
+                    old.reviewer == reviewer
+                        && (&old.class, &old.paths, &old.features, &old.repair_paths) == content
+                })
+            {
+                continue;
+            }
+            let index = stored.len();
+            let repeated = self.w.ledger.findings.values().any(|earlier| {
+                earlier.class == raised.class
+                    && (&earlier.workflow, earlier.round) != (&workflow, active.number)
+            });
+            let finding = SourceFinding {
+                id: format!("{place}{index}"),
+                repository: self.w.admission.repository_key(),
+                workflow: workflow.clone(),
+                round: active.number,
+                slot: slot.to_owned(),
+                reviewer: reviewer.to_owned(),
+                class: raised.class.clone(),
+                paths: raised.paths.clone(),
+                features: raised.features.clone(),
+                repair_paths: raised.repair_paths.clone(),
+                needs_prevention: repeated,
+                prevention_paths: raised.prevention_paths.clone(),
+                changes: vec![active.judged.clone()],
+                fixes: Vec::new(),
+                withdrawn: None,
+            };
+            if repeated && !self.prevention_in_scope(&finding) {
+                self.w.follow_ups.push(format!("prevention:{}", finding.id));
+            }
+            self.w.ledger.findings.insert(finding.id.clone(), finding);
         }
     }
 
@@ -1414,7 +1558,7 @@ impl Engine {
         for slot in active.slots.iter_mut().filter(|slot| slot.slot == name) {
             slot.pin = pin.clone();
             slot.replacements += 1;
-            slot.reviewer = None;
+            slot.former.extend(slot.reviewer.take());
             slot.result = None;
             slot.verdict = None;
         }
@@ -1427,6 +1571,7 @@ impl Engine {
 
     fn gate_decided(&mut self, at: Option<u64>, native: &str, choice: &Choice) -> Outcome {
         if self.w.past_gates.contains(native) {
+            self.approved_late(at, native, choice);
             return Outcome::Late;
         }
         let Some(gate) = self.w.gate.clone() else {
@@ -1441,27 +1586,15 @@ impl Engine {
         let current = Some(&gate.binding) == self.w.binding_digest().as_ref()
             && Some(&gate.evidence) == self.w.evidence_digest().as_ref();
         if !current {
+            // The change of another PR waits for the merge state and then voids the approval.
+            self.approved_late(at, native, choice);
             return Outcome::Late;
         }
         let Some(rule) = self.offered(&gate, choice) else {
             return Outcome::NotApplicable;
         };
         self.rule(rule);
-        if let (Rule::R17 | Rule::R18, Some(candidate)) = (rule, &self.w.candidate) {
-            let checks = self.w.policy.required_checks.iter();
-            let state =
-                |check: &String| Some((check.clone(), self.w.current_check(check)?.clone()));
-            let approval = Approval {
-                gate: native.to_owned(),
-                candidate: candidate.clone(),
-                binding: gate.binding,
-                evidence: gate.evidence,
-                checks: checks.filter_map(state).collect(),
-                at,
-                void: None,
-            };
-            self.w.approvals.push(approval);
-        }
+        self.approved_late(at, native, choice);
         match rule {
             Rule::R17 => self.w.phase = Phase::AwaitingMerge,
             Rule::R18 => {
@@ -1489,6 +1622,39 @@ impl Engine {
             }
         }
         Outcome::Applied
+    }
+
+    /// Moves the offer of a decided Gate to the approvals. If the Gate is already void, the
+    /// approval still counts for a merge between its own date and the date of the void.
+    fn approved_late(&mut self, at: Option<u64>, native: &str, choice: &Choice) {
+        let mut offers = self.w.offers.iter();
+        if let Some(index) = offers.position(|offer| offer.gate == native) {
+            let offer = self.w.offers.remove(index);
+            if *choice == Choice::Approve {
+                self.w.approvals.push(Approval { at, ..offer });
+            }
+        }
+    }
+
+    /// Remembers the new Gate, so that facts can void it before its decision is read.
+    fn offer(&mut self) {
+        let (Some(gate), Some(candidate)) = (&self.w.gate, &self.w.candidate) else {
+            return;
+        };
+        if gate.purpose != Purpose::Accept {
+            return;
+        }
+        let checks = self.w.policy.required_checks.iter();
+        let state = |check: &String| Some((check.clone(), self.w.current_check(check)?.clone()));
+        self.w.offers.push(Approval {
+            gate: unnamed(gate.number),
+            candidate: candidate.clone(),
+            binding: gate.binding.clone(),
+            evidence: gate.evidence.clone(),
+            checks: checks.filter_map(state).collect(),
+            at: None,
+            void: None,
+        });
     }
 
     /// The rule for a choice. `None` if this Gate does not offer it.
@@ -1543,6 +1709,7 @@ impl Engine {
                 native: None,
                 ..gate
             });
+            self.offer();
         }
         self.w.phase = Phase::AwaitingOwner;
     }
@@ -1756,7 +1923,18 @@ impl Engine {
         let payload = digest(&fact.body);
         let stored = self.w.ledger.facts.remove(&key);
         if let Some(stored) = stored.filter(|stored| stored.digest == payload) {
-            self.w.ledger.facts.insert(key, stored);
+            self.w.ledger.facts.insert(key.clone(), stored);
+            self.dated_again(&key, fact);
+            return Outcome::Applied;
+        }
+        if let Some(at) = self.corrected_while_waiting(&key, fact) {
+            let recorded = Recorded {
+                digest: payload,
+                at,
+                outcome: Outcome::Pending,
+                version: self.w.version,
+            };
+            self.w.ledger.facts.insert(key, recorded);
             return Outcome::Applied;
         }
         let outcome = self.corrected(fact);
@@ -1768,8 +1946,10 @@ impl Engine {
             self.hold(Hold::Conflict { key });
             return outcome;
         }
+        self.answered.insert(key.clone());
         let recorded = Recorded {
             digest: payload,
+            at: fact.at,
             outcome,
             version: self.w.version,
         };
@@ -1778,6 +1958,33 @@ impl Engine {
         self.w.ledger.facts.insert(now, recorded.clone());
         self.w.ledger.facts.insert(key, recorded);
         Outcome::Applied
+    }
+
+    /// The false value still waits, so nothing was concluded from it. Returns the date of the
+    /// new value. `None` if the fact does not wait.
+    fn corrected_while_waiting(&mut self, key: &str, fact: &Fact) -> Option<Option<u64>> {
+        let mut pending = self.w.pending.iter_mut();
+        let waiting = pending.find(|pending| pending.key == key)?;
+        let at = waiting.fact.at.min(fact.at);
+        if let Body::ReviewerSettled {
+            verdict: Some(verdict),
+            ..
+        } = &waiting.fact.body
+        {
+            waiting.earlier.push(verdict.clone());
+        }
+        waiting.fact = Fact {
+            at,
+            body: match &fact.body {
+                // A correction creates no approval, so the owner gets a new Gate.
+                Body::GateDecided {
+                    gate,
+                    choice: Choice::Approve,
+                } => Body::GateRevoked { gate: gate.clone() },
+                body => body.clone(),
+            },
+        };
+        Some(at)
     }
 
     /// Replaces a value that its source declared false. Every conclusion from the false value
@@ -1867,12 +2074,40 @@ impl Engine {
                 }
                 _ => self.apply(fact),
             },
+            Body::Check(check) => {
+                // An approval that used the false result was never valid. Another one is judged
+                // by the date of the result.
+                let used = |approval: &&Approval| {
+                    approval.checks.get(&check.check).is_some_and(|state| {
+                        (state.run, state.attempt) == (check.run, check.attempt)
+                            && state.jobs.contains_key(&check.job)
+                    })
+                };
+                let approvals = self.w.approvals.iter().chain(&self.w.offers).filter(used);
+                let used: BTreeSet<_> = approvals.map(|approval| approval.gate.clone()).collect();
+                let voided = &self.voided_by(&fact.body) & &used;
+                let outcome = self.apply_and_doubt(fact);
+                if outcome != Outcome::Pending {
+                    self.void_as_of(&voided, None);
+                }
+                outcome
+            }
+            Body::Merged(_) => {
+                // The decision on the false merge is not needed any more.
+                if let Some(Merge { commit, .. }) = self.w.merge.clone() {
+                    self.clear(&Hold::UnacceptedMerge { commit });
+                }
+                self.apply(fact)
+            }
             _ => self.apply_and_doubt(fact),
         }
     }
 
     /// The attempt ended in another way, so its result is judged again.
     fn corrected_attempt(&mut self, number: u32, result: &Settlement) -> Outcome {
+        if self.unstarted() {
+            self.w.attempt = self.w.previous_attempt.take();
+        }
         let current = self.w.attempt.as_ref().is_some_and(|a| a.number == number);
         if !current {
             // A later attempt replaced the result. Only the approvals before that one used it.
@@ -1909,20 +2144,31 @@ impl Engine {
     /// The reviewer gave another verdict. The finding of the old one stays until its reviewer
     /// withdraws it.
     fn corrected_verdict(&mut self, native: &str, verdict: Option<&Verdict>) -> Outcome {
-        let given =
-            |slot: &SlotState| slot.reviewer.as_deref() == Some(native) && slot.result.is_some();
+        let replaced = |slot: &SlotState| slot.former.iter().any(|former| former == native);
+        let given = |slot: &SlotState| {
+            replaced(slot) || slot.reviewer.as_deref() == Some(native) && slot.result.is_some()
+        };
         if let Some(active) = self.w.active.as_mut().filter(|active| !active.closed)
             && let Some(index) = active.slots.iter().position(given)
         {
             let (result, verdict) = judged(active, verdict);
             let slot = &mut active.slots[index];
-            slot.result = Some(result);
-            slot.verdict = verdict;
-            let hold = Hold::ReviewInconclusive {
-                round: active.number,
-                slot: slot.slot.clone(),
-            };
-            self.clear(&hold);
+            let name = slot.slot.clone();
+            let hold = (!replaced(slot)).then(|| {
+                slot.result = Some(result);
+                slot.verdict.clone_from(&verdict);
+                Hold::ReviewInconclusive {
+                    round: active.number,
+                    slot: name.clone(),
+                }
+            });
+            let active = active.clone();
+            if let Some(hold) = hold {
+                self.clear(&hold);
+            }
+            if let Some(verdict) = verdict {
+                self.raise(&active, &name, native, &verdict, true);
+            }
             if !self.frozen() {
                 self.close_round();
             }
@@ -1935,9 +2181,18 @@ impl Engine {
             for (place, active) in round.history.iter_mut().enumerate() {
                 if let Some(index) = active.slots.iter().position(given) {
                     let (result, verdict) = judged(active, verdict);
-                    active.slots[index].result = Some(result);
-                    active.slots[index].verdict = verdict;
-                    let outcome = round_outcome(active).filter(|_| active.closed);
+                    let slot = &mut active.slots[index];
+                    let name = slot.slot.clone();
+                    // The verdict of a replaced reviewer only adds what it says against the change.
+                    let against = replaced(slot);
+                    if against && result != SlotResult::Blocking {
+                        return Outcome::Applied;
+                    }
+                    if !against {
+                        slot.result = Some(result);
+                        slot.verdict.clone_from(&verdict);
+                    }
+                    let outcome = round_outcome(active, against).filter(|_| active.closed);
                     if active.closed && place == last {
                         round.outcome = match (round.outcome, outcome) {
                             (_, Some(RoundOutcome::Blocked)) => outcome,
@@ -1946,14 +2201,17 @@ impl Engine {
                             _ => Some(RoundOutcome::Superseded),
                         };
                     }
-                    corrected = Some((active.clone(), outcome));
+                    corrected = Some((active.clone(), outcome, name, verdict));
                 }
             }
         }
-        let Some((active, outcome)) = corrected else {
+        let Some((active, outcome, slot, verdict)) = corrected else {
             return Outcome::Late;
         };
         self.record_round(&active, outcome, true);
+        if let Some(verdict) = verdict {
+            self.raise(&active, &slot, native, &verdict, true);
+        }
         self.void_approvals(None);
         let open = self.w.active.as_ref().is_some_and(|active| !active.closed);
         let unaffected = open && evidence == self.w.evidence_digest();
@@ -1970,6 +2228,10 @@ impl Engine {
     fn receive(&mut self, intent: &Intent, receipt: &Receipt) {
         match (intent, receipt) {
             (Intent::RequestGate(request), Receipt::GateOpened { native }) => {
+                let unnamed = unnamed(request.number);
+                for offer in self.w.offers.iter_mut().filter(|o| o.gate == unnamed) {
+                    offer.gate.clone_from(native);
+                }
                 match &mut self.w.gate {
                     Some(gate) if gate.number == request.number => {
                         gate.native = Some(native.clone());
@@ -2086,9 +2348,12 @@ impl Engine {
                     self.w.pending.push(pending);
                     continue;
                 }
-                let outcome = self.apply_or_keep(&pending.key, &pending.fact);
+                let Pending {
+                    key, fact, earlier, ..
+                } = pending;
+                let outcome = self.apply_or_keep(&key, &fact, earlier);
                 if outcome != Outcome::Pending {
-                    if let Some(recorded) = self.w.ledger.facts.get_mut(&pending.key) {
+                    if let Some(recorded) = self.w.ledger.facts.get_mut(&key) {
                         recorded.outcome = outcome;
                         recorded.version = self.w.version;
                     }
@@ -2101,6 +2366,18 @@ impl Engine {
             if !progressed {
                 break;
             }
+        }
+        if !self.quiet {
+            let since = self.since.take();
+            self.publish(since);
+        }
+    }
+
+    /// Updates the history of the PR, and remembers the change with the date of its facts.
+    fn publish(&mut self, since: Option<Option<u64>>) {
+        if !self.before.phase.terminal() {
+            self.update_line();
+            self.remember(since.flatten(), since.is_none());
         }
     }
 
@@ -2226,9 +2503,12 @@ impl Engine {
     }
 
     fn start_attempt(&mut self, kind: AttemptKind, brief: AttemptBrief) {
-        self.w.attempts_used += 1;
+        // The number of a plan that never started is free again.
+        let number = self.w.last_attempt() + 1;
+        self.w.attempts_used = self.w.attempts_used.max(number);
+        self.w.previous_attempt = self.w.attempt.take();
         self.w.attempt = Some(Attempt {
-            number: self.w.attempts_used,
+            number,
             kind,
             brief,
             settled: None,
@@ -2277,12 +2557,7 @@ impl Engine {
             let cleared = allowed && self.clear(&hold);
             if supplement && !self.has(&hold) && self.w.holds.is_empty() {
                 self.w.phase = Phase::Verifying;
-                let place = |c: &Candidate| (c.subject(), c.base_ref.clone());
-                if self.w.observed.as_ref().map(place) != self.w.candidate.as_ref().map(place) {
-                    let change = self.w.chains["source"].1.clone();
-                    self.hold(Hold::ForeignChange { change });
-                }
-                self.adopt();
+                self.follow_source();
                 return true;
             }
             if !self.has(&hold) && self.w.holds.is_empty() && self.w.can_start_attempt() {
@@ -2291,8 +2566,24 @@ impl Engine {
             }
             return cleared;
         }
-        if attempt.settled.is_none() && !self.claimed(&attempt) {
+        if self.unstarted() {
+            let moved = self.w.candidate.is_some() && self.w.observed != self.w.candidate;
+            let first = attempt.kind == AttemptKind::Implement;
+            if moved && first {
+                if let Some(key) = self.adopted_elsewhere() {
+                    return self.hold(Hold::Conflict { key });
+                }
+                self.follow_source();
+                return true;
+            }
             let brief = self.refreshed(&attempt);
+            if moved || !first && brief == AttemptBrief::default() {
+                // The head or the reason of the plan is gone, so the rules decide again.
+                self.w.attempt = self.w.previous_attempt.take();
+                self.w.phase = Phase::Verifying;
+                self.follow_source();
+                return true;
+            }
             if brief != attempt.brief {
                 if let Some(current) = &mut self.w.attempt {
                     current.brief = brief;
@@ -2337,12 +2628,30 @@ impl Engine {
         }
     }
 
+    /// Takes a source that moved while no attempt of this workflow was running.
+    fn follow_source(&mut self) {
+        let identity = |c: &Candidate| (c.line.clone(), c.base_ref.clone(), c.change.head.clone());
+        if self.w.observed.as_ref().map(identity) != self.w.candidate.as_ref().map(identity) {
+            let last = self.w.chains.get("source");
+            let change = last.map_or_else(|| self.key.clone(), |(_, key)| key.clone());
+            self.hold(Hold::ForeignChange { change });
+        }
+        self.adopt();
+    }
+
     /// Takes the observed PR or artifact as the candidate, unless another workflow has it.
     fn adopt(&mut self) {
         if self.w.observed.is_some() && self.adopted_elsewhere().is_none() {
             let before = std::mem::replace(&mut self.w.candidate, self.w.observed.clone());
             self.rebind(before.as_ref());
         }
+    }
+
+    /// The current attempt is only planned.
+    fn unstarted(&self) -> bool {
+        let mut attempt = self.w.attempt.iter();
+        self.w.phase == Phase::Implementing
+            && attempt.any(|attempt| attempt.settled.is_none() && !self.claimed(attempt))
     }
 
     fn claimed(&self, attempt: &Attempt) -> bool {
@@ -2367,22 +2676,31 @@ impl Engine {
             && self.w.in_scope(&paths.cloned().collect())
     }
 
-    /// The brief of a repair that did not start, from the current evidence.
+    /// The brief of an attempt that did not start, from the current evidence. It is empty if
+    /// nothing asks for this attempt any more.
     fn refreshed(&self, attempt: &Attempt) -> AttemptBrief {
-        if attempt.kind != AttemptKind::Repair {
-            return attempt.brief.clone();
+        match attempt.kind {
+            AttemptKind::Implement => return attempt.brief.clone(),
+            AttemptKind::Supplement if self.w.checks_view() == Checks::Passed => {
+                return AttemptBrief {
+                    missing_comparisons: self.w.missing_comparisons().unwrap_or_default(),
+                    ..AttemptBrief::default()
+                };
+            }
+            AttemptKind::Supplement => return AttemptBrief::default(),
+            AttemptKind::Repair => {}
         }
         let reports = self.w.finding_reports();
         let named = |id: &String| attempt.brief.findings.contains(id);
         let findings = reports
             .into_iter()
-            .filter(|(id, report)| *report == FindingReport::Carried || named(id))
+            .filter(|(id, report)| match report {
+                FindingReport::Absent => false,
+                FindingReport::Carried => true,
+                FindingReport::Undecided => named(id),
+            })
             .map(|(id, _)| id);
-        let brief = self.repair_brief(findings.collect());
-        if brief.failures.is_empty() && brief.findings.is_empty() {
-            return attempt.brief.clone();
-        }
-        brief
+        self.repair_brief(findings.collect())
     }
 
     fn repair_paths(&self, findings: &BTreeSet<String>) -> BTreeSet<String> {
@@ -2463,7 +2781,7 @@ impl Engine {
                 true
             }
             Rule::R7a => {
-                self.w.supplements_used += 1;
+                self.w.supplements_used = 1;
                 let brief = AttemptBrief {
                     missing_comparisons: self.w.missing_comparisons().unwrap_or_default(),
                     ..AttemptBrief::default()
@@ -2587,6 +2905,7 @@ impl Engine {
                     pin,
                     replacements: 0,
                     reviewer: None,
+                    former: Vec::new(),
                     result: None,
                     verdict: None,
                 })
@@ -2627,6 +2946,7 @@ impl Engine {
             outcome_digest,
             native: None,
         });
+        self.offer();
         self.w.review = Some(decision);
         self.w.active = None;
         self.w.phase = Phase::AwaitingOwner;
@@ -2641,7 +2961,8 @@ impl Engine {
         let view = View::Reviewing {
             settled: results().any(|result| result.is_some()),
             open: results().any(|result| result.is_none()),
-            blocking: results().any(|result| result == Some(SlotResult::Blocking)),
+            blocking: self.raised(&active)
+                || results().any(|result| result == Some(SlotResult::Blocking)),
             unusable: results().any(|result| result == Some(SlotResult::Unusable)),
             rounds_used: self.w.rounds_used,
             can_repair: self.can_repair(&blocking),
@@ -2943,8 +3264,8 @@ impl Engine {
     fn finish(mut self) -> Decision {
         if !self.before.phase.terminal() {
             self.plan();
-            self.update_line();
         }
+        self.publish(None);
         // Nothing but the version differs, so a repeated observation writes nothing.
         let version = std::mem::replace(&mut self.w.version, self.before.version);
         if self.w != self.before {
@@ -2954,8 +3275,22 @@ impl Engine {
             workflow: self.w,
             outcomes: self.outcomes,
             rules: self.rules,
-            answers: self.answers,
+            moves: self.moves,
         }
+    }
+}
+
+/// The name of a Gate whose receipt is not read yet.
+fn unnamed(number: u32) -> String {
+    format!("#{number}")
+}
+
+/// The part of the ledger that all workflows of a repository share.
+fn shared(ledger: &Ledger) -> Ledger {
+    Ledger {
+        lines: ledger.lines.clone(),
+        findings: ledger.findings.clone(),
+        ..Ledger::default()
     }
 }
 

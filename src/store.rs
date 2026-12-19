@@ -166,7 +166,7 @@ impl Store {
         let mut before = workflow.clone();
         before.version = 0;
         before.ledger.effects.clear();
-        save(&tx, &before, &workflow, &[])?;
+        save(&tx, &before, &workflow)?;
         tx.execute(
             "INSERT INTO commands VALUES (?1, ?2, 'admit', ?3, ?4, ?5)",
             params![
@@ -197,7 +197,7 @@ impl Store {
         let before = authorized(&tx, principal, Capability::Observe, workflow_id)?;
         permit_facts(principal, &before, observation)?;
         let decision = engine::decide(&before, observation);
-        commit(&tx, &before, &decision, earliest(&before, observation))?;
+        commit(&tx, &before, &decision)?;
         tx.commit()?;
         Ok(decision)
     }
@@ -213,7 +213,7 @@ impl Store {
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
         permit_facts(principal, &before, observation)?;
         let decision = engine::decide(&before, observation);
-        commit(&tx, &before, &decision, earliest(&before, observation))?;
+        commit(&tx, &before, &decision)?;
         let workflow = decision.workflow;
         let project = &workflow.admission.project_id;
         let writes_tickets = principal.may(Capability::WriteTicket, project, Some(workflow_id));
@@ -230,7 +230,7 @@ impl Store {
                 continue;
             }
             let next = engine::claim(&workflow, effect.sequence, merge_known);
-            commit(&tx, &workflow, &next, None)?;
+            commit(&tx, &workflow, &next)?;
             if readable {
                 for scope in &effect.scopes {
                     tx.execute(
@@ -262,7 +262,7 @@ impl Store {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
         let decision = engine::settle_effect(&before, sequence, result)?;
-        commit(&tx, &before, &decision, None)?;
+        commit(&tx, &before, &decision)?;
         tx.commit()?;
         Ok(decision)
     }
@@ -272,7 +272,7 @@ impl Store {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
         let decision = engine::recover(&before);
-        commit(&tx, &before, &decision, None)?;
+        commit(&tx, &before, &decision)?;
         tx.commit()?;
         Ok(decision.workflow)
     }
@@ -313,7 +313,13 @@ impl Store {
             let before = load_history(&tx, &finding.repository)?;
             finding.withdrawn = Some(reason.to_owned());
             save_finding(&tx, &finding)?;
-            notify(&tx, &finding.repository, None, &before, at)?;
+            let withdrawn = Move {
+                at,
+                now: false,
+                before,
+                after: load_history(&tx, &finding.repository)?,
+            };
+            notify(&tx, &finding.repository, None, &[withdrawn])?;
         }
         tx.commit()?;
         Ok(())
@@ -427,7 +433,7 @@ fn load(tx: &Transaction<'_>, workflow_id: &str) -> Result<Workflow> {
     let mut ledger = load_history(tx, &workflow.admission.repository_key())?;
 
     let mut facts = tx.prepare(
-        "SELECT fact_key, payload_digest, outcome, version FROM facts WHERE workflow_id = ?1",
+        "SELECT fact_key, payload_digest, outcome, version, at FROM facts WHERE workflow_id = ?1",
     )?;
     let mut rows = facts.query([workflow_id])?;
     while let Some(row) = rows.next()? {
@@ -436,6 +442,7 @@ fn load(tx: &Transaction<'_>, workflow_id: &str) -> Result<Workflow> {
             digest: row.get(1)?,
             outcome: decode(&format!("\"{outcome}\""), "fact outcome")?,
             version: row.get(3)?,
+            at: row.get(4)?,
         };
         ledger.facts.insert(row.get(0)?, recorded);
     }
@@ -487,32 +494,25 @@ fn load_findings(
 // Writing
 
 /// Saves a decision and tells the other open candidates about changed findings and PRs.
-fn commit(
-    tx: &Transaction<'_>,
-    before: &Workflow,
-    decision: &Decision,
-    at: Option<u64>,
-) -> Result<()> {
+fn commit(tx: &Transaction<'_>, before: &Workflow, decision: &Decision) -> Result<()> {
     let after = &decision.workflow;
-    save(tx, before, after, &decision.answers)?;
-    let (old, new) = (&before.ledger, &after.ledger);
-    if old.findings != new.findings || old.lines != new.lines {
-        let repository = after.admission.repository_key();
-        let id = Some(after.admission.workflow_id.as_str());
-        notify(tx, &repository, id, old, at)?;
-    }
-    Ok(())
+    save(tx, before, after)?;
+    let repository = after.admission.repository_key();
+    let id = Some(after.admission.workflow_id.as_str());
+    notify(tx, &repository, id, &decision.moves)
 }
 
-/// Computes the decision inputs of every other open candidate again.
-// ponytail: one step only. `decide` finds a decision that a chain of changes left behind.
+/// Computes the decision inputs of every other open candidate again. Each one gets the date of
+/// the first change that affects it, and can pass the change on to the workflows behind it.
 fn notify(
     tx: &Transaction<'_>,
     repository: &str,
     except: Option<&str>,
-    before: &Ledger,
-    at: Option<u64>,
+    moves: &[Move],
 ) -> Result<()> {
+    if moves.is_empty() {
+        return Ok(());
+    }
     let mut statement = tx.prepare(
         "SELECT workflow_id FROM workflows
          WHERE repository = ?1 AND phase NOT IN ('Completed', 'Cancelled') ORDER BY workflow_id",
@@ -522,24 +522,25 @@ fn notify(
         .collect::<rusqlite::Result<_>>()?;
     for id in ids.iter().filter(|id| Some(id.as_str()) != except) {
         let workflow = load(tx, id)?;
-        let mut old = workflow.clone();
-        old.ledger.findings.clone_from(&before.findings);
-        old.ledger.lines.clone_from(&before.lines);
-        let evidence = workflow.evidence_digest();
-        let approved = workflow.approvals.iter().map(|a| Some(a.candidate.clone()));
-        let affected = [workflow.candidate.clone()].into_iter().chain(approved);
-        let moved = affected.into_iter().any(|candidate| {
-            let judge = |w: &Workflow| {
-                let mut w = w.clone();
-                w.candidate.clone_from(&candidate);
+        let candidate = workflow.candidate.iter();
+        let approved = workflow.approvals.iter().chain(&workflow.offers);
+        let candidates: Vec<_> = candidate.chain(approved.map(|a| &a.candidate)).collect();
+        let affects = |change: &&Move| {
+            let judge = |history: &Ledger, candidate: &Candidate| {
+                let mut w = workflow.clone();
+                w.ledger.findings.clone_from(&history.findings);
+                w.ledger.lines.clone_from(&history.lines);
+                w.candidate = Some(candidate.clone());
                 w.evidence_digest()
             };
-            judge(&old) != judge(&workflow)
-        });
-        if !moved {
+            let undoes = !change.now || workflow.delivery.is_none();
+            let mut candidates = candidates.iter();
+            undoes && candidates.any(|c| judge(&change.before, c) != judge(&change.after, c))
+        };
+        let Some(at) = moves.iter().filter(affects).map(|change| change.at).min() else {
             continue;
-        }
-        let revision = digest(&(workflow.version, evidence));
+        };
+        let revision = digest(&(workflow.version, workflow.evidence_digest()));
         let observation = Observation {
             facts: vec![Fact {
                 at,
@@ -549,20 +550,9 @@ fn notify(
             merge: MergeRead::Unknown,
         };
         let next = engine::decide(&workflow, &observation);
-        save(tx, &workflow, &next.workflow, &next.answers)?;
+        commit(tx, &workflow, &next)?;
     }
     Ok(())
-}
-
-/// The first date of all facts that can cause a change. One unknown date makes it unknown.
-fn earliest(before: &Workflow, observation: &Observation) -> Option<u64> {
-    let merged = match &observation.merge {
-        MergeRead::Merged(merge) => Some(Some(merge.at)),
-        MergeRead::Unknown | MergeRead::Open => None,
-    };
-    let waiting = before.pending.iter().map(|pending| pending.fact.at);
-    let facts = observation.facts.iter().map(|fact| fact.at);
-    facts.chain(waiting).chain(merged).min().flatten()
 }
 
 /// Whether no lock and no earlier conflicting effect blocks this one.
@@ -594,12 +584,7 @@ fn free(tx: &Transaction<'_>, workflow_id: &str, effect: &Effect) -> Result<bool
 }
 
 /// Writes the difference between two values of one workflow.
-fn save(
-    tx: &Transaction<'_>,
-    before: &Workflow,
-    after: &Workflow,
-    answers: &[FindingAnswer],
-) -> Result<()> {
+fn save(tx: &Transaction<'_>, before: &Workflow, after: &Workflow) -> Result<()> {
     if before == after {
         return Ok(());
     }
@@ -629,15 +614,16 @@ fn save(
     for (key, recorded) in &after.ledger.facts {
         if before.ledger.facts.get(key) != Some(recorded) {
             tx.execute(
-                "INSERT INTO facts VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO facts VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT DO UPDATE SET payload_digest = excluded.payload_digest,
-                     outcome = excluded.outcome, version = excluded.version",
+                     outcome = excluded.outcome, version = excluded.version, at = excluded.at",
                 params![
                     id,
                     key,
                     recorded.digest,
                     tag(&recorded.outcome)?,
-                    recorded.version
+                    recorded.version,
+                    recorded.at
                 ],
             )?;
         }
@@ -692,25 +678,13 @@ fn save(
             save_finding(tx, finding)?;
         }
     }
-    for answer in answers {
-        // Only a verdict that its source corrected can answer the same request again.
-        tx.execute(
-            "INSERT INTO finding_answers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-             ON CONFLICT DO UPDATE SET answer = excluded.answer",
-            params![
-                answer.finding,
-                answer.workflow,
-                answer.round,
-                answer.recheck,
-                answer.slot,
-                answer.repository,
-                line_name(&answer.line),
-                answer.head,
-                answer.binding,
-                answer.evidence,
-                encode(&answer.answer)?
-            ],
-        )?;
+    for round in &after.rounds {
+        let old = before.rounds.iter().find(|old| old.number == round.number);
+        for (index, active) in round.history.iter().enumerate() {
+            if old.and_then(|old| old.history.get(index)) != Some(active) {
+                save_answers(tx, id, &repository, active)?;
+            }
+        }
     }
 
     for (subject, checks) in &after.checks {
@@ -767,6 +741,42 @@ fn save_evidence(
                 log
             ],
         )?;
+    }
+    Ok(())
+}
+
+/// Stores exactly the answers that the verdicts of an ended round give now.
+fn save_answers(
+    tx: &Transaction<'_>,
+    workflow: &str,
+    repository: &str,
+    active: &ActiveRound,
+) -> Result<()> {
+    let (line, change) = &active.judged;
+    tx.execute(
+        "DELETE FROM finding_answers WHERE workflow_id = ?1 AND round = ?2 AND recheck = ?3",
+        params![workflow, active.number, active.rechecks],
+    )?;
+    for slot in &active.slots {
+        let answers = slot.verdict.iter().flat_map(|verdict| &verdict.answers);
+        for (finding, answer) in answers.filter(|(id, _)| active.must_answer.contains(*id)) {
+            tx.execute(
+                "INSERT INTO finding_answers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    finding,
+                    workflow,
+                    active.number,
+                    active.rechecks,
+                    slot.slot,
+                    repository,
+                    line_name(line),
+                    change.head,
+                    active.binding,
+                    active.evidence,
+                    encode(answer)?
+                ],
+            )?;
+        }
     }
     Ok(())
 }

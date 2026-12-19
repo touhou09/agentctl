@@ -317,22 +317,6 @@ pub struct SourceFinding {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FindingAnswer {
-    pub finding: String,
-    pub workflow: String,
-    pub round: u32,
-    /// Zero for the full round. Each recheck gives its own answer, also for old digests.
-    pub recheck: u32,
-    pub slot: String,
-    pub repository: String,
-    pub line: Line,
-    pub head: String,
-    pub answer: Answer,
-    pub binding: String,
-    pub evidence: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RaisedFinding {
     pub class: String,
     pub paths: BTreeSet<String>,
@@ -500,6 +484,8 @@ pub struct SlotState {
     /// How often the reviewer of this slot was replaced.
     pub replacements: u32,
     pub reviewer: Option<String>,
+    /// Replaced reviewers. Their sources can still correct a verdict.
+    pub former: Vec<String>,
     pub result: Option<SlotResult>,
     pub verdict: Option<Verdict>,
 }
@@ -576,6 +562,7 @@ pub struct Void {
     pub version: u64,
 }
 
+/// An approved Gate, or with `at: None` an offered one whose decision is not read yet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub gate: String,
@@ -961,6 +948,8 @@ pub enum Outcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recorded {
     pub digest: String,
+    /// The least favorable date of all readings.
+    pub at: Option<u64>,
     pub outcome: Outcome,
     pub version: u64,
 }
@@ -971,6 +960,8 @@ pub struct Pending {
     pub fact: Fact,
     /// The fact waits for the merge state and not for an unknown object.
     pub needs_merge_state: bool,
+    /// Earlier values of a verdict that its source corrected. Their findings stay.
+    pub earlier: Vec<Verdict>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1003,6 +994,8 @@ pub struct Workflow {
     pub rounds_used: u32,
     pub supplements_used: u32,
     pub attempt: Option<Attempt>,
+    /// The attempt before the current one. It counts again if the current one never starts.
+    pub previous_attempt: Option<Attempt>,
     /// Signals that settled attempts added.
     pub added_signals: BTreeSet<Signal>,
     pub dispatches: Vec<Dispatch>,
@@ -1025,6 +1018,8 @@ pub struct Workflow {
     pub gate: Option<Gate>,
     pub gates_used: u32,
     pub past_gates: BTreeSet<String>,
+    /// Every Gate that the owner can still have approved, with the facts that voided it.
+    pub offers: Vec<Approval>,
     pub approvals: Vec<Approval>,
     pub merge: Option<Merge>,
     pub delivery: Option<Delivery>,
@@ -1043,6 +1038,16 @@ pub struct Decision {
     pub outcomes: Vec<(String, Outcome)>,
     /// The rules that ran, in order.
     pub rules: Vec<Rule>,
-    /// Answers that this decision adds. They are no part of the value, so they are stored once.
-    pub answers: Vec<FindingAnswer>,
+    /// Changes of the history that other workflows read, with their dates.
+    pub moves: Vec<Move>,
+}
+
+/// One change of the findings or PRs of the repository.
+#[derive(Clone, Debug)]
+pub struct Move {
+    pub at: Option<u64>,
+    /// `agentctl` caused it now, without a fact. It is later than every accepted merge.
+    pub now: bool,
+    pub before: Ledger,
+    pub after: Ledger,
 }

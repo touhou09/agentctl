@@ -515,14 +515,39 @@ impl Workflow {
         self.missing_comparisons().is_some()
             && self.policy.contract_check.is_some()
             && self.can_start_attempt()
-            && self.supplements_used == 0
+            && self.no_supplement_started()
             && self.rounds_used == 0
             && !other_signal
             && decision.floor < 2
     }
 
+    /// A planned supplement that never started keeps its number and can be planned again.
+    fn no_supplement_started(&self) -> bool {
+        self.ledger.effects.iter().all(|effect| {
+            // A plan that was withdrawn in this step still has the state `Planned`.
+            let unused = matches!(
+                effect.state,
+                EffectState::Planned | EffectState::Dropped | EffectState::NotApplied
+            );
+            match &effect.intent {
+                Intent::DispatchAttempt {
+                    kind: AttemptKind::Supplement,
+                    number,
+                    ..
+                } => unused && *number == self.last_attempt() + 1,
+                _ => true,
+            }
+        })
+    }
+
+    /// The number of the last attempt that started or is planned. It can be lower than
+    /// `attempts_used` if a plan ended before its start.
+    pub fn last_attempt(&self) -> u32 {
+        self.attempt.as_ref().map_or(0, |attempt| attempt.number)
+    }
+
     pub fn attempts_remain(&self) -> bool {
-        self.attempts_used
+        self.last_attempt()
             < self
                 .policy
                 .max_attempts

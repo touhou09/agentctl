@@ -26,6 +26,9 @@ if [ "${1-}" != --limited ]; then
   ' "$limit" scripts/ci.sh --limited < /dev/null
 fi
 
+# These narrow the generated tests to some seeds, so they must not reach the checks.
+unset AGENTCTL_SEED AGENTCTL_CASES AGENTCTL_TRACE
+
 # Fail on a missing toolchain instead of downloading it.
 export RUSTUP_AUTO_INSTALL=0
 

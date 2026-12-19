@@ -25,6 +25,7 @@ CREATE TABLE facts (
     payload_digest TEXT NOT NULL,
     outcome        TEXT NOT NULL,
     version        INTEGER NOT NULL,
+    at             INTEGER,
     PRIMARY KEY (workflow_id, fact_key)
 ) STRICT;
 
