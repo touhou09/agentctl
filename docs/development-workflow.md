@@ -1,0 +1,44 @@
+# Development workflow
+
+## Checks
+
+Use a scoped worktree branch, check local/native ownership before edits, and write acceptance tests before implementing new behavior. Run the repository checks at the intended review revision. The GitHub Actions Rust job runs the format, lint and test commands.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-targets --all-features --locked
+cargo build --locked
+git diff --check
+```
+
+Run the direct protocol smoke from the checkout after building.
+
+```sh
+target/debug/agentctl mcp --stdio --fixture < examples/mcp-session.jsonl
+```
+
+Expect initialization with protocol `2025-11-25`, a two-tool list, `workflow_status`, `request_preview` with `persisted: false`, JSON-RPC error `-32602` for an unavailable tool, and an `invalid_arguments` tool error for the extra command field. The synthetic input closes at EOF. The automated example test checks this same sequence.
+
+## Verification map
+
+All executable checks in this table are ordinary subprocesses of the built `agentctl` binary. They do not require an external model account, live ticket system or native runtime connection.
+
+| User-facing feature | Entry point and acceptance | Automated evidence in `tests/fixture_interface.rs` |
+| --- | --- | --- |
+| Status query and request preview | CLI fixture commands and `tools/call`, same structured JSON, fixed synthetic scope, repeated preview deterministic, fixture state unchanged | `cli_and_stdio_use_the_same_machine_readable_fixture_contract` |
+| MCP connection and discovery | `mcp --stdio --fixture`, handshake, initialized notification, ping, fixed list and annotations, no pagination, lifecycle rejection | `stdio_negotiates_lifecycle_and_advertises_only_two_read_only_tools` |
+| Permission boundary | Reject execution, approval, ticket mutation, unsupported resource/task methods and claimed role | `stdio_rejects_unsupported_tools_methods_and_capability_claims` |
+| Input boundary | Reject arbitrary path/command, extra fields, unknown IDs, invalid types/kind and malformed tool arguments with bounded errors | `stdio_rejects_paths_commands_extra_fields_and_out_of_scope_identifiers` |
+| Protocol recovery | Invalid JSON, UTF-8, envelope and handshake, errors without unauthorized state transition, subsequent valid calls | `malformed_frames_do_not_advance_lifecycle_or_leak_arguments` |
+| Protocol framing limit | Frame with exactly 16 KiB accepted. Oversized or unterminated frame produces one error, connection closes and exits nonzero. | `stdio_enforces_size_and_delimiter` |
+| Opt-in boundary | Incomplete MCP flags, paths and unsupported CLI verbs produce nonzero exit with structured error | `cli_requires_explicit_fixture_scope_and_rejects_untrusted_arguments` |
+| Reproducible example | Send the checked-in synthetic request file to executable and verify response IDs, list, status, preview and denied calls | `documented_session_is_reproducible` |
+
+Record the exact revision, relevant commands, actual results and limitations. A fixture result proves the fixture contract. Live system acceptance requires an authorized test of the intended native identity, source data and environment. Any later change to the relevant code, tests, environment or acceptance invalidates affected evidence.
+
+## Public change and review
+
+Screen staged changes, commit message and PR text against the locally maintained internal-name denylist and manually inspect for private paths, identities, endpoints, tickets, logs and credentials. Check the public Git identity and respect applicable signing requirements. Use only generic, synthetic examples in this repository.
+
+Have an independent reviewer inspect the exact head and its diff against the intended base, requirements, security boundary and tests. Record the reviewed SHA, reviewer, findings, disposition and limits. Re-review changes and rerun affected checks after fixes. Limit full reviews to three, then record follow-up and obtain the applicable owner decision. Missing independent evidence is inconclusive. After opening a PR, observe current-head CI and reviews, address actionable findings and report pending items. The owner merges after the required checks and decision.
