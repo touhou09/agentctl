@@ -79,12 +79,23 @@ Each project has one owner-controlled policy file. It lives outside the reposito
 {
   "project_id": "demo-project",
   "roles": {
-    "implementer": {"provider": "example", "model": "example-model-1", "effort": "high"},
-    "reviewers": [{"slot": "review-a", "provider": "example-2", "model": "example-model-2", "effort": "high"}],
+    "implementer": {"provider": "example", "family": "family-1", "model": "example-model-1", "effort": "high"},
+    "reviewers": [
+      {"slot": "review-a", "provider": "example-2", "family": "family-2", "model": "example-model-2", "effort": "high"},
+      {"slot": "review-b", "provider": "example-3", "family": "family-3", "model": "example-model-3", "effort": "high"}
+    ],
     "lead": null,
     "research": null
   },
-  "required_checks": ["rust"],
+  "review_paths": {
+    "src/status/**": ["routine"],
+    "tests/**": ["routine"],
+    "src/grants/**": ["authority"],
+    "migrations/**": ["migration"],
+    "scripts/ci.sh": ["checks_changed"]
+  },
+  "required_checks": ["rust", "contract"],
+  "contract_check": "contract",
   "max_attempts": 4,
   "check_timeout_minutes": 60,
   "allow_paid_api": false
@@ -93,8 +104,44 @@ Each project has one owner-controlled policy file. It lives outside the reposito
 
 - Every model call names its provider, model and effort. The dispatch receipt must report the same effective values. A missing or different value opens a hold. The worker is not restarted.
 - There is no downgrade, substitution or paid fallback. Only the owner changes a pin, and the new policy digest invalidates earlier evidence.
-- A reviewer must be a different agent session from every implementation attempt in the workflow. The policy can also require a different provider.
+- A reviewer must be a different agent session from every implementation attempt in the workflow. The policy can also require a different model family.
 - `lead` is used only when two or more owned workstreams must be ordered. `research` is used only when a material unknown blocks the brief. Both are `null` by default.
+- `reviewers` lists the available slots in order. The [review decision](#review-decision-planned) says how many of them a candidate needs. It can be none.
+- `review_paths` maps changed paths to review signals. It can add a signal. It cannot remove a signal or lower the level of one. `routine` means only that the path itself adds no signal. The owner uses it only for code that cannot touch stored data, personal data, permissions, concurrency or recovery. It says nothing about the public contract.
+- `family` is the model family that the owner assigned to the pinned model. The same family from two providers is still one family. The engine never takes the family from a reviewer.
+- `contract_check` names the required check that compares the public contract. See the [review decision](#review-decision-planned).
+
+### Review decision (planned)
+
+Local checks run for every candidate. A reviewer is a model call, so it runs only when the review decision requires it. The decision is a pure function of the six inputs below. No model and no caller makes it.
+
+| Input | Content | Effect |
+| --- | --- | --- |
+| Ticket | The signals declared in the accepted brief, or an explicit "none". The implementer can add a signal when the attempt settles. | Raises the level. A missing declaration is `unclear`. |
+| Actual diff | Changed paths and changed tests between the bound base and head | Each path gets its signals from the policy. A path that no pattern matches is `unclear`. Work without a diff is also `unclear`. A changed or removed existing test is `checks_changed`. |
+| Policy | `review_paths` and `reviewers` from the stored snapshot | A branch cannot change its own rules |
+| Coverage | For each scenario ID, the assertions that ran and their results, as reported by the required checks for this subject | A scenario without a passing assertion is `uncovered`. A check that reports no scenario IDs gives no coverage. |
+| Contract | The result of `contract_check` for this subject: `unchanged` or `changed`. It compares the complete public contract of the head with the contract of the bound base: CLI and MCP arguments, output, errors and documented limits. | Only `unchanged` adds no signal. `changed`, no result, a partial comparison or a policy without `contract_check` is `public_contract`. |
+| PR history | The reviewer floor of the PR: none, one or two slots | The decision never has fewer slots than the floor |
+
+The contract comparison uses the base, so a branch cannot hide a change when it updates a stored baseline or an expected value. `changed` is a result and not a failed check, so it leads to a review and not to a repair.
+
+The [development workflow](development-workflow.md#levels) defines each signal. The highest level applies.
+
+| Signals | Decision | Slots |
+| --- | --- | --- |
+| `migration`, `personal_data`, `public_contract` | `required` | The first two slots. Their model families must differ. Different providers are not enough. |
+| `unclear`, `boundary`, `concurrency`, `recovery`, `authority`, `checks_changed`, `uncovered` | `required` | The first slot |
+| Only `routine`, with contract `unchanged` and no reviewer floor | `not_required` | None |
+
+- The engine decides in `Verifying`, when the final candidate is known: the attempt settled, the source confirmed the PR or artifact, and `checks_passed` is true. A commit, a design or work in progress never starts a reviewer.
+- The decision is stored with the binding, the evidence digest, the inputs and the signals. It counts only while both digests are current. When one of them changes, the engine decides again.
+- **Reviewer floor.** The transaction that opens a round raises the floor of the PR to the number of slots in that round. The floor is stored per PR, outside the workflow value. It never falls, and it applies to every later workflow on that PR. A repair or a new workflow cannot remove the reviewers that the PR needed before.
+- A follow-up on another PR or artifact starts with the floor of the workflow that it follows, because the engine cannot prove that the risky part was left behind.
+- The floor carries a number of reviewers and nothing else. It carries no verdict, check result or approval. Each workflow needs its own current checks, verdicts and Gate. Open blocking findings of the PR stay open on their patch in the next workflow.
+- The decision stores the floor and the workflow and round that set it. Two PRs with the same ticket, diff, policy, coverage and contract can therefore get different decisions, and the record shows that the history is the reason. With the same history the decision is the same.
+- X6 opens hold `prerequisite` if the policy has fewer usable slots than the decision needs, if two needed slots have the same family, or if the family of one of them is missing. The level does not fall.
+- `not_required` is a result of its own. It is not a verdict, and it creates no round. A round always has at least one slot, so "every slot passed" is never true for an empty round. A required review without a usable verdict stays missing (rule 15).
 
 ## Workflow (planned)
 
@@ -106,7 +153,7 @@ A workflow value has six parts.
 | --- | --- |
 | Phase | One value from the table below |
 | Binding | The exact thing being judged (see below) |
-| Evidence | Check results by subject, pending facts, open findings, the active review round and the current Gate |
+| Evidence | Check results by subject, pending facts, the review decision, open findings, the active review round and the current Gate |
 | Counters | `attempts_used` and `rounds_used`. Both only rise. |
 | Holds | Open reasons why no new effect may start |
 | Delivery | The receipt of the accepted merge or artifact, once it exists |
@@ -114,11 +161,11 @@ A workflow value has six parts.
 The **binding** is one digest over:
 
 - For code: repository, PR, base ref, base SHA and head SHA. For other work: the digest of an immutable artifact.
-- The acceptance criteria, the set of required evidence, and the policy snapshot.
+- The acceptance criteria with their scenario IDs and declared review signals, the set of required evidence, and the policy snapshot.
 
 A change to any field creates a new binding. Evidence, verdicts and Gates of the old binding stay in history and no longer count. This covers a retargeted PR, a moved base and a changed policy even when the head SHA is the same. Open blocking findings are the exception: they follow the patch, which is identified by the head SHA or artifact digest, and not the binding.
 
-The binding says what is judged. The **evidence digest** says which check results it was judged on. It covers the newest result of every required check: check name, run ID, attempt, job ID and conclusion. Each verdict and each Gate stores both digests and counts only while both are current. A CI rerun therefore voids an approval even when the binding did not change.
+The binding says what is judged. The **evidence digest** says which check results it was judged on. It covers the newest result of every required check: check name, run ID, attempt, job ID, conclusion, reported coverage and contract result. Each review decision, each verdict and each Gate stores both digests and counts only while both are current. A CI rerun therefore voids an approval even when the binding did not change.
 
 A check result belongs to a **subject**: repository, PR, base SHA, head SHA and check name, or the artifact digest. The engine stores every result under its subject in every phase. The newest run and attempt for a subject is the current one, and an attempt that has started but not finished counts as "no final result". An older attempt that arrives late never replaces a newer one. A result without a provable subject does not count.
 
@@ -138,7 +185,7 @@ One workflow run can hold several jobs, and they share its run ID and attempt. E
 
 ### How a fact is applied
 
-Events are facts from an authority. A caller cannot submit a conclusion such as "review passed". The engine derives it. Each fact goes through the same steps in order, and the first match ends the process.
+Events are facts from an authority. A caller cannot submit a conclusion such as "review passed" or "review not required". The engine derives it. Each fact goes through the same steps in order, and the first match ends the process.
 
 1. **Duplicate.** The fact key is already stored. The same digest returns the stored outcome. A different digest opens a `conflict` hold.
 2. **Cross-cutting rule.** Rules X1–X7 below.
@@ -153,13 +200,14 @@ A fact key comes from the source object and its version, not from the act of obs
 
 ### Phase rules
 
-Four guards are used by name.
+Five guards are used by name.
 
 | Guard | True when |
 | --- | --- |
 | `checks_final` | Every required check has a final current result for the subject of the binding |
 | `checks_passed` | `checks_final`, and all of those results passed |
 | `needs_repair` | `checks_final`, and either a required check failed, or a blocking finding is open on this patch and fewer than three rounds are used |
+| `review_required` | The current review decision names at least one slot. This is always true when the PR has a reviewer floor. |
 | `can_repair` | The repair is inside the admitted scope, its dispatch is authorized, and attempts remain: `attempts_used < max_attempts + granted_attempts` |
 
 `attempts_used` counts every implementation attempt, including the first and every repair. It rises in the transaction that plans the dispatch. With `max_attempts: 1` the first attempt is the only one, so no repair is dispatched without an owner grant.
@@ -167,7 +215,7 @@ Four guards are used by name.
 | # | Phase | Fact and guard | Next phase | Effect |
 | --- | --- | --- | --- | --- |
 | 1 | none | Owner admitted a request with scope, ticket, ticket disposition and a valid policy | `Planning` | Dispatch research or lead if the policy and the request need it |
-| 2 | `Planning` | Brief accepted: acceptance and scope are recorded, pins resolve, support attempts settled, and attempts remain | `Implementing` | Dispatch attempt |
+| 2 | `Planning` | Brief accepted: acceptance scenarios, review signals and scope are recorded, pins resolve, support attempts settled, and attempts remain | `Implementing` | Dispatch attempt |
 | 2a | `Planning` | Same as 2, but no attempts remain | `Planning` + hold `owner_direction` | None |
 | 3 | `Implementing` | Dispatch receipt matches worker, checkout, model and effort | `Implementing` | None |
 | 4 | `Implementing` | Attempt settled as succeeded, and the source confirms the candidate (for code, an open PR at the expected head) | `Verifying` | None |
@@ -175,15 +223,16 @@ Four guards are used by name.
 | 6 | `Verifying` | Not `checks_final` | `Verifying` | Request each check that has no run, once per subject, if the policy allows it. Otherwise X6 applies. See "Check requests". |
 | 7 | `Verifying` | `needs_repair` and `can_repair` | `Implementing` | Dispatch repair |
 | 8 | `Verifying` | `needs_repair`, and not `can_repair` | `Verifying` + hold `owner_direction` | None |
-| 9 | `Verifying` | `checks_passed`, not `needs_repair`, no blocking finding is open on this patch, and an earlier round was completed. The latest completed round passed on the same patch, acceptance and reviewer slots. | `Reviewing`, same round reopened | Dispatch a recheck to every slot |
-| 10 | `Verifying` | `checks_passed`, not `needs_repair`, rule 9 does not apply, and fewer than three rounds are used | `Reviewing`, new round | Dispatch every required slot |
-| 11 | `Verifying` | `checks_passed`, not `needs_repair`, rule 9 does not apply, and three rounds are used | `AwaitingOwner` (`Disposition`) | Propose follow-up, request Gate |
+| 8a | `Verifying` | `checks_passed`, not `needs_repair`, and not `review_required` | `AwaitingOwner` (`Accept`) | Store the decision `not_required`, request Gate. No reviewer is dispatched. |
+| 9 | `Verifying` | `checks_passed`, not `needs_repair`, `review_required`, no blocking finding is open on this patch, and an earlier round was completed. The latest completed round passed on the same patch, acceptance and reviewer slots. | `Reviewing`, same round reopened | Dispatch a recheck to every slot |
+| 10 | `Verifying` | `checks_passed`, not `needs_repair`, `review_required`, rule 9 does not apply, and fewer than three rounds are used | `Reviewing`, new round | Dispatch every slot that the decision names |
+| 11 | `Verifying` | `checks_passed`, not `needs_repair`, `review_required`, rule 9 does not apply, and three rounds are used | `AwaitingOwner` (`Disposition`) | Store the review outcome: `blocked` if a blocking finding is open on this patch, otherwise `exhausted`. Propose follow-up, request Gate. |
 | 12 | `Reviewing` | Verdict from a settled reviewer, and another slot is open | `Reviewing` | None |
 | 13 | `Reviewing` | Last slot settled, any slot has a blocking finding, fewer than three rounds are used, and `can_repair` | `Implementing` | Dispatch repair |
 | 13a | `Reviewing` | Same as 13, but not `can_repair` | `Reviewing` + hold `owner_direction` | None. The round is closed and its findings are kept. |
-| 14 | `Reviewing` | Last slot settled, any slot has a blocking finding, and three rounds are used | `AwaitingOwner` (`Disposition`) | Propose follow-up, request Gate |
+| 14 | `Reviewing` | Last slot settled, any slot has a blocking finding, and three rounds are used | `AwaitingOwner` (`Disposition`) | Store the review outcome `blocked`. Propose follow-up, request Gate. |
 | 15 | `Reviewing` | Last slot settled, no blocking finding, and a slot has no usable verdict | `Reviewing` + hold `review_inconclusive` | None |
-| 16 | `Reviewing` | Last slot settled, and every slot passed | `AwaitingOwner` (`Accept`) | Request Gate |
+| 16 | `Reviewing` | Last slot settled, and every slot passed | `AwaitingOwner` (`Accept`) | Store the review outcome `passed`, request Gate |
 | 17 | `AwaitingOwner` | Owner approved `Accept` for code, and the Gate matches the current binding and evidence digest | `AwaitingMerge` | None. The owner merges. |
 | 18 | `AwaitingOwner` | Same as 17, for other work | `Reconciling` | Record delivery, then plan the ticket write |
 | 19 | `AwaitingOwner` | Owner declined `Accept` | `Planning` + hold `owner_direction` | None |
@@ -192,6 +241,8 @@ Four guards are used by name.
 | 22 | `AwaitingMerge` | The PR was closed without a merge | `AwaitingMerge` + hold `owner_direction` | None |
 | 23 | `Reconciling` | The Kanban shows the admitted disposition | `Completed` | None |
 | 24 | `Stopping` | Every attempt is settled or proven never started, and no effect is unknown | `Cancelled` | None |
+
+Only rules 9 and 10 start reviewers. The one exception is a replacement for the same slot of an open round (hold `review_inconclusive`). Rules 9 and 10 need `checks_passed`, so no round starts while a check is missing, running or failed.
 
 Rule 9 needs an earlier passed round. If no round was completed, for example because the first one was superseded, rule 10 or 11 applies.
 
@@ -212,10 +263,10 @@ These apply in every nonterminal phase unless the row says otherwise.
 | X3 | The current Gate was revoked, in `AwaitingOwner` or `AwaitingMerge` | Void the decision. Go to `AwaitingOwner` + hold `owner_direction`. A new owner decision is required. |
 | X4 | The owner stopped the workflow | Go to `Stopping`. Request a native stop for live attempts. Keep any delivery receipt. |
 | X5 | The result of an effect is unknown | Open hold `effect_unknown`. Keep its conflict locks. |
-| X6 | A required model, identity, permission, policy or source is unavailable. Or a required check has no run and may not be requested. Or `check_timeout_minutes` passed without a final result. | Open hold `prerequisite`. It names the missing item. |
+| X6 | A required model, reviewer slot, identity, permission, policy or source is unavailable. Or two required slots do not have two known, different model families. Or a required check has no run and may not be requested. Or `check_timeout_minutes` passed without a final result. | Open hold `prerequisite`. It names the missing item. |
 | X7 | A newer attempt of a required check started or finished on the unchanged binding, in `Reviewing`, `AwaitingOwner` or `AwaitingMerge` | Store the result. Void the Gate and any approval, close the active round as superseded, and go to `Verifying`. This applies to a pass as well as a failure. |
 
-After X7 the normal rules lead to delivery again. A failure goes to rule 7 or 8. A pass with an open blocking finding also goes to rule 7 or 8, or to rule 11 after three rounds. Any other pass goes to rule 9 if an earlier round passed, where every slot confirms the new evidence, and then to a new Gate. Without an earlier passed round it goes to rule 10 or 11. The old approval never becomes valid again.
+After X7 the normal rules lead to delivery again. A failure goes to rule 7 or 8. A pass with an open blocking finding also goes to rule 7 or 8, or to rule 11 after three rounds. Any other pass goes to rule 8a if no review is required, and then to a new Gate. If a review is required, it goes to rule 9 if an earlier round passed, where every slot confirms the new evidence, and then to a new Gate. Without an earlier passed round it goes to rule 10 or 11. The old approval never becomes valid again.
 
 ### Merge order
 
@@ -248,23 +299,36 @@ A hold stops effects. It does not stop facts, and it does not hide the phase. On
 | `prerequisite` | Fresh evidence from the source for that exact prerequisite |
 | `conflict` | Reconciliation against the source |
 | `foreign_change` | A decision by the owner of the changed branch or worktree |
-| `review_inconclusive` | A replacement reviewer for the same slot, allowed by the policy or the owner. The round number does not change. |
-| `owner_direction` | A new owner instruction: grant a named number of extra attempts or a named scope for this workflow, change the acceptance, request a new Gate, or stop. A grant is stored as an owner decision. It does not change the policy snapshot or the round limit. |
+| `review_inconclusive` | A replacement reviewer for the same slot, allowed by the policy or the owner. Two required slots still need different model families. The round number does not change. |
+| `owner_direction` | A new owner instruction: grant a named number of extra attempts or a named scope for this workflow, change the acceptance, request a new Gate with the purpose that the phase rules give, or stop. A grant is stored as an owner decision. It does not change the policy snapshot or the round limit. |
 | `unaccepted_merge` | An owner decision bound to the actual merge commit. It records a reconciled delivery and goes to `Reconciling`, or it opens a follow-up and goes to `Stopping`. |
 | `ticket_write` | The Kanban shows the admitted disposition, or the write guard is proven and the owner authorizes a new write |
 
 ### Review rounds
+
+These rules apply only when the review decision is `required`.
 
 - Opening a round reserves one number and all required slots in one transaction. The count rises by one per round, not per reviewer, and never falls.
 - A slot result needs a settled reviewer, the active round and the current binding. Each slot counts once. Late results from superseded rounds stay in history.
 - One pass is not enough. The engine waits until every required slot has settled. An unknown reviewer is neither a pass nor a failure.
 - A blocking finding stays open on its patch until the reviewer who raised it withdraws it with a reason. A moved base, a CI rerun or a superseded round does not close it. After a repair, the next round checks whether the fix resolves it.
 - Rule 9 reopens a passed round when only the base, PR identity, evidence set, check results or policy moved. Every slot must confirm the new binding and evidence, and the old verdicts do not count. A changed patch, acceptance or reviewer slot always needs a full round.
-- Three full rounds is the limit. After that the engine proposes a follow-up and asks the owner. That decision cannot turn a blocking finding or missing evidence into a pass. The follow-up is a new workflow, and it can adopt the same PR.
+- Three full rounds is the limit, not a target. After that the engine proposes a follow-up and asks the owner. That decision cannot turn a blocking finding or missing evidence into a pass. The follow-up is a new workflow, and it can adopt the same PR after this workflow has ended. The reviewer floor of the PR stays.
 
 ### Owner Gate
 
-A Gate stores its purpose, its binding, its evidence digest, the digest of the review result and the native Gate ID. An approval counts only while that binding and that evidence are current. Green CI and a passing review are not an approval. A preview, a client confirmation or text in a ticket is not an approval.
+A Gate stores its purpose, its binding, its evidence digest, the digest of the review outcome and the native Gate ID. The engine derives exactly one review outcome, and the Gate request shows it.
+
+| Purpose | Review outcome | Evidence in the Gate | Owner decision |
+| --- | --- | --- | --- |
+| `Accept` (rule 16) | `passed` | The passing verdict of every required slot | Approve (rule 17 or 18) or decline (rule 19) |
+| `Accept` (rule 8a) | `not_required` | The stored decision with its inputs. No reviewer ran. | Approve (rule 17 or 18) or decline (rule 19) |
+| `Disposition` (rule 14, or rule 11 with an open finding) | `blocked` | The open blocking findings, the settled verdicts and the three used rounds | Follow-up or stop (rule 20) |
+| `Disposition` (rule 11 without an open finding) | `exhausted` | The three used rounds, and the reason why no passed round applies to this patch | Follow-up or stop (rule 20) |
+
+A `Disposition` Gate never authorizes a merge. `blocked` and `exhausted` are never shown as `passed` or `not_required`. An approval on a `Disposition` Gate is not applicable and changes nothing, and a merge in that state is X1. After a revoked Gate, the new Gate has the same purpose and outcome while the binding and the evidence are current.
+
+An approval counts only while that binding and that evidence are current. Green CI, a passing review and `not_required` are not an approval. A preview, a client confirmation or text in a ticket is not an approval.
 
 ### Delivery before ticket
 
@@ -278,7 +342,7 @@ The engine stores the delivery receipt before it plans any ticket write. For cod
 
 ### Acceptance cases
 
-M1 must test at least these cases. "Same result" means an equal phase, binding, evidence, counters, holds and delivery, and the same effects that are not dropped. The journal order can differ.
+M1 must test at least these cases. "Same result" means an equal phase, binding, evidence, counters, holds and delivery, and the same effects that are not dropped. The journal order can differ. All cases are planned. In A1–A21 the review decision is `required`. The [development workflow](development-workflow.md#worked-examples) shows how to write a case as a scenario.
 
 | # | Given | Order of facts | Expected |
 | --- | --- | --- | --- |
@@ -307,6 +371,20 @@ M1 must test at least these cases. "Same result" means an equal phase, binding, 
 | A19 | First round open, no completed round | A required check is rerun and passes | X7 supersedes round 1. Rule 9 does not apply. Rule 10 opens round 2. |
 | A20 | Required checks `lint` and `test` are two jobs of run 10, attempt 1 | Both pass, in any order, and each is polled twice | Two facts and two duplicates. No `conflict`. Rule 6 until both are final, then rule 10. |
 | A21 | State after A20 | Only `test` runs again as attempt 2 | X7 for `test`. The result of `lint` stays current. |
+| A22 | Brief declares no signal, every changed path is `routine`, every scenario is covered, the contract result is `unchanged`, the PR has no reviewer floor, attempt settled, PR confirmed | The last required check passes | Rule 8a: `AwaitingOwner` (`Accept`). Decision `not_required` is stored with its inputs. `rounds_used` is 0. No reviewer dispatch. |
+| A23 | Same as A22, with one difference: no signal declaration, a path without a pattern, a changed existing test, or a scenario without a passing assertion | The last required check passes | Rule 10 in each case, with one slot. The stored signal names the difference. |
+| A24 | Same as A22, but the diff changes a `migration` path. The policy has two slots, or only one. | The last required check passes | Two slots: rule 10 dispatches both. One slot: hold `prerequisite` and no dispatch. |
+| A25 | State after A22, PR open | A required check is rerun and passes. Or the base moves and the new checks pass. | X7 or X2 voids the Gate. Then rule 8a with a new decision and a new Gate. No reviewer dispatch. |
+| A26 | Review required, `Verifying` | A required check is missing, running or failed | Rule 6, 7 or 8. No reviewer dispatch. |
+| A27 | One review slot required, round open | The reviewer settles without a usable verdict | Rule 15: hold `review_inconclusive`. The outcome is neither passed nor `not_required`. |
+| A28 | Two slots because of a `migration` path, and round 1 has a blocking finding | The repair removes the `migration` path, and the checks pass | Floor two: rule 10 opens round 2 with both slots. Rule 8a does not apply. |
+| A29 | Decision stored, Gate request or reviewer dispatch `in_flight` | The process stops, and sync runs again | The stored decision is used. The effect is unknown until its receipt is read. No second Gate or reviewer. |
+| A30 | Same as A22, but the diff adds a public output field under `src/status/**`. The brief still declares no signal, the path is `routine`, new tests cover the field, and the branch updates the stored baseline. | The last required check passes, and the contract result is `changed` | Signal `public_contract`. Rule 10 with both slots. Rule 8a does not apply. |
+| A31 | Same as A22, but the contract check reports no result or compares only a part of the contract. Or the policy has no `contract_check`. | The last required check passes | Signal `public_contract` in each case. Rule 10 with both slots. |
+| A32 | An earlier workflow on the same PR opened a round with two slots and ended. A new workflow adopts the PR. Ticket, diff, policy, coverage and contract are the same as in A22. | The last required check of the new workflow passes | Floor two: rule 10 opens round 1 of the new workflow with both slots. The decision names the earlier round as the reason. Earlier checks and verdicts do not count. Only the history differs from A22. |
+| A33 | Two slots required. They have different providers and the same model family. Or one family is missing. | The last required check passes | Hold `prerequisite`. No dispatch. |
+| A34 | Round 3 open | The last slot settles, and one slot has a blocking finding. Then the owner approves, or the PR is merged. | Rule 14: `Disposition` with `blocked` and the open findings. The approval changes nothing. The merge is X1. No `AwaitingMerge`. |
+| A35 | Round 3 passed. A rerun then failed, and the repair changed the patch. | The last required check passes | Rule 11: `Disposition` with `exhausted`, because no passed round applies to the new patch. No finding is open. Approval and merge as in A34. |
 
 ## Ownership, storage and recovery (planned)
 
@@ -328,6 +406,7 @@ A timeout, an expired local lease or a missing observation does not prove that a
 | `effects` | `effect_id`, unique `(workflow_id, sequence)`, global queue order. Expected identity and version, state (`planned`, `in_flight`, `unknown`, `applied`, `not_applied`), receipt |
 | `effect_locks` | Unique active lock per conflict scope: a worktree, a PR or a ticket |
 | `ownership` | Unique active row per `(runtime_id, worktree_id)` across projects |
+| `pr_reviews` | Unique `(repository, pull_request)`. Reviewer floor (0, 1 or 2) that never falls, the workflow and round that set it, open blocking findings by patch, and at most one nonterminal workflow. It outlives the workflow. |
 | `deliveries` | `workflow_id`, and unique `(repository, pull_request)` or artifact digest |
 
 One transaction checks the workflow version, stores the fact, writes the next value and adds effects. A repeated command with the same key and arguments returns the stored outcome. The same key with other arguments is a conflict. The database stores no credentials, ticket bodies, transcripts or note content. Migrations are versioned and transactional.
@@ -341,7 +420,7 @@ An external system and SQLite cannot commit together. Each effect therefore foll
 3. **Record** the authoritative receipt, set `applied` or `not_applied`, and release the locks in one transaction.
 4. **If the result is unknown**, keep the locks and ask the authority about the same request. Retry only with the same ID and only when the authority guarantees one outcome. Never repeat it on a new Dispatch.
 
-After a crash, every `in_flight` effect is treated as unknown.
+After a crash, every `in_flight` effect is treated as unknown. The review decision is stored in the transaction that changes the phase and plans the Gate request or the reviewer dispatch. The same transaction raises the reviewer floor when it opens a round. Recovery uses the stored decision while its digests are current, so a restart cannot add or skip a reviewer.
 
 ### Guards that must be proven first
 
@@ -361,11 +440,11 @@ A brief is built from small modules. Each module has a revision, and a worker ge
 
 | Module | Content | Refresh when |
 | --- | --- | --- |
-| Goal | Outcome, acceptance, non-goals, ticket reference | The owner changes scope |
+| Goal | Outcome, acceptance scenarios, review signals, non-goals, ticket reference | The owner changes scope |
 | Ownership | Project rules, runtime and worktree identity, allowed paths and actions, model pin | Every new attempt |
 | Design | Decisions, open questions, evidence links | Research or a decision settles |
 | Implementation | Files in scope, tests, current revision | The candidate changes |
-| Review | Binding, criteria, commands, limits. Not the conclusions of the implementer or other reviewers. | Every round |
+| Review | Binding, the signals that required the review, scenarios and evidence, commands, limits. Not the conclusions of the implementer or other reviewers. | Every round |
 | Handoff | Done, pending, open holds, unsettled effects, native IDs | The session ends or compacts |
 
 Keep references and short evidence, not transcripts. A live worker is not restarted to save context. A durable conclusion goes to the knowledge base only when it is relevant and authorized, and it follows the rules of that store.
@@ -375,7 +454,7 @@ Keep references and short evidence, not transcripts. A live worker is not restar
 | Phase | Scope | Exit criteria |
 | --- | --- | --- |
 | M0 | Design, reuse audit, typed router, grant check, fixture CLI and stdio MCP | The checks in the [development workflow](development-workflow.md) pass |
-| M1 | Pure engine, full policy snapshot, SQLite, simulated effects | Each rule, hold and acceptance case (A1–A21) above has a test, and a test proves that at most one phase rule matches. Also: duplicate and conflicting keys, A → B → A, late verdicts, recheck without a new round, the three-round limit, same-head retarget and policy change, Gate revoked before an observed merge, concurrent claims, a crash around each effect step, delivery stored before the ticket write, migration rollback |
+| M1 | Pure engine, full policy snapshot, SQLite, simulated effects | Each rule, hold and acceptance case (A1–A35) above has a test, and a test proves that at most one phase rule matches. Each test names its case and asserts the expected state. A smoke run does not count. Also: the same inputs with the same PR history give the same review decision, the reviewer floor never falls, no round has zero slots, no `Disposition` Gate leads to `AwaitingMerge`, duplicate and conflicting keys, A → B → A, late verdicts, recheck without a new round, the three-round limit, same-head retarget and policy change, Gate revoked before an observed merge, concurrent claims, a crash around each effect step, delivery stored before the ticket write, migration rollback |
 | M2 | Read-only Orca adapter | Contract tests on recorded synthetic receipts. An authorized read-only run proves runtime, worktree, Dispatch, model and effort. Wrong runtime, historical Run, dirty checkout, unknown liveness and missing effort all open a hold. |
 | M3 | Native effects and owner Gate | The Orca guards above are proven. Tests cover takeover between read and write, an unknown earlier effect, a retry with the same ID, and a forged or stale approval. Real mutations need a separately authorized trial. |
 | M4 | GitHub and Kanban reconciliation | A disposable vault and test repository prove the delivery rules, an edit in Obsidian between read and write, a refused write and a crash after each step. Without a proven Kanban guard, M4 ships observation only. |
@@ -390,6 +469,10 @@ An HTTPS bridge trial is not part of this sequence. It needs its own scope and t
 | Holds are separate from the phase | Recovery does not need to restore a saved phase, and facts still apply while work is blocked | One `Blocked` state |
 | One binding digest, plus one evidence digest | Two comparisons cover what is judged and the results it was judged on | Separate staleness rules per field, or a binding that ignores CI reruns |
 | Facts that arrive early are kept as `pending` | Sources do not guarantee an order, and deduplication hides a second delivery | Dropping a fact that the current phase cannot use |
+| `not_required` is a stored outcome of its own | A skipped review and a missing review must not look the same, and an empty round would pass without a reviewer | A round with zero slots, or a synthetic pass |
+| The review decision is a pure function, and `unclear` requires a review | It can be repeated and audited, and missing information never lowers the level | A model that classifies its own change, or a review of every change |
+| A review is skipped only with proof that the public contract is unchanged | A path and a declaration cannot show that an output changed | Trust in a `routine` path and a declaration of "none" |
+| The reviewer floor belongs to the PR | A repair or a new workflow could otherwise drop the reviewers that the PR needed | A floor per workflow |
 | A PR must exist before verification of code | Every check and review then has a PR binding | Reviewing first and reassessing after the PR opens |
 | Ticket completion is observed, not assumed from a write | It works when the owner edits the card and when a write receipt is lost | Completion only from an `agentctl` write |
 | The workflow value is serialized in one row | The engine checks its own rules, and SQL constraints protect identity, order and delivery | One table per evidence type |
