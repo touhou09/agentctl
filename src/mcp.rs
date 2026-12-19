@@ -22,11 +22,7 @@ pub(crate) fn serve(mut reader: impl BufRead, mut writer: impl Write) -> io::Res
             return Ok(());
         }
         if size > MAX_FRAME_BYTES || frame.last() != Some(&b'\n') {
-            let response = rpc_error(
-                Value::Null,
-                -32600,
-                "Invalid stdio frame size or delimiter.",
-            );
+            let response = rpc_error(None, -32600, "Invalid stdio frame size or delimiter.");
             write_json_line(&mut writer, &response)?;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -36,7 +32,7 @@ pub(crate) fn serve(mut reader: impl BufRead, mut writer: impl Write) -> io::Res
 
         let response = match serde_json::from_slice(&frame) {
             Ok(message) => session.handle(message),
-            Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error.")),
+            Err(_) => Some(rpc_error(None, -32700, "Parse error.")),
         };
         if let Some(response) = response {
             write_json_line(&mut writer, &response)?;
@@ -93,23 +89,24 @@ struct CallParams {
 impl Session {
     fn handle(&mut self, message: Value) -> Option<Value> {
         let Some(fields) = message.as_object() else {
-            return Some(invalid_request());
-        };
-        let Some(method) = fields.get("method").and_then(Value::as_str) else {
-            return Some(invalid_request());
+            return Some(invalid_request(None));
         };
         let id = fields.get("id");
+        let readable_id = id.filter(|id| id.is_string() || id.is_i64() || id.is_u64());
+        let Some(method) = fields.get("method").and_then(Value::as_str) else {
+            return Some(invalid_request(readable_id.cloned()));
+        };
         if fields.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-            || id.is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+            || (id.is_some() && readable_id.is_none())
             || fields
                 .keys()
                 .any(|key| !matches!(key.as_str(), "jsonrpc" | "id" | "method" | "params"))
         {
-            return Some(invalid_request());
+            return Some(invalid_request(readable_id.cloned()));
         }
 
         let params = fields.get("params").cloned().unwrap_or_else(|| json!({}));
-        if let Some(id) = id {
+        if let Some(id) = readable_id {
             if !params.is_object() {
                 return Some(invalid_params(id.clone()));
             }
@@ -118,6 +115,7 @@ impl Session {
 
         if method == "notifications/initialized"
             && self.phase == Phase::AwaitInitialized
+            && params.is_object()
             && serde_json::from_value::<EmptyParams>(params).is_ok()
         {
             self.phase = Phase::Ready;
@@ -136,7 +134,7 @@ impl Session {
             }
             "initialize" => self.initialize(id, params),
             _ if self.phase != Phase::Ready => {
-                rpc_error(id, -32000, "MCP session is not initialized.")
+                rpc_error(Some(id), -32000, "MCP session is not initialized.")
             }
             "tools/list" => {
                 if serde_json::from_value::<EmptyParams>(params).is_err() {
@@ -149,15 +147,17 @@ impl Session {
                 rpc_result(id, json!({"tools": tools}))
             }
             "tools/call" => call_tool(id, params),
-            _ => rpc_error(id, -32601, "Method is unavailable."),
+            _ => rpc_error(Some(id), -32601, "Method is unavailable."),
         }
     }
 
     fn initialize(&mut self, id: Value, params: Value) -> Value {
         if self.phase != Phase::AwaitInitialize {
-            return rpc_error(id, -32000, "MCP session is already initialized.");
+            return rpc_error(Some(id), -32000, "MCP session is already initialized.");
         }
-        if serde_json::from_value::<InitializeParams>(params).is_err() {
+        if !params.get("clientInfo").is_some_and(Value::is_object)
+            || serde_json::from_value::<InitializeParams>(params).is_err()
+        {
             return invalid_params(id);
         }
         self.phase = Phase::AwaitInitialized;
@@ -178,7 +178,7 @@ fn call_tool(id: Value, params: Value) -> Value {
         return invalid_params(id);
     };
     let Some(operation) = Operation::from_name(&params.name) else {
-        return rpc_error(id, -32602, "Tool is unavailable.");
+        return rpc_error(Some(id), -32602, "Tool is unavailable.");
     };
 
     let (data, is_error) = match CommandRouter::dispatch(operation, Value::Object(params.arguments))
@@ -187,7 +187,7 @@ fn call_tool(id: Value, params: Value) -> Value {
         Err(error) => (serde_json::to_value(error), true),
     };
     let Ok(data) = data else {
-        return rpc_error(id, -32603, "Unable to encode tool result.");
+        return rpc_error(Some(id), -32603, "Unable to encode tool result.");
     };
     rpc_result(
         id,
@@ -203,14 +203,18 @@ fn rpc_result(id: Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-fn rpc_error(id: Value, code: i64, message: &'static str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+fn rpc_error(id: Option<Value>, code: i64, message: &'static str) -> Value {
+    let mut response = json!({"jsonrpc": "2.0", "error": {"code": code, "message": message}});
+    if let Some(id) = id {
+        response["id"] = id;
+    }
+    response
 }
 
-fn invalid_request() -> Value {
-    rpc_error(Value::Null, -32600, "Invalid JSON-RPC request.")
+fn invalid_request(id: Option<Value>) -> Value {
+    rpc_error(id, -32600, "Invalid JSON-RPC request.")
 }
 
 fn invalid_params(id: Value) -> Value {
-    rpc_error(id, -32602, "Invalid method parameters.")
+    rpc_error(Some(id), -32602, "Invalid method parameters.")
 }

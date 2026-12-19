@@ -188,8 +188,16 @@ impl Drop for McpClient {
 
 fn rpc_error(response: &Value, id: Value, code: i64) {
     assert_eq!(response["jsonrpc"], "2.0");
-    assert_eq!(response["id"], id);
+    if id.is_null() {
+        assert!(
+            response.get("id").is_none(),
+            "unreadable ID must be omitted: {response}"
+        );
+    } else {
+        assert_eq!(response.get("id"), Some(&id));
+    }
     assert_eq!(response["error"]["code"], code, "{response}");
+    assert!(response["error"]["message"].is_string());
     assert!(response.get("result").is_none());
 }
 
@@ -439,7 +447,7 @@ fn malformed_frames_do_not_advance_lifecycle_or_leak_arguments() {
     client.send(json!({"jsonrpc":"2.0", "id":null, "method":"ping"}));
     rpc_error(&client.receive(), Value::Null, -32600);
     client.send(json!({"jsonrpc":"1.0", "id":1, "method":"ping"}));
-    rpc_error(&client.receive(), Value::Null, -32600);
+    rpc_error(&client.receive(), json!(1), -32600);
 
     client.initialized();
     let invalid = client.request(json!(2), "initialize", json!({"protocolVersion": PROTOCOL}));
@@ -453,6 +461,89 @@ fn malformed_frames_do_not_advance_lifecycle_or_leak_arguments() {
     client.send(json!({"jsonrpc":"2.0", "method":"tools/call", "params":{"name":"preview_request", "arguments": preview_args()}}));
     let response = client.call(json!(4), "get_workflow_status", status_args());
     assert_eq!(tool_data(&response, json!(4), false), expected_status());
+    client.finish(true);
+}
+
+#[test]
+fn error_envelopes_preserve_readable_ids_and_omit_unreadable_ids() {
+    let mut client = McpClient::start();
+    client.send(json!({"jsonrpc":"1.0", "id":"readable-id", "method":"ping"}));
+    rpc_error(&client.receive(), json!("readable-id"), -32600);
+    client.send(json!({"jsonrpc":"2.0", "id":10}));
+    rpc_error(&client.receive(), json!(10), -32600);
+    client.send(json!({"jsonrpc":"2.0", "id":"shape-error", "method":"ping", "extra":true}));
+    rpc_error(&client.receive(), json!("shape-error"), -32600);
+
+    for id in [Value::Null, json!(true), json!([1]), json!({}), json!(1.5)] {
+        client.send(json!({"jsonrpc":"2.0", "id":id, "method":"ping"}));
+        rpc_error(&client.receive(), Value::Null, -32600);
+    }
+    client.send(json!({"id":null}));
+    rpc_error(&client.receive(), Value::Null, -32600);
+    client.send_raw(b"{invalid-json\n");
+    rpc_error(&client.receive(), Value::Null, -32700);
+
+    let bad_params = client.request(json!("params-error"), "ping", json!([]));
+    rpc_error(&bad_params, json!("params-error"), -32602);
+    let ping = client.request(json!("valid-request"), "ping", json!({}));
+    assert_eq!(
+        ping,
+        json!({"jsonrpc":"2.0", "id":"valid-request", "result":{}})
+    );
+    client.finish(true);
+}
+
+#[test]
+fn malformed_initialize_client_info_preserves_uninitialized_phase() {
+    let mut client = McpClient::start();
+    let invalid = client.request(
+        json!(1),
+        "initialize",
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": ["fixture-client", "1"]
+        }),
+    );
+    rpc_error(&invalid, json!(1), -32602);
+    let unready = client.request(json!(2), "tools/list", json!({}));
+    rpc_error(&unready, json!(2), -32000);
+
+    let initialized = client.initialize(json!(3), PROTOCOL);
+    assert_eq!(initialized["result"]["protocolVersion"], PROTOCOL);
+    client.initialized();
+    let listing = client.request(json!(4), "tools/list", json!({}));
+    assert_eq!(listing["result"]["tools"].as_array().unwrap().len(), 2);
+    client.finish(true);
+}
+
+#[test]
+fn malformed_initialized_notification_preserves_await_initialized_phase() {
+    let mut client = McpClient::start();
+    let initialization = client.initialize(json!(1), PROTOCOL);
+    assert_eq!(initialization["result"]["protocolVersion"], PROTOCOL);
+
+    for (offset, params) in [
+        json!([]),
+        json!([{}]),
+        Value::Null,
+        json!("unexpected"),
+        json!({"_meta": []}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        client.send(
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": params}),
+        );
+        let id = json!(10 + offset);
+        let unready = client.request(id.clone(), "tools/list", json!({}));
+        rpc_error(&unready, id, -32000);
+    }
+
+    client.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {"_meta": {"example": true}}}));
+    let listing = client.request(json!(20), "tools/list", json!({}));
+    assert_eq!(listing["result"]["tools"].as_array().unwrap().len(), 2);
     client.finish(true);
 }
 
@@ -477,6 +568,20 @@ fn stdio_enforces_size_and_delimiter() {
     incomplete.stdin.take();
     rpc_error(&incomplete.receive(), Value::Null, -32600);
     incomplete.finish(false);
+}
+
+#[test]
+fn inbound_frame_limit_preserves_long_response_correlation_ids() {
+    let mut client = McpClient::ready();
+    let id = json!("a".repeat(16_000));
+    let request = json!({"jsonrpc":"2.0", "id":id, "method":"tools/list"});
+    assert!(serde_json::to_vec(&request).unwrap().len() < MAX_FRAME_BYTES);
+    client.send(request);
+    let response = client.receive();
+    assert_eq!(response["id"], id);
+    assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 2);
+    assert!(serde_json::to_vec(&response).unwrap().len() >= MAX_FRAME_BYTES);
+    client.finish(true);
 }
 
 #[test]
