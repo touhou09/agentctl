@@ -2,197 +2,307 @@
 
 ## Scope
 
-`agentctl` is one Rust executable. Native CLI invocations are the ordinary human/operator entry point. An explicitly started local stdio MCP process exposes a restricted client interface. The Command Router owns command interpretation and dispatch. The Policy Engine defines authorization decisions. The Workflow Engine owns the lifecycle and decisions derived from verified events. Adapters translate between those contracts and external authorities.
+`agentctl` is one Rust executable that coordinates development work. It does not replace the systems that already own that work. Orca runs agents, the Obsidian Kanban holds tickets, and GitHub holds code, reviews and CI.
 
-M0 implements the CLI and MCP fixture commands, typed routing, validation, structured results and executable tests. The engine, persistent storage, authenticated external integrations and real workflow effects below are design contracts for subsequent milestones. There is no live workflow execution in M0.
+M0 ships a fixture CLI, an opt-in local stdio MCP server, the typed Command Router and the first part of the shared policy contract. All data is synthetic. The Workflow Engine, SQLite storage and every adapter to a live system are designs in this document. Their status is marked **planned**.
 
 ### Authorities
 
-| Data or operation | Authority | Planned local representation |
+`agentctl` stores references and receipts. It never becomes a second source for the facts below.
+
+| Fact | Authority | What `agentctl` keeps (planned) |
 | --- | --- | --- |
-| Execution, runtime placement, Run, Task, Dispatch, worker settlement and native Gates | Orca runtime on the owning execution host | Verified identity references and observation receipts |
-| Workflow coordination, deduplication, planned effects and recovery | Local `agentctl` SQLite database | Event journal, state, command receipts, outbox |
-| Ticket contents, ownership and ticket lifecycle | Existing Obsidian Kanban and its configured access path | Ticket reference, observed revision and minimal projection |
-| Curated project knowledge | Existing Obsidian knowledge base | Selected note references and reviewed conclusions |
-| Source revisions, pull requests, reviews and CI | Git repository and GitHub | Commit SHA, PR reference and revision-specific evidence |
-| Authorization for a goal or protected action | Authenticated owner, including applicable native Gate decisions | Decision receipt with purpose, scope and revision |
+| Execution: Run, Task, Dispatch, worker settlement, worktree ownership, native Gates | The Orca runtime that owns the worktree | Native IDs and observed receipts |
+| Tickets | The existing Obsidian Kanban | Ticket ID, observed version, admitted disposition |
+| Curated knowledge | The existing Obsidian knowledge base | References to the notes a task needs |
+| Source, PR, review threads, CI, merge | Git and GitHub | Commit SHAs, PR ID, check and merge receipts |
+| Approval | The owner | The decision receipt and what it was bound to |
+| Coordination: phase, deduplication, planned effects, recovery | The `agentctl` SQLite database | Everything |
 
-An unavailable authority yields an explicit unknown or blocked observation. Cached observations carry their source, revision and observation time. A local record never substitutes for an authoritative worker settlement, ticket write, GitHub result or owner decision.
-
-## Boundaries
+## Components
 
 ```mermaid
 flowchart LR
-    CLI[Native CLI] --> Router[Command Router]
+    CLI[CLI] --> Router[Command Router]
     MCP[Opt-in stdio MCP] --> Router
-    HTTPS[HTTPS adapter design only] -.-> Router
-    Router <-->|Authorization decision| Policy[Policy Engine]
-    Router --> Query[Scoped queries and previews]
-    Router -->|Authorized native commands only| Engine[Workflow Engine]
-    Engine --> Store[(SQLite)]
-    Store --> Effects[Effect executor]
-    Effects --> Orca[Orca runtime]
-    Effects --> Kanban[Obsidian Kanban and KB]
-    Effects --> GitHub[GitHub PR and CI]
-    Orca --> Events[Verified events]
-    Kanban --> Events
-    GitHub --> Events
-    Events --> Engine
+    HTTPS[HTTPS adapter, design only] -.-> Router
+    Router <-->|Grant check| Policy[Policy Engine]
+    Router --> Query[Status and preview]
+    Router -.->|Native commands only| Engine[Workflow Engine]
+    Engine -.-> Store[(SQLite)]
+    Store -.-> Effects[Effect executor]
+    Effects -.-> Sources[Orca, Kanban, GitHub]
+    Sources -.->|Observed facts| Engine
 ```
 
-Only the CLI, local MCP adapter, router and fixture query/preview handler in this diagram ship in M0. Its authorization boundary is the restricted typed command set and schema. The separate Policy Engine and native workflow path are planned. The personal HTTPS bridge is assessed separately in [the design-only reuse assessment](https-bridge-design.md). A process starts through an explicit invocation, processes an event or waits for an in-scope native observation and exits or returns to its caller. The MCP subprocess ends on EOF. There is no background scheduler, daemon, production hook, deployment step, additional language runtime or required telemetry.
+Solid lines exist in M0. Dotted lines are planned or design only.
 
 | Component | Contract |
 | --- | --- |
-| `cli`, `mcp` | Decode a bounded transport request, derive caller scope from the trusted entry point and return typed results. MCP advertises a fixed tool allowlist. |
-| `router` | Decode `Command`, validate identifiers, apply the authorization decision, check the expected revision and return `CommandOutput` or a stable `CommandError`. Read and preview handlers have no write capabilities. |
-| `policy` (planned) | Evaluate the trusted caller context, exact project scope, requested capability, revision and current owner-approved policy. Local and eligible remote interfaces use the same policy contract. No external client can acquire a native effect capability. |
-| `workflow` (planned) | Given state and a verified event, compute the next state and typed effect intents. It performs no IO or transport parsing. |
-| `store` (planned) | Atomically commit accepted events, the next state and pending effects. Enforce uniqueness and compare-and-swap state versions. |
-| `effects` and authority adapters (planned) | Revalidate current native ownership, authorization and observed revision, perform one permitted operation, then record its receipt or uncertainty. |
+| Entry points (`main.rs`, `mcp.rs`) | Decode a bounded request. Choose the `Grant` before reading any request content. Return typed JSON. |
+| Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`. Check the grant, then call one handler. Handlers for status and preview have no write access. |
+| Policy Engine (`policy.rs`) | Answer whether a grant permits an operation and covers a project. Refuse everything that is not listed. |
+| Workflow Engine (planned) | A pure function: `decide(&Workflow, &Fact) -> Decision`. A `Decision` holds the next workflow value and a list of typed effect intents. It performs no IO. |
+| Store (planned) | Commit a fact, the next workflow value and its effect intents in one transaction. |
+| Effect executor and adapters (planned) | Claim one eligible effect, apply it through the authority's own guard, and record the receipt. |
 
-The future engine's contract can be expressed in Rust terms as `decide(&Workflow, &VerifiedEvent) -> Result<Transition, TransitionError>`, where `Transition` contains `next_state` and a list of typed `EffectIntent` values. The router hands verified events to the engine. Each effect returns an observation through the event interface. Neither caller-controlled strings nor generated prompts select a shell command, a filesystem path, a model credential or an approval operation.
+There is no daemon, hook, scheduler or required telemetry. The planned `agentctl workflow sync <id>` reads the sources that matter in the current phase, applies new facts, runs eligible effects until none remain, and exits. Orca mail wakes the session that calls it.
 
-### Commands and permissions
+### Policy contract
 
-The M0 router's typed operations are `WorkflowStatus` and `RequestPreview`. Its result identifies the fixture source, and a preview says that no request was persisted. See the [MCP contract](gemini-mcp.md) for the concrete inputs and results.
+M0 implements `Grant { project, operations }`. Both entry points use the same fixture grant.
 
-The future command families below describe the authorization surface. Entry-point identity and the owner-approved project policy determine capabilities. A JSON role, client name, model suggestion, tool confirmation or ticket text does not confer authority.
+- The entry point chooses the grant. Request arguments, client names, `_meta` and claimed roles cannot change it.
+- Tool discovery and enforcement read the same grant, so a tool that is not granted is neither listed nor callable.
+- The router checks the operation before it decodes arguments.
+- A project outside the grant returns the same error as a project that does not exist.
 
-| Command family | External client (local or eligible remote, planned) | Native operator / assigned worker | Authenticated owner |
+From M1 the grant is derived from the channel, the authenticated principal and the policy snapshot of the workflow. The contract above stays the same. Capabilities per caller are:
+
+| Command family | External client | Native operator or assigned worker | Owner |
 | --- | --- | --- | --- |
-| Scoped status and non-persisting request preview | Allowed for explicitly exposed data | Allowed within project scope | Allowed within project scope |
-| Admit request and create or change ticket | Denied | Only with explicit goal and write authority | Explicitly authorize the admission/action |
-| Observe or reconcile a source | Denied through external tool surface | Within assigned scope and verified native identity | Within scope |
-| Advance, dispatch, resume or stop | Denied | Only for the exact owned workflow and authorized operation | Authorize protected action or take over through native rules |
-| Approve a Gate, change model/budget/policy | Denied | Denied on the owner's behalf | Decide through the applicable native mechanism |
-| Commit, push or open/update PR | Denied | Only when the goal grants those actions on its owned branch | Within scope |
-| Merge | Denied | Denied by the workflow contract | Merge manually after the applicable approval and checks |
-| Release or deploy | Denied | Outside scope | Outside scope |
+| Scoped status, stateless preview | Yes, for explicitly exposed data | Yes, in project scope | Yes |
+| Admit a request, write a ticket | No | Only with that explicit authority | Yes |
+| Observe or reconcile a source | No | In assigned scope, with verified native identity | Yes |
+| Dispatch, retry, stop | No | Only for the owned workflow | Yes |
+| Resolve a Gate, change model, budget or policy | No | No | Yes |
+| Commit, push, open or update a PR | No | Only when the goal grants it, on the owned branch | Yes |
+| Merge, release, deploy | No | No | The owner merges in GitHub. Release and deployment are out of scope. |
 
-The external client surface is constrained to a status projection and a stateless preview. Any real intake starts from the owner's explicit native admission of a proposed request. Requests from the external surface have no ability to reach an effect executor, change a ticket, resolve a Gate or control an agent. A later permitted personal HTTPS connection would receive only an owner-released minimized projection and non-persisting preview through the same typed router and Policy Engine. It has no live native calls. The Google product and policy limits are recorded in [the Gemini contract](gemini-mcp.md) and [HTTPS bridge assessment](https-bridge-design.md).
+An external client can never reach the effect executor. Real intake starts when the owner admits a request through the native path. See the [MCP contract](gemini-mcp.md) and the [HTTPS bridge assessment](https-bridge-design.md).
 
-## Workflow state and events (planned)
+### Project policy (planned)
 
-An admitted workflow has a stable `WorkflowId`, a `ProjectId`, a ticket reference, an explicit `WorkflowState`, monotonic `state_version`, exact policy snapshot, and current `RevisionRef`. For code, `RevisionRef` contains the repository ID, target branch/ref, reviewed base SHA, head SHA and canonical PR ID once a PR exists. An owner Gate for code requires that PR identity. For other deliverables it identifies an immutable artifact digest. An evidence binding records the `RevisionRef`, acceptance criteria digest, required check/evidence selection and receipt digests, verification environment and policy digest. The independent review plan and its settled verdicts are bound to the same evidence. A review performed before PR creation must be reassessed against the actual PR target, base, head and criteria before a Gate can be issued.
+Each project has one owner-controlled policy file. It lives outside the repositories that workers edit, so a branch cannot change its own rules. Admission stores a snapshot and its digest.
 
-An event envelope contains `event_id`, `workflow_id`, `source`, verified source reference, `observed_at`, optional applicable revision/evidence binding, expected state version and typed payload. The reducer accepts only events permitted by the current state, identity and evidence guards. Evidence and owner decisions carry their own source receipts. An unchanged head SHA alone cannot establish applicability after a PR retarget, base change, policy change or replacement/revocation of required evidence or decisions.
+```json
+{
+  "project_id": "demo-project",
+  "roles": {
+    "implementer": {"provider": "example", "model": "example-model-1", "effort": "high"},
+    "reviewers": [{"slot": "review-a", "provider": "example-2", "model": "example-model-2", "effort": "high"}],
+    "lead": null,
+    "research": null
+  },
+  "required_checks": ["rust"],
+  "max_attempts": 4,
+  "allow_paid_api": false
+}
+```
 
-States and their transitions are specified below. `Blocked` carries a reason, the preserved prior state and required reconciliation evidence. `FollowUpRequired` retains the unresolved findings and review rounds. `ReconcilingTicket` retains a durable delivery receipt and the outstanding ticket disposition. Terminal states are `Completed` and `Cancelled`.
+- Every model call names its provider, model and effort. The dispatch receipt must report the same effective values. A missing or different value opens a hold. The worker is not restarted.
+- There is no downgrade, substitution or paid fallback. Only the owner changes a pin, and the new policy digest invalidates earlier evidence.
+- A reviewer must be a different agent session from every implementation attempt in the workflow. The policy can also require a different provider.
+- `lead` is used only when two or more owned workstreams must be ordered. `research` is used only when a material unknown blocks the brief. Both are `null` by default.
 
-| Current state | Verified event | Condition and next state | Effect or record |
-| --- | --- | --- | --- |
-| None | `RequestAdmitted` | Native owner-approved scope, ticket reference and project policy are valid → `Queued` | Record request and authorization |
-| `Queued` | `PlanningStarted` | Exact policy and required access verified → `Planning` | Prepare applicable brief modules |
-| `Planning` | `PlanAccepted` | Required research/lead work settled, acceptance known, allowed scope recorded → `ReadyToWork` | Pin brief and model selection |
-| `ReadyToWork` | `DispatchRequested` | Native ownership, expected checkout, authority and pinned model verified → `Dispatching` | Journal one native dispatch intent |
-| `Dispatching` | `DispatchConfirmed` | Native receipt identifies the exact worker and checkout → `Working` | Bind execution identity |
-| `Working` | `WorkerSettled` | Successful, authoritative settlement with deliverable revision → `Verifying` | Record revision and evidence needed |
-| `Working` | `WorkerFailed` | Confirmed failure or fenced attempt → `Blocked` | Preserve attempt and recovery reason |
-| `Verifying` | `VerificationFailed` | Scoped repair authorized, prior worker settled → `ReadyToWork`. Otherwise → `Blocked` | Record failing acceptance and repair scope |
-| `Verifying` | `VerificationPassed` | Applicable aggregate independent review already valid for the exact evidence binding and required reviewer set → `AwaitingOwner` | Request evidence-bound owner Gate |
-| `Verifying` | `VerificationPassed` | All applicable checks cover current evidence binding, fresh review needed and fewer than three full review rounds used → `Reviewing` | Atomically reserve one round and its required independent reviewer slots |
-| `Verifying` | `VerificationPassed` | Review required and three rounds exhausted → `FollowUpRequired` | Record remaining review obligation, propose follow-up and owner Gate |
-| `Reviewing` | `ReviewerSettled` | Authoritative settlement and verdict match a required slot, active round and current evidence binding → `Reviewing` | Record the slot result once and assess aggregate completion |
-| `Reviewing` | `ReviewRoundPassed` | All required independent slots have authoritative settlement and applicable passing verdicts, with no unresolved blocking findings → `AwaitingOwner` | Record the aggregate verdict and request evidence-bound owner Gate |
-| `Reviewing` | `ReviewRoundNeedsChanges` | Required review results are settled and blocking findings require authorized scoped repair, full-review count below three → `ReadyToWork` | Record consolidated findings and repair scope |
-| `Reviewing` | `ReviewRoundNeedsChanges` or `ReviewRoundInconclusive` | Three rounds used → `FollowUpRequired`. An unauthorized repair or inconclusive result below the cap → `Blocked` | Preserve findings/limits, propose follow-up if exhausted |
-| `FollowUpRequired` | `FollowUpDecisionRecorded` | Owner decides the exact-revision disposition → `Blocked` pending authorized new work, or `Cancelled` if explicitly ending and all resources settled | Link approved follow-up reference if available |
-| `AwaitingOwner` | `GateApproved` | Actual owner decision matches current purpose, revision/evidence binding and required aggregate review → `AwaitingMerge` for code or `ReconcilingTicket` for a fully accepted non-code deliverable | Record approval and, for non-code delivery, the accepted artifact receipt |
-| `AwaitingOwner` | `GateDeclined` | Owner declined current purpose → `Blocked` | Preserve decision and any resources |
-| `AwaitingMerge`, `Blocked` awaiting an approved PR merge | `MergeObserved` | GitHub confirms the exact approved PR, target/base and head, and the Gate/evidence remained valid for that merge → `ReconcilingTicket`, regardless of ticket availability | Atomically journal the PR, approved base/head, merge commit and authoritative receipt |
-| Any nonterminal state | `MergeObserved` | Confirmed merge of an unexpected or unapproved PR head → `Blocked` for owner reconciliation | Retain the actual merge fact without accepting it as an approved delivery |
-| `ReconcilingTicket` | `TicketUpdateRequested` | Required update explicitly authorized, current ticket revision verified → `ReconcilingTicket` | Journal one typed ticket-update intent with expected source revision |
-| `ReconcilingTicket` | `TicketUpdateConfirmed` | Authoritative receipt matches the authorized effect and satisfies the admitted ticket disposition → `Completed` | Record ticket version/receipt alongside delivery receipt |
-| `ReconcilingTicket` | `TicketUpdateNotRequired` | Verified scope or source evidence establishes that no ticket change is needed → `Completed` | Record the explicit determination and its authority |
-| `ReconcilingTicket` | `TicketUpdateUnavailable` or uncertain ticket effect | Missing authorization/access, changed source revision or ambiguous receipt → `Blocked` | Preserve the delivery receipt and pending ticket disposition/effect ID |
-| `Verifying`, `Reviewing`, `AwaitingOwner`, `AwaitingMerge` | `ReviewTargetChanged` or `EvidenceInvalidated` | Changed head, PR identity/target/base, acceptance, required evidence or relevant policy makes prior evidence inapplicable → `Verifying` after owned work and obsolete reviewers settle and authority is verified. Otherwise → `Blocked` | Mark affected check/review evidence and Gate stale, retain observations and round count |
-| `AwaitingOwner`, `AwaitingMerge` | `GateDecisionRevoked` | Actual current native Gate is revoked → `AwaitingOwner` only if applicable verification/review is still valid and a new Gate request is authorized. Otherwise → `Blocked` until revalidated. | Invalidate old decision, obtain fresh applicable native owner decision before merge acceptance |
-| Any nonterminal state | `PrerequisiteUnavailable` or uncertain effect | Required access, model, identity, evidence or receipt unavailable → `Blocked` | Retain prior state, reason and pending effect identity |
-| `Blocked` | `RecoveryConfirmed` | Fresh source evidence proves the specific prerequisite and safe resumption → preserved state, or `Verifying` for changed pre-delivery evidence. A recorded accepted delivery resumes `ReconcilingTicket`. | Reuse the same attempt/effect identity when applicable |
-| Any nonterminal state | `StopRequested` | Owner explicitly authorized cancellation for exact owned work → `Stopping` | Request native stop only if needed |
-| `Stopping` | `StopConfirmed` | Native terminal/Dispatch settlement or proof no owned live work exists → `Cancelled` | Record settlement and retain external records |
+## Workflow (planned)
 
-Guards resolve overlapping rows in order of applicability. An applicable aggregate review may be reused before reserving a new round. Unauthorized or out-of-order events never advance the current state. Late verdicts from superseded rounds or evidence bindings are retained as history without contributing to a current Gate. `Stopping` with unknown settlement remains blocked on the stop receipt. A confirmed external merge is an authoritative fact even when its acceptance is blocked. Terminal states are immutable audit history. A new goal has a new workflow and current ownership.
+### Model
 
-### Review and owner Gate
+A workflow value has five parts.
 
-An eligible `VerificationPassed` reserves a full review round in one transaction. A round has a unique ID/ordinal, the current evidence binding and a pinned set of required independent reviewer slots, including the criteria and assigned reviewers. Each reviewer must be independent of implementation and cover the intended repository/PR, base/head or artifact digest, requirements, changed behavior and applicable invariants. A verdict records its reviewer, slot, binding, authoritative reviewer settlement, findings and disposition. A caller cannot declare the aggregate verdict without the required receipts.
-
-The engine aggregates only the current round after every required slot has a verified settlement or a proven unavailable/inconclusive outcome. A passing verdict from one reviewer leaves the state `Reviewing` while another required reviewer is pending. `ReviewRoundPassed` requires all slots to pass and all blocking findings to be resolved with evidence. Blocking findings produce `ReviewRoundNeedsChanges` after the required reports settle. A missing, failed or inconclusive required review without a blocking finding produces `ReviewRoundInconclusive`. Unknown reviewer liveness leaves the workflow waiting or blocked without any fabricated settlement. An unavailable slot cannot be silently dropped. A superseded round is obsolete for the current binding, but its reviewers still follow native settlement rules.
-
-The count increases once per reserved round, irrespective of how many reviewers it contains, and remains monotonic across repairs and evidence changes. Duplicate slot receipts or repeated round events do not increment it. At most three full rounds are admitted. After the third, unresolved or newly required review work becomes a follow-up proposal and an owner decision. Blocking acceptance or missing independent evidence cannot be converted to a pass by a follow-up decision.
-
-Each Gate binds `workflow_id`, native Gate ID, purpose, owner identity, exact `RevisionRef` including repository/PR/target/base/head for code, acceptance and required evidence digests, policy digest, the aggregate independent review digest and state version at issuance. A native Gate result must be a real owner decision for that binding. On a changed head, PR retarget or base change, relevant policy change, revoked decision or superseded required evidence, invalidate the prior Gate and reevaluate affected verification and review applicability. Require fresh valid evidence and an actual new decision before accepting delivery. A successful review or green CI does not grant approval. For code, the owner performs the merge. The workflow records the actual GitHub outcome and approved PR/base/head provenance (including squash merge cases). Unavailable provenance or a merge after a revoked/stale Gate blocks accepted delivery and ticket completion without discarding the observed merge fact.
-
-### Delivery and ticket reconciliation
-
-An authoritative approved merge observation or accepted non-code artifact is recorded durably before any ticket completion effect. The accepted delivery revision and its receipt remain fixed, even if the repository's default branch later advances. If the process crashes before committing a merge observation, the next authorized GitHub refresh observes the same merge and journals it once. Repeated observations of the same accepted PR/merge identity have no new transition or effect even with different observation event IDs. If the process crashes after committing it, recovery starts from the recorded delivery and pending ticket work. There is no merge effect to replay.
-
-Use the existing Kanban source's revision and explicit ticket-write authority to schedule an update. A permission failure, changed ticket or ambiguous write receipt blocks ticket reconciliation while preserving the accepted delivery and exact source/effect references. Resume only after verifying the effect outcome and obtaining the applicable scope and current ticket precondition. Complete only with a verified ticket receipt or an authorized, verified determination that no ticket change is required. The same rule applies to non-code work. A cancelled reconciliation preserves the recorded merge/accepted artifact and reports the unresolved ticket state.
-
-## Ownership and failure recovery
-
-Before claiming work, read the development folder's `runtime-routing.json` where present, then the project rules and handoff. Compare the native server/runtime, project and worktree identity, branch, base and current revision with the actual checkout. Observe dirty work, active owners and workers, and applicable Gates. Claiming a new workflow requires a free or explicitly authorized exact worktree and current authenticated native terminal. A historical, fenced or settlement-only Run is ineligible for new goals.
-
-An execution binding records `runtime_id`, execution host, project, native worktree identity, branch, base/head, Run, Task and Dispatch (when present), and the authoritative native ownership/fencing generation when supported. A private checkout locator belongs to the authorized local adapter. Each owning runtime has one configured canonical coordination database shared by its authorized `agentctl` invocations, with active bindings unique by native runtime/worktree identity across its projects. Resolve that database through the verified project/runtime route. If it cannot be used, block the claim instead of opening an alternative database for the same native worktree. A SQLite compare-and-swap serializes `agentctl` claims in that database. Native ownership remains authoritative, including native activity outside SQLite.
-
-Before any mutation, the executor requires a valid local binding and a native guarded operation or authoritative exclusive claim that checks the exact runtime, worktree, owner/Dispatch fence, expected native generation and applicable revision at the operation's application. A separate observation followed by an unguarded native call cannot establish that precondition. If the native adapter cannot guarantee it atomically against competing owners, block the mutation and preserve the current worker. This capability must be verified before enabling native effects. A local lease expiring, a timeout or a missing observation cannot prove that a healthy worker stopped. Do not relaunch, adopt, cleanup or mutate someone else's resources based on such evidence. A fenced attempt has no authority to issue new effects. It may still produce a settlement observation.
-
-Native adapters operate through the authenticated terminal of the owning runtime. Missing access blocks the operation. Terminal credentials and handles are never forwarded to another machine. An explicit owner-authorized routing change requires new ownership validation and policy evidence. Dirty work, existing services, secrets and permissions remain protected through recovery.
-
-### SQLite contract and idempotency
-
-Store only the minimum local workflow facts. Tables are a design proposal for M1.
-
-| Table | Key / invariant |
+| Part | Content |
 | --- | --- |
-| `workflows` | `workflow_id` primary key, `state_version` monotonic, current revision and policy digest |
-| `events` | Unique `(workflow_id, source, event_id)`, accepted event, payload digest, source receipt and resulting version |
-| `command_receipts` | Unique `(principal_id, project_id, command_kind, idempotency_key)`, canonical argument digest and outcome |
-| `outbox` | Unique `effect_id`, enqueue order and `(workflow_id, effect_sequence)`, producing event/version, capability, conflict scope keys, dependency receipts, expected native identity/generation/revision, claimed state and settlement receipt |
-| `effect_claims` | Unique active claim per conflict scope key in the canonical DB, linked to one effect, retained through in-flight/unknown state until authoritative settlement |
-| `ownership_bindings` | Unique active binding per `(runtime_id, native_worktree_id)` across projects in the canonical runtime DB, exact execution identities and local/native fencing version |
-| `review_rounds` | Unique `(workflow_id, round_number)` and round ID, evidence binding, required reviewer set, aggregate verdict, round count ≤ 3 |
-| `review_verdicts` | Unique `(round_id, reviewer_slot_id)`, independent reviewer identity, current evidence binding, authoritative settlement and verdict/findings references |
-| `gate_evidence` | Native Gate reference, purpose, revision, evidence/policy digests, owner decision and validity |
-| `delivery_receipts` | Unique accepted delivery per workflow, exact PR/head/merge commit or non-code artifact digest, authoritative observation and owner decision reference |
+| Phase | One value from the table below |
+| Binding | The exact thing being judged (see below) |
+| Evidence | Check results, the active review round and the current Gate, each tied to one binding |
+| Holds | Open reasons why no new effect may start |
+| Delivery | The receipt of the accepted merge or artifact, once it exists |
 
-In one SQLite transaction, insert the command/event receipt, compare the workflow state version, apply the reducer, update the state, and append any effect intents. A repeated command with the same key and canonical digest returns its stored receipt. Reusing a key with a different digest reports a conflict. Duplicate events have no additional transition or effect. A conflicting duplicate or stale version requires reconciliation. Foreign keys and unique constraints enforce these local invariants even with concurrent CLI invocations. Use versioned transactional migrations and a restricted local database location. Never store credentials, full ticket bodies, raw conversations or unrelated KB contents in the journal.
+The **binding** is one digest over:
 
-External effects have no cross-system transaction. Each receives a stable effect ID/request ID and expected authority revision. Assign mutating effects monotonic sequence numbers per workflow and a canonical database enqueue order across workflows. In a claim transaction, compare the applicable workflow state and binding version, effect capability, evidence/policy binding, and the effect's pending state. Require settled prerequisite receipts, no earlier unresolved conflicting mutation for the workflow or its native worktree/authority resource, and no active claim for each conflict scope. This includes another workflow's claim on the same ticket. Select the earliest eligible mutation in enqueue order for conflicting scopes and acquire their unique claim records in the same transaction that changes the effect to claimed/in-flight. Keep serial ordering for conflicting mutations across callers while a receipt is pending, in-flight or unknown. Independent authorized reads can still observe and reconcile. A failed precondition returns an explicit block and issues no new effect. The executor then applies the authoritative atomic guard at the actual native/source operation.
+- For code: repository, PR, base ref, base SHA and head SHA. For other work: the digest of an immutable artifact.
+- The acceptance criteria, the set of required evidence, and the policy snapshot.
 
-A confirmed response records the authoritative receipt. Release an effect's conflict claims transactionally only with the recorded authoritative settlement or proof it did not apply and is abandoned. An ambiguous response or a process crash after the attempt leaves the effect unknown until the adapter queries the native request or exact source outcome. Retry only a proven safe/idempotent operation with the same identity and revalidated preconditions. A native takeover between observation and application must cause the guarded operation to reject and the local binding to be reconciled. Never replay a potentially applied effect on a new Dispatch or overwrite a changed ticket. A missing or conflicting receipt keeps the conflict lock and is surfaced to the owner. Startup reconciliation reconstructs state from the committed journal and outstanding effects, then refreshes source observations. A second runtime or external editor still faces the authoritative source's atomic guard. No automatic environment failover or resource cleanup is part of recovery.
+A change to any field creates a new binding. Evidence, verdicts and Gates of the old binding stay in history and no longer count. This covers a retargeted PR, a moved base and a changed policy even when the head SHA is the same.
 
-Before enabling a Kanban write adapter, verify that its configured access path can apply an expected-source-version precondition atomically with the write against other editors of the same ticket. The existing catalog describes a cooperative adapter lock and whole-file replacement, while an Obsidian board may also edit the ticket. A lock that only serializes adapter writers cannot protect against a competing board edit. If a guarded write against all relevant editors is unavailable, block automated writes and reconcile owner-authorized changes by observation. A source conflict must preserve the competing edit and require a fresh authorized scope/version before retrying. See the [reuse and migration audit](reuse-and-migration.md).
-
-## Project policy and context lifecycle
-
-A project policy explicitly pins the provider, exact model identifier and effort per applicable role, permitted capabilities, budget class, routing and allowed data sources. Snapshot its version/digest at admission and attach it to new work and evidence. When the exact model is unavailable, quota-limited or would require an unapproved paid route, the workflow blocks. There is no automatic downgrade, substitution, paid fallback or healthy-session restart. A new owner decision may change the policy for subsequent authorized work with explicit revalidation.
-
-Use a lead when there is real cross-workstream coordination, dependency ordering or multiple owned contributions. A single scoped change can proceed directly. Research is conditional on material unknowns (for example, external API compatibility or a missing design prerequisite). Both use the pinned policy when needed. Do not create standing workers solely for planning, telemetry or reporting.
-
-Context is assembled from small, revisioned modules. Each recipient gets the modules necessary for its role, plus the authority to read relevant sources.
-
-| Brief module | Contents and lifecycle |
+| Phase | Meaning |
 | --- | --- |
-| Goal and acceptance | User intent, observable completion, non-goals, ticket/source references. Stable until explicit scope change. |
-| Project and ownership | Project rules, native runtime/worktree binding, permitted paths/actions and model pin. Resolve at each new ownership claim. |
-| Plan and research | Chosen design, decisions, unresolved dependencies and evidence links. Include research only when needed. |
-| Implementation | Scoped files, acceptance tests, relevant source revisions and constraints. Refresh from changed diff. |
-| Verification and review | Exact target revision, commands, environment, acceptance and independent-review brief. Preserve coverage and verdict limits. |
-| Handoff | Completed and pending scope, decisions, current revision, native IDs, outstanding effects/Gates and evidence links |
+| `Planning` | The request is admitted. The brief is not accepted yet. |
+| `Implementing` | One implementation attempt is planned or live. |
+| `Verifying` | A candidate exists. Required checks are being collected. |
+| `Reviewing` | One review round is open. |
+| `AwaitingOwner` | A Gate is open. Its purpose is `Accept` or `Disposition`. |
+| `AwaitingMerge` | The owner approved the binding. The owner has not merged yet. |
+| `Reconciling` | Delivery is recorded. The ticket does not show the admitted disposition yet. |
+| `Stopping` | The owner stopped the workflow. Live attempts must settle. |
+| `Completed`, `Cancelled` | Terminal. New work needs a new workflow. |
 
-Keep source references and concise evidence across context compaction. Refresh stale facts and affected evidence after changes. Avoid repeating unrelated source reads, copying large transcripts or restarting an active worker to shrink context. Curate durable conclusions for the KB only when relevant and authorized, under the existing store's rules. Ticket state and user-facing knowledge stay in their respective authoritative stores. A status view labels stale or unavailable source evidence. Optional local diagnostics contain minimal event metadata and do not transmit telemetry.
+### How a fact is applied
 
-## Phased backlog and acceptance
+Events are facts from an authority. A caller cannot submit a conclusion such as "review passed". The engine derives it. Each fact goes through the same steps in order, and the first match ends the process.
 
-| Phase | Scope | Exit tests |
+1. **Duplicate.** The fact key is already stored. The same digest returns the stored outcome. A different digest opens a `conflict` hold.
+2. **Cross-cutting rule.** Rules X1–X6 below.
+3. **Late or stale.** The fact names an attempt, round, Gate or binding that is not current. It is recorded and changes nothing.
+4. **Phase rule.** The guards do not overlap, so at most one row for the current phase matches.
+5. **Otherwise** the fact is recorded as not applicable and changes nothing.
+
+A fact key comes from the source object and its version, not from the act of observing. A check uses run ID and attempt. A merge uses repository and merge commit. Polling the same merge twice is therefore one fact. An object without a native version gets the digest of its value plus the key of the previous recorded change, so a head that moves A → B → A is three facts.
+
+### Phase rules
+
+| # | Phase | Fact and guard | Next phase | Effect |
+| --- | --- | --- | --- | --- |
+| 1 | none | Owner admitted a request with scope, ticket, ticket disposition and a valid policy | `Planning` | Dispatch research or lead if the policy and the request need it |
+| 2 | `Planning` | Brief accepted: acceptance and scope are recorded, pins resolve, support attempts settled | `Implementing` | Dispatch attempt |
+| 3 | `Implementing` | Dispatch receipt matches worker, checkout, model and effort | `Implementing` | None |
+| 4 | `Implementing` | Attempt settled, and the source confirms the candidate (for code, an open PR at the expected head) | `Verifying` | None |
+| 5 | `Implementing` | Attempt failed, was fenced, or settled without a confirmed candidate | `Implementing` + hold `attempt_failed` | None |
+| 6 | `Verifying` | Check result, and required checks are incomplete | `Verifying` | None |
+| 7 | `Verifying` | Required checks are complete and one failed, repair is in scope and attempts remain | `Implementing` | Dispatch repair |
+| 8 | `Verifying` | Same as 7, but repair is out of scope or attempts are used up | `Verifying` + hold `owner_direction` | None |
+| 9 | `Verifying` | All required checks passed, the last round passed on the same patch, acceptance and reviewer slots, and no blocking finding was recorded after that | `Reviewing`, same round reopened | Dispatch a recheck to every slot |
+| 10 | `Verifying` | All required checks passed, rule 9 does not apply, and fewer than three rounds are used | `Reviewing`, new round | Dispatch every required slot |
+| 11 | `Verifying` | All required checks passed, rule 9 does not apply, and three rounds are used | `AwaitingOwner` (`Disposition`) | Propose follow-up, request Gate |
+| 12 | `Reviewing` | Verdict from a settled reviewer, and another slot is open | `Reviewing` | None |
+| 13 | `Reviewing` | Last slot settled, and any slot has a blocking finding, and fewer than three rounds are used | `Implementing` | Dispatch repair |
+| 14 | `Reviewing` | Same as 13, but three rounds are used | `AwaitingOwner` (`Disposition`) | Propose follow-up, request Gate |
+| 15 | `Reviewing` | Last slot settled, no blocking finding, and a slot has no usable verdict | `Reviewing` + hold `review_inconclusive` | None |
+| 16 | `Reviewing` | Last slot settled, and every slot passed | `AwaitingOwner` (`Accept`) | Request Gate |
+| 17 | `AwaitingOwner` | Owner approved `Accept` for code | `AwaitingMerge` | None. The owner merges. |
+| 18 | `AwaitingOwner` | Owner approved `Accept` for other work | `Reconciling` | Record delivery, then plan the ticket write |
+| 19 | `AwaitingOwner` | Owner declined `Accept` | `Planning` + hold `owner_direction` | None |
+| 20 | `AwaitingOwner` | Owner decided `Disposition`: split into a follow-up, or stop | `Stopping` | Link the follow-up if there is one |
+| 21 | `AwaitingMerge` | GitHub reports a merge of the bound PR, base and head, and the Gate was valid when it merged | `Reconciling` | Record delivery, then plan the ticket write |
+| 22 | `AwaitingMerge` | The PR was closed without a merge | `AwaitingMerge` + hold `owner_direction` | None |
+| 23 | `Reconciling` | The Kanban shows the admitted disposition | `Completed` | None |
+| 24 | `Stopping` | Every attempt is settled or proven never started, and no effect is unknown | `Cancelled` | None |
+
+### Cross-cutting rules
+
+These apply in every nonterminal phase unless the row says otherwise.
+
+| # | Fact | Result |
 | --- | --- | --- |
-| M0 | Design, reuse audit, typed fixture router, opt-in stdio MCP and CLI | Real binary smoke tests verify schema, lifecycle, deterministic status/preview, errors, strict scope and no mutation API. Document product coverage and local example. |
-| M1 | Pure reducer, Policy Engine, SQLite event/state/outbox and local simulated effects | Table-driven transition/guard tests, duplicate/conflicting keys, concurrent claim and conflicting effect ordering, replay and crash before/after receipt, durable merge/accepted artifact before ticket reconciliation, ticket permission/conflict failure and recovery without repeating merge. Test same-head PR/base retarget, policy/evidence replacement and approval revocation blocking stale-Gate merge acceptance. Require all reviewer slots settled/pass before Gate, ignore superseded verdicts, count rounds once and cap at three. Test migration/rollback on isolated temporary DB. |
-| M2 | Read-only native Orca identity and observation adapter | Fake receipt contract tests plus explicitly authorized read-only test of exact native host/worktree/Dispatch. Mismatched runtime, historical Run, dirty/busy checkout, unknown liveness or canonical DB mismatch block ownership. Model pin/unavailable tests. |
-| M3 | Authorized native workflow effects and revision-bound Gate reconciliation | Simulated concurrent claim, ambiguous earlier effect blocking conflicting dispatch, native takeover between observation/application, absent atomic native guard, safe same-ID reconciliation and retry, no duplicate Dispatch or harm to existing owner/worker. Missing capability and stale or revoked approval rejected. Real native mutations require a separately scoped trial. |
-| M4 | Obsidian Kanban/KB and GitHub observation and approved reconciliation | Isolated synthetic fixture vault and test repository, selected KB refs only, PR/base/head and evidence bound checks/review, owner merge observation and authorized ticket completion. Verify configured write path can atomically check expected source version against board edits. Simulate concurrent board edit between observation and write, missing guarded-write capability, access denial, conflict or crash after owner merge/ticket write. Preserve the competing edit and merge receipt, reconcile the same ticket effect without repeating merge. Live adoption requires evidence and owner authority. |
+| X1 | A merge that rule 21 does not accept | Record the merge. Open hold `unaccepted_merge`. The phase does not change. |
+| X2 | The binding changed, in `Verifying`, `Reviewing`, `AwaitingOwner` or `AwaitingMerge` | Void the Gate, close the active round as superseded and go to `Verifying`. If someone else changed the head or retargeted the PR, also open hold `foreign_change`. A base that only moved forward opens no hold. |
+| X3 | The current Gate was revoked, in `AwaitingOwner` or `AwaitingMerge` | Void the decision. Go to `AwaitingOwner` + hold `owner_direction`. A new owner decision is required. |
+| X4 | The owner stopped the workflow | Go to `Stopping`. Request a native stop for live attempts. Keep any delivery receipt. |
+| X5 | The result of an effect is unknown | Open hold `effect_unknown`. Keep its conflict locks. |
+| X6 | A required model, identity, permission, policy or source is unavailable | Open hold `prerequisite`. |
 
-M0's executable verification map and commands are in [development workflow](development-workflow.md). M1 onward are backlog items only. The migration sequence and reuse decisions are in [reuse and migration](reuse-and-migration.md). Any private HTTPS experiment requires a separate scope and satisfaction of the prospective [bridge acceptance criteria](https-bridge-design.md), including product eligibility and applicable policy. It is independent of the local workflow backlog.
+Before the engine judges a merge, it reads the Gate again, because an approval or revocation may not have been observed yet. Rule 21 needs an owner decision that is earlier than the merge and was not revoked before it. A merged PR produces a merge fact only. The merge also moves the base branch, and that movement is not a binding change. The base in the receipt is the commit that the merge was applied to.
+
+### Holds
+
+A hold stops effects. It does not stop facts, and it does not hide the phase. Reads continue. When the last hold is cleared, the engine applies the phase rules to the stored evidence and plans the effects that the phase still needs. One effect ignores holds: a native stop that the owner requested. It still respects conflict locks.
+
+| Hold | Cleared by |
+| --- | --- |
+| `attempt_failed` | Proof that the old attempt is settled, plus authority for a new attempt within `max_attempts` |
+| `effect_unknown` | An authoritative receipt that the effect was applied, or proof that it was not |
+| `prerequisite` | Fresh evidence from the source for that exact prerequisite |
+| `conflict` | Reconciliation against the source |
+| `foreign_change` | A decision by the owner of the changed branch or worktree |
+| `review_inconclusive` | A replacement reviewer for the same slot, allowed by the policy or the owner. The round number does not change. |
+| `owner_direction` | A new owner instruction |
+| `unaccepted_merge` | An owner decision bound to the actual merge commit. It records a reconciled delivery and goes to `Reconciling`, or it opens a follow-up and goes to `Stopping`. |
+| `ticket_write` | The Kanban shows the admitted disposition, or the write guard is proven and the owner authorizes a new write |
+
+### Review rounds
+
+- Opening a round reserves one number and all required slots in one transaction. The count rises by one per round, not per reviewer, and never falls.
+- A slot result needs a settled reviewer, the active round and the current binding. Each slot counts once. Late results from superseded rounds stay in history.
+- One pass is not enough. The engine waits until every required slot has settled. An unknown reviewer is neither a pass nor a failure.
+- Rule 9 reopens a passed round when only the base, PR identity, evidence set or policy moved. Every slot must confirm the new binding, and the old verdicts do not count for it. A changed patch, acceptance or reviewer slot always needs a full round.
+- Three full rounds is the limit. After that the engine proposes a follow-up and asks the owner. That decision cannot turn a blocking finding or missing evidence into a pass. The follow-up is a new workflow, and it can adopt the same PR.
+
+### Owner Gate
+
+A Gate stores its purpose, its binding, the digest of the review result and the native Gate ID. An approval counts only for that binding. Green CI and a passing review are not an approval. A preview, a client confirmation or text in a ticket is not an approval.
+
+### Delivery before ticket
+
+The engine stores the delivery receipt before it plans any ticket write. For code the receipt holds the PR, base, approved head, merge commit and Gate. For other work it holds the artifact digest and Gate.
+
+- A crash before the commit is safe. The next sync observes the same merge and stores it once.
+- A crash after the commit resumes in `Reconciling`. No merge effect exists, so none can be replayed.
+- A failed, refused or conflicting ticket write opens hold `ticket_write`. The delivery receipt stays.
+- If the admitted disposition is "no change", recording the delivery also completes the workflow.
+- Rule 23 accepts the ticket state from the Kanban itself. It does not matter whether `agentctl` or the owner moved the card.
+
+## Ownership, storage and recovery (planned)
+
+### Ownership
+
+Before a claim, read `runtime-routing.json` where it exists, then the project rules and handoff. Compare the native runtime, project, worktree, branch and base with the actual checkout. Look for dirty work, live workers and open Gates. A historical, fenced or settlement-only Run cannot take new goals.
+
+Each owning runtime has one canonical database, found through the verified route and shared by all authorized invocations. If it is not reachable, the claim stops. `agentctl` never opens a second database for the same worktree. The local claim orders `agentctl` callers. Orca still decides who owns the worktree.
+
+A timeout, an expired local lease or a missing observation does not prove that a worker stopped. `agentctl` does not relaunch, adopt or clean up another owner's resources on that basis. Missing access stops the work. It never moves to another host, account or terminal identity.
+
+### Storage
+
+| Table | Key and invariant |
+| --- | --- |
+| `workflows` | `workflow_id`. Phase, `version`, binding digest, policy digest, `rounds_used <= 3`, and the serialized workflow value |
+| `facts` | Unique `(workflow_id, fact_key)`. Payload digest, source receipt, outcome, resulting version |
+| `commands` | Unique `(principal, project_id, operation, idempotency_key)`. Argument digest and stored outcome |
+| `effects` | `effect_id`, unique `(workflow_id, sequence)`, global queue order. Expected identity and version, state (`planned`, `in_flight`, `unknown`, `applied`, `not_applied`), receipt |
+| `effect_locks` | Unique active lock per conflict scope: a worktree, a PR or a ticket |
+| `ownership` | Unique active row per `(runtime_id, worktree_id)` across projects |
+| `deliveries` | `workflow_id`, and unique `(repository, pull_request)` or artifact digest |
+
+One transaction checks the workflow version, stores the fact, writes the next value and adds effects. A repeated command with the same key and arguments returns the stored outcome. The same key with other arguments is a conflict. The database stores no credentials, ticket bodies, transcripts or note content. Migrations are versioned and transactional.
+
+### Effects
+
+An external system and SQLite cannot commit together. Each effect therefore follows four steps.
+
+1. **Claim.** One transaction checks that the effect still belongs to the current phase, attempt or round, and binding, that no hold blocks it, that earlier conflicting effects of the workflow are settled, and that every conflict scope is free. An unclaimed effect that no longer belongs is dropped. Conflicting effects from different workflows run in global queue order. The transaction takes the locks and sets `in_flight`.
+2. **Apply** with the stable `effect_id` through a guard that the authority checks at the moment of the change. Reading first and writing later is not a guard.
+3. **Record** the authoritative receipt, set `applied` or `not_applied`, and release the locks in one transaction.
+4. **If the result is unknown**, keep the locks and ask the authority about the same request. Retry only with the same ID and only when the authority guarantees one outcome. Never repeat it on a new Dispatch.
+
+After a crash, every `in_flight` effect is treated as unknown.
+
+### Guards that must be proven first
+
+An adapter stays read-only until a test proves its guard. The M0 review read command help and local adapter documents only. It changed nothing.
+
+| Needed guarantee | What is known | Consequence |
+| --- | --- | --- |
+| Orca reports the effective model and effort of a worker | The full worker record has requested and effective values. The compact list shows the model without effort. | M2 reads the full record |
+| Orca deduplicates a repeated mutation | Mutations accept a retry ID, and a read-only query reports `completed`, `pending` or `absent`. `absent` is documented as not being proof that nothing happened. | `absent` keeps the hold. It never permits a retry by itself. |
+| Orca rejects a mutation after another owner took the worktree | No expected-owner or generation option is documented for worker start | Dispatch stays disabled until M3 proves an atomic guard |
+| A native Gate proves that the owner decided | Gate resolution takes free text and a terminal handle. No owner authentication or revision binding is documented. | M3 needs an owner-only decision path. Agents that run as the same OS user must not be able to use it. |
+| A Kanban write fails if someone edited the ticket | The audited adapter compares the state under its own lock. Obsidian does not share that lock. | Automated writes stay disabled. The owner moves the card, and rule 23 observes it. |
+
+## Context lifecycle
+
+A brief is built from small modules. Each module has a revision, and a worker gets only the modules for its role.
+
+| Module | Content | Refresh when |
+| --- | --- | --- |
+| Goal | Outcome, acceptance, non-goals, ticket reference | The owner changes scope |
+| Ownership | Project rules, runtime and worktree identity, allowed paths and actions, model pin | Every new attempt |
+| Design | Decisions, open questions, evidence links | Research or a decision settles |
+| Implementation | Files in scope, tests, current revision | The candidate changes |
+| Review | Binding, criteria, commands, limits. Not the conclusions of the implementer or other reviewers. | Every round |
+| Handoff | Done, pending, open holds, unsettled effects, native IDs | The session ends or compacts |
+
+Keep references and short evidence, not transcripts. A live worker is not restarted to save context. A durable conclusion goes to the knowledge base only when it is relevant and authorized, and it follows the rules of that store.
+
+## Backlog
+
+| Phase | Scope | Exit criteria |
+| --- | --- | --- |
+| M0 | Design, reuse audit, typed router, grant check, fixture CLI and stdio MCP | The checks in the [development workflow](development-workflow.md) pass |
+| M1 | Pure engine, full policy snapshot, SQLite, simulated effects | Each rule and hold above has a test, and a test proves that at most one phase rule matches any fact. Also: duplicate and conflicting keys, A → B → A, late verdicts, recheck without a new round, the three-round limit, same-head retarget and policy change, Gate revoked before an observed merge, concurrent claims, a crash around each effect step, delivery stored before the ticket write, migration rollback |
+| M2 | Read-only Orca adapter | Contract tests on recorded synthetic receipts. An authorized read-only run proves runtime, worktree, Dispatch, model and effort. Wrong runtime, historical Run, dirty checkout, unknown liveness and missing effort all open a hold. |
+| M3 | Native effects and owner Gate | The Orca guards above are proven. Tests cover takeover between read and write, an unknown earlier effect, a retry with the same ID, and a forged or stale approval. Real mutations need a separately authorized trial. |
+| M4 | GitHub and Kanban reconciliation | A disposable vault and test repository prove the delivery rules, an edit in Obsidian between read and write, a refused write and a crash after each step. Without a proven Kanban guard, M4 ships observation only. |
+
+An HTTPS bridge trial is not part of this sequence. It needs its own scope and the criteria in the [bridge assessment](https-bridge-design.md). The migration order is in [reuse and migration](reuse-and-migration.md).
+
+## Decisions
+
+| Decision | Reason | Rejected alternative |
+| --- | --- | --- |
+| Events are observed facts only | A caller could otherwise submit a verdict | Events such as "review round passed" |
+| Holds are separate from the phase | Recovery does not need to restore a saved phase, and facts still apply while work is blocked | One `Blocked` state |
+| One binding digest | A single comparison covers head, base, PR, criteria and policy | Separate staleness rules per field |
+| A PR must exist before verification of code | Every check and review then has a PR binding | Reviewing first and reassessing after the PR opens |
+| Ticket completion is observed, not assumed from a write | It works when the owner edits the card and when a write receipt is lost | Completion only from an `agentctl` write |
+| The workflow value is serialized in one row | The engine checks its own rules, and SQL constraints protect identity, order and delivery | One table per evidence type |

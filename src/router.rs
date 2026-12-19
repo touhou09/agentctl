@@ -1,3 +1,4 @@
+use crate::policy::Grant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -6,7 +7,7 @@ const WORKFLOW_ID: &str = "demo-workflow";
 const TICKET_ID: &str = "DEMO-1";
 const REVISION: &str = "fixture-revision-1";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Operation {
     WorkflowStatus,
     RequestPreview,
@@ -20,12 +21,6 @@ impl Operation {
             Self::WorkflowStatus => "get_workflow_status",
             Self::RequestPreview => "preview_request",
         }
-    }
-
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|operation| operation.name() == name)
     }
 
     pub(crate) fn definition(self) -> Value {
@@ -115,6 +110,15 @@ enum Command {
     RequestPreview(PreviewRequest),
 }
 
+impl Command {
+    fn project_id(&self) -> &str {
+        match self {
+            Self::WorkflowStatus(request) => &request.project_id,
+            Self::RequestPreview(request) => &request.project_id,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FixturePhase {
@@ -151,6 +155,7 @@ pub(crate) enum CommandOutput {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ErrorCode {
     InvalidArguments,
+    NotPermitted,
     UnknownFixture,
     InvalidUsage,
     TransportError,
@@ -183,14 +188,49 @@ impl CommandError {
 }
 
 /// The M0 router has only fixture commands and no mutating capability.
-pub(crate) struct CommandRouter;
+pub(crate) struct CommandRouter {
+    grant: Grant,
+}
 
 impl CommandRouter {
+    pub(crate) fn new(grant: Grant) -> Self {
+        Self { grant }
+    }
+
+    /// The synthetic scope that the CLI and the stdio MCP server share in M0.
+    pub(crate) fn fixture() -> Self {
+        Self::new(Grant::new(PROJECT_ID, &Operation::ALL))
+    }
+
+    /// Discovery and enforcement read the same grant, so they cannot disagree.
+    pub(crate) fn operations(&self) -> impl Iterator<Item = Operation> {
+        let grant = self.grant;
+        Operation::ALL
+            .into_iter()
+            .filter(move |operation| grant.permits(*operation))
+    }
+
+    pub(crate) fn find(&self, name: &str) -> Option<Operation> {
+        self.operations().find(|operation| operation.name() == name)
+    }
+
     pub(crate) fn dispatch(
+        &self,
         operation: Operation,
         arguments: Value,
     ) -> Result<CommandOutput, CommandError> {
-        Self::route(operation.decode(arguments)?)
+        if !self.grant.permits(operation) {
+            return Err(CommandError::new(
+                ErrorCode::NotPermitted,
+                "This entry point does not permit the operation.",
+            ));
+        }
+        let command = operation.decode(arguments)?;
+        if !self.grant.covers(command.project_id()) {
+            // The same error as a missing project: a caller cannot probe other projects.
+            return Err(CommandError::unknown_fixture());
+        }
+        Self::route(command)
     }
 
     fn route(command: Command) -> Result<CommandOutput, CommandError> {
@@ -242,4 +282,47 @@ fn valid_request_id(id: &str) -> bool {
         && bytes.iter().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(project_id: &str) -> Value {
+        json!({"project_id": project_id, "workflow_id": WORKFLOW_ID})
+    }
+
+    fn error(router: &CommandRouter, operation: Operation, arguments: Value) -> Value {
+        match router.dispatch(operation, arguments) {
+            Ok(_) => panic!("command was accepted"),
+            Err(error) => serde_json::to_value(error).unwrap(),
+        }
+    }
+
+    #[test]
+    fn an_ungranted_operation_is_refused_before_its_arguments_are_read() {
+        let router = CommandRouter::new(Grant::new(PROJECT_ID, &[Operation::WorkflowStatus]));
+        assert!(
+            router
+                .dispatch(Operation::WorkflowStatus, status(PROJECT_ID))
+                .is_ok()
+        );
+        assert!(router.find("preview_request").is_none());
+        let refused = error(&router, Operation::RequestPreview, json!({"command": "x"}));
+        assert_eq!(refused["code"], "not_permitted");
+
+        let nothing = CommandRouter::new(Grant::new(PROJECT_ID, &[]));
+        assert_eq!(nothing.operations().count(), 0);
+        let refused = error(&nothing, Operation::WorkflowStatus, status(PROJECT_ID));
+        assert_eq!(refused["code"], "not_permitted");
+    }
+
+    #[test]
+    fn an_ungranted_project_is_indistinguishable_from_a_missing_one() {
+        let other = CommandRouter::new(Grant::new("other-project", &Operation::ALL));
+        let exists_elsewhere = error(&other, Operation::WorkflowStatus, status(PROJECT_ID));
+        let granted_but_missing = error(&other, Operation::WorkflowStatus, status("other-project"));
+        assert_eq!(exists_elsewhere["code"], "unknown_fixture");
+        assert_eq!(exists_elsewhere, granted_but_missing);
+    }
 }

@@ -13,7 +13,7 @@ target/debug/agentctl fixture preview-request demo-project DEMO-1 sample-request
 target/debug/agentctl mcp --stdio --fixture < examples/mcp-session.jsonl
 ```
 
-All three commands use synthetic data. The preview is stateless. The optional MCP server exposes two read-only tools over local stdio and ends when its input closes. It has no runtime, ticket, filesystem, model, or GitHub integration.
+All three commands use synthetic data. The preview is stateless. The optional MCP server exposes two read-only tools over local stdio and ends when its input closes. It has no runtime, ticket, filesystem, model, or GitHub integration. The CLI and the MCP server share one typed router and one grant check, and both refuse anything that is not listed.
 
 ## Documentation
 

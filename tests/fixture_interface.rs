@@ -436,6 +436,32 @@ fn stdio_rejects_paths_commands_extra_fields_and_out_of_scope_identifiers() {
 }
 
 #[test]
+fn task_metadata_is_ignored_when_the_task_capability_is_not_declared() {
+    let mut client = McpClient::ready();
+    let response = client.request(
+        json!(1),
+        "tools/call",
+        json!({"name": "preview_request", "arguments": preview_args(), "task": {"ttl": 60000}}),
+    );
+    assert_eq!(tool_data(&response, json!(1), false), expected_preview());
+    assert!(response["result"].get("task").is_none());
+
+    let malformed = client.request(
+        json!(2),
+        "tools/call",
+        json!({"name": "preview_request", "arguments": preview_args(), "task": "background"}),
+    );
+    rpc_error(&malformed, json!(2), -32602);
+    let denied = client.request(
+        json!(3),
+        "tools/call",
+        json!({"name": "execute", "arguments": {}, "task": {"ttl": 60000}}),
+    );
+    rpc_error(&denied, json!(3), -32602);
+    client.finish(true);
+}
+
+#[test]
 fn malformed_frames_do_not_advance_lifecycle_or_leak_arguments() {
     let mut client = McpClient::start();
     client.send_raw(b"{broken\n");

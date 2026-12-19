@@ -8,8 +8,13 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 const MAX_FRAME_BYTES: usize = 16 * 1024;
 
 /// Run a synchronous, newline-delimited MCP session over caller-owned pipes.
-pub(crate) fn serve(mut reader: impl BufRead, mut writer: impl Write) -> io::Result<()> {
+pub(crate) fn serve(
+    mut reader: impl BufRead,
+    mut writer: impl Write,
+    router: &CommandRouter,
+) -> io::Result<()> {
     let mut session = Session {
+        router,
         phase: Phase::AwaitInitialize,
     };
     let mut frame = Vec::new();
@@ -47,7 +52,8 @@ enum Phase {
     Ready,
 }
 
-struct Session {
+struct Session<'a> {
+    router: &'a CommandRouter,
     phase: Phase,
 }
 
@@ -82,11 +88,14 @@ struct CallParams {
     name: String,
     #[serde(default)]
     arguments: Map<String, Value>,
+    /// MCP requires a server without the task capability to ignore this and answer normally.
+    #[serde(default, rename = "task")]
+    _task: Map<String, Value>,
     #[serde(default, rename = "_meta")]
     _metadata: Map<String, Value>,
 }
 
-impl Session {
+impl Session<'_> {
     fn handle(&mut self, message: Value) -> Option<Value> {
         let Some(fields) = message.as_object() else {
             return Some(invalid_request(None));
@@ -140,13 +149,14 @@ impl Session {
                 if serde_json::from_value::<EmptyParams>(params).is_err() {
                     return invalid_params(id);
                 }
-                let tools: Vec<Value> = Operation::ALL
-                    .into_iter()
+                let tools: Vec<Value> = self
+                    .router
+                    .operations()
                     .map(Operation::definition)
                     .collect();
                 rpc_result(id, json!({"tools": tools}))
             }
-            "tools/call" => call_tool(id, params),
+            "tools/call" => call_tool(self.router, id, params),
             _ => rpc_error(Some(id), -32601, "Method is unavailable."),
         }
     }
@@ -173,16 +183,15 @@ impl Session {
     }
 }
 
-fn call_tool(id: Value, params: Value) -> Value {
+fn call_tool(router: &CommandRouter, id: Value, params: Value) -> Value {
     let Ok(params) = serde_json::from_value::<CallParams>(params) else {
         return invalid_params(id);
     };
-    let Some(operation) = Operation::from_name(&params.name) else {
+    let Some(operation) = router.find(&params.name) else {
         return rpc_error(Some(id), -32602, "Tool is unavailable.");
     };
 
-    let (data, is_error) = match CommandRouter::dispatch(operation, Value::Object(params.arguments))
-    {
+    let (data, is_error) = match router.dispatch(operation, Value::Object(params.arguments)) {
         Ok(output) => (serde_json::to_value(output), false),
         Err(error) => (serde_json::to_value(error), true),
     };
@@ -217,4 +226,43 @@ fn invalid_request(id: Option<Value>) -> Value {
 
 fn invalid_params(id: Value) -> Value {
     rpc_error(Some(id), -32602, "Invalid method parameters.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Grant;
+
+    const SESSION: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"preview_request","arguments":{"project_id":"demo-project","ticket_id":"DEMO-1","request_id":"a","kind":"review"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#,
+        "\n",
+    );
+
+    #[test]
+    fn a_narrower_grant_hides_and_refuses_the_same_tools() {
+        let router = CommandRouter::new(Grant::new("demo-project", &[Operation::WorkflowStatus]));
+        let mut output = Vec::new();
+        serve(SESSION.as_bytes(), &mut output, &router).unwrap();
+        let replies: Vec<Value> = output
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+
+        assert_eq!(replies.len(), 4);
+        let tools = replies[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "get_workflow_status");
+        assert_eq!(replies[2]["error"]["code"], -32602);
+        // An ungranted tool must look exactly like one that does not exist.
+        assert_eq!(replies[2], replies[3]);
+    }
 }

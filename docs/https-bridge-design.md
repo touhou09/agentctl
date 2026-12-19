@@ -17,7 +17,7 @@ M0 includes this design assessment only. The existing setup stays outside M0's e
 
 ## Eligibility and policy boundary
 
-Gemini Apps documents a private custom-app connection through the Gemini web application. Its stated eligibility includes a personal Google account, age 18 or above, U.S. location, English availability and Gemini History enabled. This is account-, product- and region-dependent. [Custom-app help](https://support.google.com/gemini/answer/17209137?hl=en). The personal Agent experience has a separate gradual rollout, with other documented countries including Australia, Canada and South Korea, and additional tasks/connected Workspace requirements. [Gemini Agent help](https://support.google.com/gemini/answer/19051148?hl=en).
+Gemini Apps documents a private custom-app connection through the Gemini web application. Its stated eligibility includes a personal Google account, age 18 or above, U.S. location, English availability and Gemini History enabled. This is account-, product- and region-dependent. Agent is offered in countries where custom apps are not, so access to one does not imply access to the other. [Custom-app help](https://support.google.com/gemini/answer/17209137?hl=en). The personal Agent experience has a separate gradual rollout, with other documented countries including Australia, Canada and South Korea, and additional tasks/connected Workspace requirements. [Gemini Agent help](https://support.google.com/gemini/answer/19051148?hl=en).
 
 The developer workflow also documents testing via a public HTTPS MCP endpoint and separately registering/publishing a Connected App. Registered integrations require secure Streamable HTTP, developer access and applicable platform review and policies. [Developer Mode](https://developers.google.com/connected-apps/mcp/dev-mode/usage), [Connected Apps prerequisites](https://developers.google.com/connected-apps/gpc/prerequisites), [registration documentation](https://developers.google.com/connected-apps/gpc/perform-the-steps).
 
@@ -43,18 +43,18 @@ The future HTTPS adapter would decode the same two command families as the stdio
 
 An HTTP-based adapter would use authenticated caller context from a supported token-validation mechanism, never from JSON tool arguments. Prefer narrowly scoped user-delegated OAuth for an eligible remote client. The official developer guidance describes authorization code with PKCE, authorization discovery and supported client registration approaches. The MCP HTTP authorization specification describes protected-resource tokens and audience validation. [Google OAuth guide](https://developers.google.com/connected-apps/mcp/oauth), [MCP authorization](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization).
 
-Proposed internal authorization input:
+The adapter would use the same `Grant` contract that M0 implements in [`policy.rs`](../src/policy.rs). Only the way a grant is derived is new:
 
 ```text
-CallerContext { channel, authenticated_principal, allowed_project_ids,
-                capabilities, policy_revision }
-CommandDescriptor { operation, project_id, resource_id, request_id }
-authorize(caller, command, current_policy) -> AuthorizedQuery | Denied
+validated token -> principal -> server-side allowlist -> Grant { project, [status, preview] }
+router.dispatch(operation, arguments) under that grant -> typed result | bounded error
 ```
+
+An ungranted tool is not listed and fails like an unknown tool. An ungranted project fails like a missing project.
 
 The resource server validates the token's issuer, intended resource/audience, validity, scopes and revocation according to its authentication provider. It maps the authenticated principal to a server-maintained project allowlist with only `status:read` and `preview:read` capabilities. No session handle, Google token or OAuth credential goes to the native adapter. The Policy Engine rejects anything outside this mapping, even for a caller that claims to be the owner. The query handler receives only the authorized project projection. An owner releases each permitted projection explicitly and may revoke access. Transport confirmation and tool annotations are additional client UX and cannot authorize mutation.
 
-The remote status response would retain the typed result and add explicit provenance such as `source`, `revision`, `observed_at` and a `freshness` value (`current`, `stale`, `unknown`). In the absence of an approved fresh projection it returns an explicit stale/unknown or unavailable result. Only whitelisted IDs and enumerated fields enter the preview. The RPC ID is a response correlation value. An opaque `request_id`, scoped to the principal, project and operation, correlates a preview with the caller's later human decision. Identical arguments yield the same stateless preview. It creates no command receipt, queue entry or ticket. If the owner separately admits a request through the native path, the persistent command receipt uses that authenticated native principal, project, idempotency key and canonical payload digest as described in the [architecture](m0-architecture.md).
+The remote status response would retain the typed result and add explicit provenance such as `source`, `revision`, `observed_at` and a `freshness` value (`current`, `stale`, `unknown`). In the absence of an approved fresh projection it returns an explicit stale/unknown or unavailable result. Only whitelisted IDs and enumerated fields enter the preview. This limit matters in both directions. Google states that Gemini may send a custom app information from the chat and other connected sources, so the preview has no free-text field that could receive it. The status projection has no free text either, so ticket or agent text cannot act as instructions to the remote model. The RPC ID is a response correlation value. An opaque `request_id`, scoped to the principal, project and operation, correlates a preview with the caller's later human decision. Identical arguments yield the same stateless preview. It creates no command receipt, queue entry or ticket. If the owner separately admits a request through the native path, the persistent command receipt uses that authenticated native principal, project, idempotency key and canonical payload digest as described in the [architecture](m0-architecture.md).
 
 ### Failure modes
 

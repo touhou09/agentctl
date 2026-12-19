@@ -1,4 +1,5 @@
 mod mcp;
+mod policy;
 mod router;
 
 use router::{CommandError, CommandRouter, ErrorCode, Operation};
@@ -42,7 +43,11 @@ fn main() -> ExitCode {
             json!({"project_id": project_id, "ticket_id": ticket_id, "request_id": request_id, "kind": kind}),
         ),
         ["mcp", "--stdio", "--fixture"] => {
-            match mcp::serve(io::stdin().lock(), io::stdout().lock()) {
+            match mcp::serve(
+                io::stdin().lock(),
+                io::stdout().lock(),
+                &CommandRouter::fixture(),
+            ) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(_) => transport_error(),
             }
@@ -52,7 +57,7 @@ fn main() -> ExitCode {
 }
 
 fn run_fixture(operation: Operation, arguments: Value) -> ExitCode {
-    match CommandRouter::dispatch(operation, arguments) {
+    match CommandRouter::fixture().dispatch(operation, arguments) {
         Ok(result) => match write_json_line(io::stdout().lock(), &result) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => transport_error(),
