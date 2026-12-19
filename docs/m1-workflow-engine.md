@@ -41,33 +41,84 @@ Observation                      pure, no IO, no clock
 | Who may report a Gate decision? | Only the owner. M3 must prove that a native Gate shows who decided before an operator can report one. |
 | What if another open workflow has the PR? | Rule 4 does not run. Hold `conflict` opens, and it clears when the other workflow has ended. |
 | What happens to a planned effect that is no longer needed? | It gets the state `dropped` and stays in the table |
+| What happens to a planned attempt if the owner changes the scope, the limits or the acceptance? | It keeps its number. If it is still inside the scope and the limits, it is planned again on the current binding. Otherwise it waits with hold `owner_direction`. |
+| What follows a supplement that failed? | After the proof that nothing of it still runs, the workflow goes back to `Verifying` without a second supplement. The missing contract report then needs two reviewers. A head that the failed attempt left opens hold `foreign_change`. |
+| What if the source moves the work to a PR that another open workflow has? | The Gate and the approval are void. The candidate stays on the old PR behind hold `conflict` until the other workflow has ended. |
+| Does the reviewer floor belong to the evidence digest? | Only the floor of other PRs. The floor of the own PR rises only with a round that already uses it. |
+| How does the engine judge a fact that arrives late? | Each approval keeps the candidate and the check results that were approved. Every fact is compared with them, in every phase. |
+| How does a reviewer withdraw a finding? | The trusted entry point names the caller as the reviewer session of one native dispatch. M3 must prove this identity. |
+| Who may claim a ticket write? | The owner, or an operator with `may_write_ticket` for that workflow. For other callers the effect stays planned. |
 
 ## Invariants
 
 These statements come from the [architecture](m0-architecture.md). They hold for every order, repetition and combination of facts, and not only for the acceptance cases. Write the test for an invariant before the code that keeps it.
 
-| ID | Invariant |
-| --- | --- |
-| I1 | A merge is accepted only if an approval came before it and no fact that voids this approval has a date up to the merge. The order in which the facts arrive does not matter, also after the delivery. A fact without a provable date counts as earlier. |
-| I2 | When a source corrects a fact, every conclusion from the old value loses its effect: the round, the Gate, the approval and the accepted delivery. A correction never creates an approval and never ends a finding. |
-| I3 | A blocking finding from a verdict that counted is stored, also if the round never completes |
-| I4 | Only the authenticated reviewer who raised a finding can withdraw it. Knowing the name of the reviewer is not enough. |
-| I5 | If several jobs report for one check, the worst report counts |
-| I6 | Every input of the review decision is part of the binding or of the evidence digest. A changed input therefore voids the Gate and the approval. |
-| I7 | An effect that can be claimed belongs to the current binding, and it is inside the current scope and limits |
-| I8 | A PR has at most one workflow that has not ended, however the workflow got the PR |
-| I9 | The same key with another payload is a conflict, also for a merge. A Gate choice that the Gate does not offer is not its decision. |
-| I10 | Facts that wait for the merge state are applied in the order in which their source gave them |
-| I11 | A ticket write needs its own authority |
-| I12 | A workflow starts at most one supplement, also if that attempt fails |
-| I13 | Each answer is stored exactly once for its workflow, round, recheck and slot |
-| I14 | The Gate contains the verdict of every slot and the digest of the review outcome |
-| I15 | A receipt or a verdict counts only for the request that it answers |
-| I16 | A value without a version that changes back is a new fact |
+| ID | Invariant | Generated test |
+| --- | --- | --- |
+| I1 | A merge is accepted only if an approval came before it and no fact that voids this approval has a date up to the merge. The order in which the facts arrive does not matter, also after the delivery. A fact without a provable date counts as earlier. | `a_merge_is_judged_by_the_dates_of_the_facts_and_not_by_their_arrival` |
+| I2 | When a source corrects a fact, every conclusion from the old value loses its effect: the round, the Gate, the approval and the accepted delivery. A correction never creates an approval and never ends a finding. | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding` |
+| I3 | A blocking finding from a verdict that counted is stored, also if the round never completes | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding` |
+| I4 | Only the authenticated reviewer who raised a finding can withdraw it. Knowing the name of the reviewer is not enough. | None |
+| I5 | If several jobs report for one check, the worst report counts | `the_review_level_follows_every_reported_input` |
+| I6 | Every input of the review decision is part of the binding or of the evidence digest. A changed input therefore voids the Gate and the approval. | `the_review_level_follows_every_reported_input`, `competing_workflows_keep_every_stored_invariant` |
+| I7 | An effect that can be claimed belongs to the current binding, and it is inside the current scope and limits | `competing_workflows_keep_every_stored_invariant` |
+| I8 | A PR has at most one workflow that has not ended, however the workflow got the PR | `competing_workflows_keep_every_stored_invariant` |
+| I9 | The same key with another payload is a conflict, also for a merge. A Gate choice that the Gate does not offer is not its decision. | None |
+| I10 | Facts that wait for the merge state are applied in the order in which their source gave them | `the_last_value_of_each_source_wins_whatever_the_merge_state_was`, `a_merge_is_judged_by_the_dates_of_the_facts_and_not_by_their_arrival` |
+| I11 | A ticket write needs its own authority | None |
+| I12 | A workflow starts at most one supplement, also if that attempt fails | `competing_workflows_keep_every_stored_invariant` |
+| I13 | Each answer is stored exactly once for its workflow, round, recheck and slot | `competing_workflows_keep_every_stored_invariant` |
+| I14 | The Gate contains the verdict of every slot and the digest of the review outcome | None |
+| I15 | A receipt or a verdict counts only for the request that it answers | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding` |
+| I16 | A value without a version that changes back is a new fact | `the_last_value_of_each_source_wins_whatever_the_merge_state_was` |
+
+
+The tests of an invariant have its number as a prefix, for example `i01_`, and they are in `tests/workflow/invariants.rs`. The generated tests are in `tests/workflow/properties.rs`. Each of them has its own small model of the contract and compares the stored state with it.
+
+```text
+seed ---> facts in random order, repeated, corrected ---> Store ---> stored state --+
+  |       receipts late or lost, restarts, 3 workflows                              |
+  |                                                                                 v
+  +-----> model of the contract ---------------------------> expected value ---> compare
+```
+
+- A seed always gives the same sequence. A normal run uses fixed seeds, so it is reproducible.
+- A failure prints the steps and the line for `tests/workflow/seeds.txt`. Every seed in that file runs first, in every run.
+- `AGENTCTL_SEED=<n>` runs one seed, and `AGENTCTL_CASES=<n>` runs more seeds than the default.
+
+### Findings of review round 1
+
+Round 1 had two independent reviewers. F1–F15 and P1-1 to P3-2 are their finding IDs. Each test failed on the reviewed revision before the fix.
+
+| Finding | Defect | Tests with the prefix |
+| --- | --- | --- |
+| F1, P1-3 | Only the first voiding fact counted for the merge | `i01_` |
+| F2, P1-2 | A corrected verdict, settlement or decision kept its old conclusion | `i02_` |
+| F3 | A superseded round lost the finding of a settled slot | `i03_` |
+| F4, P3-2 | Any operator could withdraw a finding with the name of its reviewer | `i04_` |
+| F5 | Only the first job of the contract check counted | `i05_` |
+| F6 | A new follow-up declaration or a completed diff kept the approval | `i06_` |
+| F7 | A planned repair ignored a smaller scope or limit | `i07_` |
+| F8, P2-4 | A source change took the PR of another open workflow | `i08_` |
+| F9 | Another content of a known merge was ignored | `i09_the_same_merge`, `i09_a_second_merge` |
+| F15 | A choice that the Gate does not offer blocked the real decision | `i09_a_choice` |
+| F10, P2-1 | Waiting facts were applied in the order of their keys | `i10_` |
+| F11 | Every operator could claim the ticket write | `i11_` |
+| F12 | A failed supplement was repeated | `i12_` |
+| F13, P1-1, P2-2 | Storing an answer again failed | `i13_` |
+| F14 | The Gate did not contain the verdicts | `i14_` |
+| P2-3 | The receipt of an old recheck took the slot of the new one | `i15_` |
+| P3-1 | A worker that changed back was not seen | `i16_` |
 
 ## Scenario and test map
 
-Each test asserts the expected state or the rules that ran. `tests/workflow/traceability.rs` compares this map with the architecture and with the test sources. It fails if a case, rule or hold has no row, or if a named test does not exist.
+Each test asserts the expected state or the rules that ran. `tests/workflow/traceability.rs` compares this map with the architecture. It fails if a case, rule or hold has no row, or if a named test does not exist.
+
+A name alone proves nothing, so `traceability.rs` also runs the named tests in a second process and records what the engine did:
+
+- The test of a rule must make this rule run.
+- The test of a hold must open this hold and clear it.
+- The test of a case must show each rule and each hold that the column "Expected" of the architecture requires.
 
 Run all of them with `cargo +stable test --locked --lib --test workflow`.
 
@@ -219,5 +270,8 @@ Each test opens the hold, shows that wrong evidence does not clear it or that ef
 - A crash is simulated: the test drops the process state between two steps and opens the same file again, or a trigger aborts a transaction. No test kills a process or cuts the power.
 - The concurrency tests use threads with separate connections to one file on the local machine. They do not cover a network file system.
 - The Store loads the whole PR history and all findings of one repository for each call. This is simple and correct, and it gets slower with a long history.
+- The generated tests cover bounded sequences of the modelled facts. They are not a proof for every sequence.
+- A corrected owner instruction is not undone by itself. The engine voids the approval and waits for a new instruction.
+- The engine is told about a change in another PR in one step. If the change arrives through a third PR, the next call for the workflow finds it and gives it no date, so it counts as earlier than a merge.
 - An effect of a workflow with an open hold keeps its place in the global queue. It can delay a conflicting effect of another workflow, for example on the same ticket.
 - The guards of the real authorities are not proven. They belong to M3 and M4. See [Guards](m0-architecture.md#guards-that-must-be-proven-first).

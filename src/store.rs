@@ -1,7 +1,7 @@
 //! SQLite storage. Every public call is one transaction: it checks the workflow version,
 //! stores the facts and the next value, and changes the effects, or it changes nothing.
 
-use crate::access::{Capability, Principal, capability_for};
+use crate::access::{Caller, Capability, Principal, capability_for};
 use crate::workflow::engine::{self, Refused};
 use crate::workflow::model::*;
 use crate::workflow::policy::ProjectPolicy;
@@ -166,7 +166,7 @@ impl Store {
         let mut before = workflow.clone();
         before.version = 0;
         before.ledger.effects.clear();
-        save(&tx, &before, &workflow)?;
+        save(&tx, &before, &workflow, &[])?;
         tx.execute(
             "INSERT INTO commands VALUES (?1, ?2, 'admit', ?3, ?4, ?5)",
             params![
@@ -197,7 +197,7 @@ impl Store {
         let before = authorized(&tx, principal, Capability::Observe, workflow_id)?;
         permit_facts(principal, &before, observation)?;
         let decision = engine::decide(&before, observation);
-        commit(&tx, &before, &decision.workflow, latest(observation))?;
+        commit(&tx, &before, &decision, earliest(&before, observation))?;
         tx.commit()?;
         Ok(decision)
     }
@@ -212,18 +212,25 @@ impl Store {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
         permit_facts(principal, &before, observation)?;
-        let workflow = engine::decide(&before, observation).workflow;
-        commit(&tx, &before, &workflow, latest(observation))?;
+        let decision = engine::decide(&before, observation);
+        commit(&tx, &before, &decision, earliest(&before, observation))?;
+        let workflow = decision.workflow;
+        let project = &workflow.admission.project_id;
+        let writes_tickets = principal.may(Capability::WriteTicket, project, Some(workflow_id));
 
         let merge_known = observation.merge != MergeRead::Unknown;
         let mut claimed = None;
         for effect in engine::claimable(&workflow) {
+            // It stays planned for a caller with the authority.
+            if matches!(effect.intent, Intent::WriteTicket { .. }) && !writes_tickets {
+                continue;
+            }
             let readable = merge_known || !engine::needs_merge_state(&workflow, effect);
             if readable && !free(&tx, workflow_id, effect)? {
                 continue;
             }
-            let next = engine::claim(&workflow, effect.sequence, merge_known).workflow;
-            save(&tx, &workflow, &next)?;
+            let next = engine::claim(&workflow, effect.sequence, merge_known);
+            commit(&tx, &workflow, &next, None)?;
             if readable {
                 for scope in &effect.scopes {
                     tx.execute(
@@ -232,6 +239,7 @@ impl Store {
                     )?;
                 }
                 claimed = next
+                    .workflow
                     .ledger
                     .effects
                     .into_iter()
@@ -254,7 +262,7 @@ impl Store {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
         let decision = engine::settle_effect(&before, sequence, result)?;
-        commit(&tx, &before, &decision.workflow, None)?;
+        commit(&tx, &before, &decision, None)?;
         tx.commit()?;
         Ok(decision)
     }
@@ -263,18 +271,18 @@ impl Store {
     pub fn recover(&mut self, principal: &Principal, workflow_id: &str) -> Result<Workflow> {
         let tx = self.begin()?;
         let before = authorized(&tx, principal, Capability::Effects, workflow_id)?;
-        let workflow = engine::recover(&before).workflow;
-        save(&tx, &before, &workflow)?;
+        let decision = engine::recover(&before);
+        commit(&tx, &before, &decision, None)?;
         tx.commit()?;
-        Ok(workflow)
+        Ok(decision.workflow)
     }
 
-    /// The reviewer who raised a finding withdraws it with a reason.
+    /// The reviewer who raised a finding withdraws it with a reason. The trusted entry point
+    /// names the reviewer session, so a caller cannot act for another one.
     pub fn withdraw(
         &mut self,
         principal: &Principal,
         finding_id: &str,
-        reviewer: &str,
         reason: &str,
         at: Option<u64>,
     ) -> Result<()> {
@@ -287,14 +295,22 @@ impl Store {
             )
             .optional()?;
         let mut finding: SourceFinding = decode(&stored.ok_or(StoreError::NotFound)?, "finding")?;
-        authorized(&tx, principal, Capability::Observe, &finding.workflow)?;
-        if finding.reviewer != reviewer || reason.trim().is_empty() {
-            return Err(StoreError::Refused(
-                "only the reviewer who raised a finding can withdraw it, with a reason",
-            ));
+        let project = load(&tx, &finding.workflow)?.admission.project_id;
+        let raised = matches!(&principal.caller, Caller::Reviewer { dispatch }
+            if *dispatch == finding.reviewer && principal.project_id == project);
+        if !raised {
+            let visible = principal.may(Capability::Observe, &project, Some(&finding.workflow));
+            return Err(if visible {
+                StoreError::NotPermitted
+            } else {
+                StoreError::NotFound
+            });
+        }
+        if reason.trim().is_empty() {
+            return Err(StoreError::Refused("a withdrawal needs a reason"));
         }
         if finding.withdrawn.is_none() {
-            let before = load_findings(&tx, &finding.repository)?;
+            let before = load_history(&tx, &finding.repository)?;
             finding.withdrawn = Some(reason.to_owned());
             save_finding(&tx, &finding)?;
             notify(&tx, &finding.repository, None, &before, at)?;
@@ -470,28 +486,31 @@ fn load_findings(
 // ---------------------------------------------------------------------------------------------
 // Writing
 
-/// Saves a workflow and tells the other open candidates about changed findings.
+/// Saves a decision and tells the other open candidates about changed findings and PRs.
 fn commit(
     tx: &Transaction<'_>,
     before: &Workflow,
-    after: &Workflow,
+    decision: &Decision,
     at: Option<u64>,
 ) -> Result<()> {
-    save(tx, before, after)?;
-    if before.ledger.findings != after.ledger.findings {
+    let after = &decision.workflow;
+    save(tx, before, after, &decision.answers)?;
+    let (old, new) = (&before.ledger, &after.ledger);
+    if old.findings != new.findings || old.lines != new.lines {
         let repository = after.admission.repository_key();
         let id = Some(after.admission.workflow_id.as_str());
-        notify(tx, &repository, id, &before.ledger.findings, at)?;
+        notify(tx, &repository, id, old, at)?;
     }
     Ok(())
 }
 
-/// Computes the finding reports of every other open candidate again.
+/// Computes the decision inputs of every other open candidate again.
+// ponytail: one step only. `decide` finds a decision that a chain of changes left behind.
 fn notify(
     tx: &Transaction<'_>,
     repository: &str,
     except: Option<&str>,
-    before: &BTreeMap<String, SourceFinding>,
+    before: &Ledger,
     at: Option<u64>,
 ) -> Result<()> {
     let mut statement = tx.prepare(
@@ -504,11 +523,23 @@ fn notify(
     for id in ids.iter().filter(|id| Some(id.as_str()) != except) {
         let workflow = load(tx, id)?;
         let mut old = workflow.clone();
-        old.ledger.findings = before.clone();
-        if old.evidence_digest() == workflow.evidence_digest() {
+        old.ledger.findings.clone_from(&before.findings);
+        old.ledger.lines.clone_from(&before.lines);
+        let evidence = workflow.evidence_digest();
+        let approved = workflow.approvals.iter().map(|a| Some(a.candidate.clone()));
+        let affected = [workflow.candidate.clone()].into_iter().chain(approved);
+        let moved = affected.into_iter().any(|candidate| {
+            let judge = |w: &Workflow| {
+                let mut w = w.clone();
+                w.candidate.clone_from(&candidate);
+                w.evidence_digest()
+            };
+            judge(&old) != judge(&workflow)
+        });
+        if !moved {
             continue;
         }
-        let revision = digest(&(workflow.version, workflow.finding_reports()));
+        let revision = digest(&(workflow.version, evidence));
         let observation = Observation {
             facts: vec![Fact {
                 at,
@@ -517,14 +548,21 @@ fn notify(
             // The merge state of the other PR was not read, so an approval waits for it.
             merge: MergeRead::Unknown,
         };
-        let next = engine::decide(&workflow, &observation).workflow;
-        save(tx, &workflow, &next)?;
+        let next = engine::decide(&workflow, &observation);
+        save(tx, &workflow, &next.workflow, &next.answers)?;
     }
     Ok(())
 }
 
-fn latest(observation: &Observation) -> Option<u64> {
-    observation.facts.iter().filter_map(|fact| fact.at).max()
+/// The first date of all facts that can cause a change. One unknown date makes it unknown.
+fn earliest(before: &Workflow, observation: &Observation) -> Option<u64> {
+    let merged = match &observation.merge {
+        MergeRead::Merged(merge) => Some(Some(merge.at)),
+        MergeRead::Unknown | MergeRead::Open => None,
+    };
+    let waiting = before.pending.iter().map(|pending| pending.fact.at);
+    let facts = observation.facts.iter().map(|fact| fact.at);
+    facts.chain(waiting).chain(merged).min().flatten()
 }
 
 /// Whether no lock and no earlier conflicting effect blocks this one.
@@ -556,7 +594,12 @@ fn free(tx: &Transaction<'_>, workflow_id: &str, effect: &Effect) -> Result<bool
 }
 
 /// Writes the difference between two values of one workflow.
-fn save(tx: &Transaction<'_>, before: &Workflow, after: &Workflow) -> Result<()> {
+fn save(
+    tx: &Transaction<'_>,
+    before: &Workflow,
+    after: &Workflow,
+    answers: &[FindingAnswer],
+) -> Result<()> {
     if before == after {
         return Ok(());
     }
@@ -649,16 +692,20 @@ fn save(tx: &Transaction<'_>, before: &Workflow, after: &Workflow) -> Result<()>
             save_finding(tx, finding)?;
         }
     }
-    for answer in &after.ledger.answers {
+    for answer in answers {
+        // Only a verdict that its source corrected can answer the same request again.
         tx.execute(
-            "INSERT INTO finding_answers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO finding_answers VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT DO UPDATE SET answer = excluded.answer",
             params![
                 answer.finding,
+                answer.workflow,
+                answer.round,
+                answer.recheck,
+                answer.slot,
                 answer.repository,
                 line_name(&answer.line),
                 answer.head,
-                answer.round,
-                answer.slot,
                 answer.binding,
                 answer.evidence,
                 encode(&answer.answer)?

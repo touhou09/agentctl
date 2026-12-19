@@ -3,6 +3,7 @@
 //! The expected values come from the architecture and not from the engine.
 
 use crate::support::*;
+use agentctl::access::Principal;
 use agentctl::workflow::model::*;
 use agentctl::workflow::policy::{ProjectPolicy, Signal};
 use agentctl::workflow::rules::{Choice, Purpose, Rule};
@@ -189,6 +190,55 @@ fn i01_an_owner_change_before_the_merge_counts_when_it_is_seen_late() {
     assert_unaccepted(&mut world);
 }
 
+#[test]
+fn i01_a_finding_on_the_merged_head_counts_after_the_head_moved() {
+    let mut world = approved();
+    world.start("w2", policy());
+    let shared = change("head-9", &[ROUTINE, AUTHORITY]);
+    world.candidate("w2", 2, &shared);
+    world.pass("w2", 10);
+    world.run("w2");
+    let moved = Body::Source(pr(1, &change("head-2", &["src/other/b.rs"])));
+    world.see(W, vec![fact(3000, moved)], MergeRead::Open);
+    let raised = finding("wrong status", ROUTINE);
+    let blocking = world.verdict("w2", "review-a", vec![raised], None);
+    // Only the head that was approved has a path of the finding.
+    world.see("w2", vec![fact(1500, blocking)], MergeRead::Open);
+    let merge = world.merge_at(W, MERGED);
+    let MergeRead::Merged(merge) = merge else {
+        unreachable!()
+    };
+    let merge = Merge {
+        head: "head-1".into(),
+        ..merge
+    };
+    world.see(W, Vec::new(), MergeRead::Merged(merge));
+    assert_eq!(world.wf(W).delivery, None);
+    assert_unaccepted(&mut world);
+}
+
+#[test]
+fn i01_one_early_fact_decides_the_date_of_a_whole_observation() {
+    let mut world = reviewing(AUTHORITY);
+    let passed = world.verdict(W, "review-a", Vec::new(), None);
+    world.tell(W, [passed]);
+    world.decide(W, Choice::Approve);
+    world.start("w2", policy());
+    world.candidate("w2", 2, &change("head-9", &[AUTHORITY]));
+    world.pass("w2", 10);
+    world.run("w2");
+    let raised = finding("open port", AUTHORITY);
+    let blocking = world.verdict("w2", "review-a", vec![raised], None);
+    let later = Body::Unavailable {
+        item: "another source".into(),
+    };
+    let facts = vec![fact(1500, blocking), fact(3000, later)];
+    world.see("w2", facts, MergeRead::Open);
+    let merge = world.merge_at(W, MERGED);
+    world.see(W, Vec::new(), merge);
+    assert_unaccepted(&mut world);
+}
+
 // -------------------------------------------------------------------------------- I2 corrections
 
 #[test]
@@ -351,6 +401,90 @@ fn i02_a_corrected_owner_instruction_waits_for_a_new_one() {
     assert_eq!(world.claim(W), None);
 }
 
+#[test]
+fn i02_a_corrected_finding_is_added_and_the_old_one_stays() {
+    let mut world = reviewing(AUTHORITY);
+    let first = world.verdict(W, "review-a", vec![finding("first", AUTHORITY)], None);
+    let second = world.verdict(W, "review-a", vec![finding("second", AUTHORITY)], None);
+    let passed = world.verdict(W, "review-a", Vec::new(), None);
+    world.tell(W, [first, second.clone(), reconciled(1030, second)]);
+    world.tell(W, [passed.clone(), reconciled(1030, passed)]);
+    let w = world.wf(W);
+    let findings = w.ledger.findings.values();
+    let stored: Vec<_> = findings.map(|f| (f.class.as_str(), &f.withdrawn)).collect();
+    assert_eq!(stored, [("first", &None), ("second", &None)]);
+    assert_eq!(w.rounds[0].outcome, Some(RoundOutcome::Superseded));
+    assert_eq!((w.phase, &w.gate), (Phase::Implementing, &None));
+}
+
+#[test]
+fn i02_every_new_conflict_can_be_answered_also_with_an_old_value() {
+    let mut world = gated();
+    let passed = world.result_of(W, 10, JobStatus::Passed, good());
+    let failed = world.result_of(W, 10, JobStatus::Failed, failing(ROUTINE));
+    for _ in 0..2 {
+        for value in [&failed, &passed] {
+            world.tell(W, [value.clone()]);
+            assert!(matches!(holds(&world.wf(W))[..], [Hold::Conflict { .. }]));
+            world.tell(W, [reconciled(1040, value.clone())]);
+            assert!(world.wf(W).holds.is_empty());
+        }
+    }
+}
+
+/// The repair of w1 names the fix of its own finding, and the next round accepts it.
+fn fixed() -> (World, String) {
+    let mut world = reviewing(AUTHORITY);
+    world.review_blocks(W, finding("open port", AUTHORITY));
+    let id = world.raised_by(W);
+    world.run(W);
+    let repair = extended(&change("head-1", &[AUTHORITY]), "fix", &[AUTHORITY]);
+    world.fixed(W, 1, &repair, &[(&id, "commit-fix")]);
+    world.pass(W, 11);
+    world.run(W);
+    (world, id)
+}
+
+#[test]
+fn i02_a_false_answer_accepts_no_fix() {
+    let (mut world, id) = fixed();
+    let accepted = world.verdict(W, "review-a", Vec::new(), Some(Answer::Fixed));
+    let blocking = world.verdict(W, "review-a", Vec::new(), Some(Answer::StillBlocking));
+    world.tell(W, [accepted]);
+    assert_eq!(world.wf(W).ledger.findings[&id].fixes.len(), 1);
+    world.tell(W, [blocking.clone(), reconciled(1080, blocking)]);
+    let w = world.wf(W);
+    let source = &w.ledger.findings[&id];
+    assert_eq!((source.fixes.len(), source.changes.len()), (0, 2));
+    assert_eq!(w.unresolved_findings(), BTreeSet::from([id]));
+    assert_eq!((w.phase, &w.gate), (Phase::Implementing, &None));
+}
+
+#[test]
+fn i02_a_settlement_without_the_fix_leaves_the_finding_carried() {
+    let (mut world, id) = fixed();
+    assert_eq!(world.wf(W).finding_reports()[&id], FindingReport::Undecided);
+    let named = world.wf(W).dispatches;
+    let role = Role::Attempt(2);
+    let dispatch = named
+        .iter()
+        .find(|d| d.role == role)
+        .unwrap()
+        .native
+        .clone();
+    let result = Settlement::Succeeded {
+        head: "fix".into(),
+        signals: BTreeSet::new(),
+        fixes: BTreeMap::new(),
+    };
+    let without = Body::Settled { dispatch, result };
+    world.tell(W, [without.clone(), reconciled(1060, without)]);
+    let w = world.wf(W);
+    assert_eq!(w.finding_reports()[&id], FindingReport::Carried);
+    assert_eq!(w.phase, Phase::Implementing, "the finding needs a repair");
+    assert_eq!(world.planned(W), ["attempt:3"]);
+}
+
 // --------------------------------------------------------------------------- I3 and I4 findings
 
 #[test]
@@ -392,6 +526,24 @@ fn i04_an_operator_or_the_owner_cannot_withdraw_the_finding_of_a_reviewer() {
         assert!(!world.withdraw_as(&principal, &id), "{principal:?}");
         assert_eq!(world.wf("w0").ledger.findings[&id].withdrawn, None);
     }
+}
+
+#[test]
+fn i04_only_the_session_that_raised_the_finding_in_its_project_can_withdraw_it() {
+    let mut world = with_earlier_finding();
+    let id = world.raised_by("w0");
+    let session = world.wf("w0").ledger.findings[&id].reviewer.clone();
+    let own = reviewer_session(&session);
+    let other_project = Principal {
+        project_id: "other-project".into(),
+        ..own.clone()
+    };
+    for wrong in [reviewer_session("another session"), other_project] {
+        assert!(!world.withdraw_as(&wrong, &id));
+        assert_eq!(world.wf("w0").ledger.findings[&id].withdrawn, None);
+    }
+    assert!(world.withdraw_as(&own, &id));
+    assert!(world.wf("w0").ledger.findings[&id].withdrawn.is_some());
 }
 
 // --------------------------------------------------------------------- I5 and I6 review decision
@@ -525,6 +677,36 @@ fn i06_a_new_floor_of_the_followed_pr_reaches_the_open_gate() {
     let stored = w.review.as_ref().map(|review| &review.follow_up);
     let now = w.decide_review().unwrap().follow_up;
     assert_eq!(stored, Some(&now));
+}
+
+#[test]
+fn i06_a_change_that_arrives_through_a_third_pr_voids_the_approval() {
+    let mut world = World::new();
+    world.start("w3", policy());
+    world.candidate("w3", 3, &change("head-3", &[ROUTINE]));
+    world.pass("w3", 10);
+    let follows = Follows {
+        line: Line::Pr(3),
+        risks: BTreeMap::new(),
+    };
+    let follow_up = Brief {
+        follows: Some(follows),
+        ..brief(1)
+    };
+    world.start_with(W, policy(), follow_up);
+    world.candidate(W, 1, &change("head-1", &["src/other/b.rs"]));
+    world.pass(W, 10);
+    world.decide(W, Choice::Approve);
+    // The finding of PR 2 is a new risk of PR 3, and PR 1 depends on the risks of PR 3.
+    world.start("w2", policy());
+    world.candidate("w2", 2, &change("head-2", &[ROUTINE, AUTHORITY]));
+    world.pass("w2", 10);
+    world.review_blocks("w2", finding("wrong status", ROUTINE));
+    let decision = world.see(W, Vec::new(), MergeRead::Open);
+    assert_eq!(decision.rules[0], Rule::X7);
+    let w = world.wf(W);
+    assert!(w.approvals[0].void.is_some());
+    assert_eq!(w.gate.map(|gate| gate.number), Some(2), "a new decision");
 }
 
 // ---------------------------------------------------------------------------- I7 stale effects
@@ -680,6 +862,29 @@ fn i09_a_choice_that_the_gate_does_not_offer_is_not_its_decision() {
     assert_eq!(stopped.rules[0], Rule::R20);
     let w = world.wf(W);
     assert_eq!((w.phase, w.holds.len()), (Phase::Cancelled, 0));
+}
+
+#[test]
+fn i09_a_choice_that_came_before_its_gate_and_does_not_fit_is_not_the_decision() {
+    let mut world = candidate(AUTHORITY);
+    for run in [10, 11, 12] {
+        world.pass(W, run);
+    }
+    world.review_blocks(W, finding("bug", AUTHORITY));
+    let request = world.claim(W).unwrap();
+    let gate = format!("native-{W}-{}", request.sequence);
+    let decided = |choice| Body::GateDecided {
+        gate: gate.clone(),
+        choice,
+    };
+    let early = world.tell(W, [decided(Choice::Approve)]);
+    assert_eq!(early.outcomes[0].1, Outcome::Pending);
+    let opened = EffectResult::Applied(receipt(W, &request));
+    world.settle(W, request.sequence, &opened);
+    assert_eq!(world.wf(W).phase, Phase::AwaitingOwner);
+    let stopped = world.tell(W, [decided(Choice::Stop)]);
+    assert_eq!(stopped.outcomes[0].1, Outcome::Applied);
+    assert!(world.wf(W).holds.is_empty());
 }
 
 #[test]

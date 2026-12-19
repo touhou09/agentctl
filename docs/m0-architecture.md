@@ -271,7 +271,7 @@ Events are facts from an authority. A caller cannot submit a conclusion such as 
 
 Storing a fact is not the same as using it. Rules 6–16 judge the stored evidence, not the incoming fact. The engine runs rules 6–11 when the workflow enters `Verifying` and after each check result. It runs rules 12–16 after each verdict. It runs the rules of the current phase again when the last hold is cleared. In the same way, when an attempt, candidate, round or Gate becomes current, the engine applies the pending facts that name it. All of this happens in the transaction that made the change. A check that finished before the implementation settled is therefore used on entry to `Verifying`. Polling it again is a duplicate, but nothing waits for that second delivery.
 
-A fact key comes from the source object and its version, not from the act of observing. A check uses its subject, run ID, attempt, job ID and status. "Started" and "finished" are therefore two facts, and two jobs of one run are two facts. The same job with the same status is a duplicate. A Gate uses its ID and decision state. A merge uses repository and merge commit. Polling the same merge twice is therefore one fact. An object without a native version gets the digest of its value plus the key of the previous recorded change, so a head that moves A → B → A is three facts.
+A fact key comes from the source object and its version, not from the act of observing. A check uses its subject, run ID, attempt, job ID and status. "Started" and "finished" are therefore two facts, and two jobs of one run are two facts. The same job with the same status is a duplicate. A Gate uses its ID and decision state. A merge uses repository and merge commit. Polling the same merge twice is therefore one fact. A PR merges once, so another commit or another content for a merged PR is a conflict. A choice that a Gate does not offer is recorded, but it is not the decision of that Gate. An object without a native version gets the digest of its value plus the key of the previous recorded change, so a head that moves A → B → A is three facts.
 
 ### Phase rules
 
@@ -355,7 +355,7 @@ A merge is judged by the approval and evidence that were valid when GitHub merge
 
 1. **Read the merge state first.** Before sync applies X2, X3 or X7, and before it claims a repair, supplement, recheck, check request or Gate request for code, it reads the merge state of the PR. This read starts after the read that returned the new fact. A merge that came before a rerun is therefore visible. If the merge state cannot be read, the new fact stays `pending`, X6 opens hold `prerequisite`, and no effect starts.
 2. **Split at the merge.** If the PR is merged, sync also reads the Gate and the required checks. It applies the facts dated before the merge in source order, then the merge, then the later facts. For the facts before the merge, only X2, X3, X7 and the owner decision rules 17 and 19 run. Rules 6–16 do not run, so this step plans no repair, review or Gate and uses no attempt.
-3. **Judge.** Rule 21 accepts the merge if the workflow is in `AwaitingMerge` at that point, with the bound PR, base and head. Otherwise X1 applies. Accepting stores the approval, binding and evidence as of the merge in the delivery receipt.
+3. **Judge.** An approval is void from the date of the earliest fact that voids it, also if a later fact was seen first. Rule 21 accepts the merge if the workflow is in `AwaitingMerge` at that point, with the bound PR, base and head. Otherwise X1 applies. Accepting stores the approval, binding and evidence as of the merge in the delivery receipt.
 4. **Uncertain order.** If the source cannot order a fact and the merge, the fact is placed where it does not help acceptance. A check attempt, revocation or binding change counts as earlier. An approval counts as later. The merge is then not accepted, and the owner decides. The same applies while hold `conflict` is open.
 
 Later facts cannot undo an accepted delivery. A rerun that starts after the merge and fails is recorded and shown in the status. It causes no X7, no repair and no change to the delivery.
@@ -378,11 +378,11 @@ A hold stops effects. It does not stop facts, and it does not hide the phase. On
 | `attempt_failed` | Proof that the old attempt is settled, and `can_repair`. Without remaining attempts, only an owner grant clears it. |
 | `effect_unknown` | An authoritative receipt that the effect was applied, or proof that it was not |
 | `prerequisite` | Fresh evidence from the source for that exact prerequisite |
-| `conflict` | Reconciliation against the source |
+| `conflict` | Reconciliation against the source. If the stored value was false, every conclusion from it loses its effect: the round, the Gate, the approval and an accepted delivery. A correction never creates an approval and never ends a finding. After a corrected owner instruction, the owner gives a new one. |
 | `foreign_change` | A decision by the owner of the changed branch or worktree |
 | `review_inconclusive` | A replacement reviewer for the same slot, allowed by the policy or the owner. Two required slots still need different model families. The round number does not change. |
 | `owner_direction` | A new owner instruction: grant a named number of extra attempts or a named scope for this workflow, change the acceptance, request a new Gate with the purpose that the phase rules give, or stop. A grant is stored as an owner decision. It does not change the policy snapshot or the round limit. |
-| `unaccepted_merge` | An owner decision bound to the actual merge commit. It records a reconciled delivery and goes to `Reconciling`, or it opens a follow-up and goes to `Stopping`. |
+| `unaccepted_merge` | An owner decision bound to the actual merge commit, or to the artifact digest if the approval of an artifact turns out to be false. It records a reconciled delivery and goes to `Reconciling`, or it opens a follow-up and goes to `Stopping`. |
 | `ticket_write` | The Kanban shows the admitted disposition, or the write guard is proven and the owner authorizes a new write |
 
 ### Review rounds
@@ -507,7 +507,7 @@ A timeout, an expired local lease or a missing observation does not prove that a
 | `ownership` | Unique active row per `(runtime_id, worktree_id)` across projects |
 | `pr_reviews` | Unique `(repository, pull_request)`. Reviewer floor (0, 1 or 2) that never falls, the workflow and round that set it, the earlier PR with the follow-up report and open risks, and at most one nonterminal workflow. It outlives the workflow. |
 | `findings` | Unique `finding_id`, found by repository. The source finding: PR, round, reviewer and class, each change on which it blocks, paths and Feature Map entries, accepted fixes, withdrawal. It outlives its PR. An answer for another candidate never deletes or ends it. |
-| `finding_answers` | Unique `(finding_id, repository, pull_request, head SHA, round, slot, binding digest, evidence digest)`, or the artifact digest instead of PR and head. Answer and reason. A recheck repeats an answer for new digests. |
+| `finding_answers` | Unique `(finding_id, workflow_id, round, recheck, slot)`. Answer and reason, with the repository, the PR and head SHA or the artifact digest, and the binding and evidence digest that were judged. The digests are not in the key, because a base or policy that moves back gives the same digests again. |
 | `evidence` | Unique `(project_id, subject, check, run ID, attempt, job ID)`. Reports of the verification module, scenario and assertion references, command, tool versions, log reference. No log text. |
 | `deliveries` | `workflow_id`, and unique `(repository, pull_request)` or artifact digest |
 

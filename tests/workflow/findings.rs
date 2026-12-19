@@ -450,10 +450,10 @@ fn only_the_reviewer_who_raised_a_finding_can_withdraw_it() {
     world.start("w1", policy());
     world.candidate("w1", 2, &change("copy", &[AUTHORITY]));
     world.pass("w1", 20);
-    let owner = owner();
     let mut withdraw = |reviewer: &str, reason: &str| {
+        let session = reviewer_session(reviewer);
         let store = &mut world.store;
-        store.withdraw(&owner, &id, reviewer, reason, Some(5000))
+        store.withdraw(&session, &id, reason, Some(5000))
     };
     assert!(withdraw("another reviewer", "not a fault").is_err());
     assert!(withdraw(&source.reviewer, " ").is_err());

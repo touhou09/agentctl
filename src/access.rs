@@ -10,7 +10,12 @@ pub enum Caller {
     /// A native operator or worker with its assigned workflows.
     Operator {
         may_admit: bool,
+        may_write_ticket: bool,
         workflows: BTreeSet<String>,
+    },
+    /// The reviewer session of one native dispatch. It can only withdraw its own findings.
+    Reviewer {
+        dispatch: String,
     },
     Owner,
 }
@@ -30,6 +35,7 @@ pub enum Capability {
     Observe,
     /// Claim, settle or recover an effect, or stop the workflow.
     Effects,
+    WriteTicket,
     /// Resolve a Gate or a merge, or change the acceptance, budget, model or policy.
     Decide,
 }
@@ -46,7 +52,16 @@ impl Principal {
             (Caller::Operator { workflows, .. }, Capability::Observe | Capability::Effects) => {
                 workflow.is_some_and(|id| workflows.contains(id))
             }
-            (Caller::Operator { .. }, Capability::Decide) | (Caller::External, _) => false,
+            (
+                Caller::Operator {
+                    may_write_ticket,
+                    workflows,
+                    ..
+                },
+                Capability::WriteTicket,
+            ) => *may_write_ticket && workflow.is_some_and(|id| workflows.contains(id)),
+            (Caller::Operator { .. }, Capability::Decide)
+            | (Caller::Reviewer { .. } | Caller::External, _) => false,
         }
     }
 }
@@ -70,7 +85,7 @@ mod tests {
 
     #[test]
     fn each_caller_has_only_the_listed_capabilities_in_its_own_project() {
-        use Capability::{Admit, Decide, Effects, Observe};
+        use Capability::{Admit, Decide, Effects, Observe, WriteTicket};
         let principal = |caller| Principal {
             name: "caller".into(),
             project_id: "demo-project".into(),
@@ -79,20 +94,34 @@ mod tests {
         let operator = |may_admit| {
             principal(Caller::Operator {
                 may_admit,
+                may_write_ticket: false,
                 workflows: BTreeSet::from(["w1".to_owned()]),
             })
         };
+        let writer = principal(Caller::Operator {
+            may_admit: false,
+            may_write_ticket: true,
+            workflows: BTreeSet::from(["w1".to_owned()]),
+        });
+        let reviewer = principal(Caller::Reviewer {
+            dispatch: "native-1".into(),
+        });
         let allowed = |principal: &Principal, workflow| {
-            [Admit, Observe, Effects, Decide]
+            [Admit, Observe, Effects, Decide, WriteTicket]
                 .map(|capability| principal.may(capability, "demo-project", workflow))
         };
         let own = Some("w1");
-        assert_eq!(allowed(&principal(Caller::External), own), [false; 4]);
-        assert_eq!(allowed(&operator(false), own), [false, true, true, false]);
-        assert_eq!(allowed(&operator(true), None), [true, false, false, false]);
-        assert_eq!(allowed(&operator(false), Some("w2")), [false; 4]);
-        assert_eq!(allowed(&principal(Caller::Owner), own), [true; 4]);
-        for capability in [Admit, Observe, Effects, Decide] {
+        assert_eq!(allowed(&principal(Caller::External), own), [false; 5]);
+        assert_eq!(allowed(&reviewer, own), [false; 5]);
+        let worker = [false, true, true, false, false];
+        assert_eq!(allowed(&operator(false), own), worker);
+        let admitting = [true, false, false, false, false];
+        assert_eq!(allowed(&operator(true), None), admitting);
+        assert_eq!(allowed(&operator(false), Some("w2")), [false; 5]);
+        assert_eq!(allowed(&writer, own), [false, true, true, false, true]);
+        assert_eq!(allowed(&writer, Some("w2")), [false; 5]);
+        assert_eq!(allowed(&principal(Caller::Owner), own), [true; 5]);
+        for capability in [Admit, Observe, Effects, Decide, WriteTicket] {
             assert!(!principal(Caller::Owner).may(capability, "other-project", own));
         }
     }

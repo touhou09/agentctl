@@ -9,6 +9,7 @@
 
 use crate::support::*;
 use agentctl::store::Store;
+use agentctl::workflow::engine;
 use agentctl::workflow::model::*;
 use agentctl::workflow::policy::{ProjectPolicy, Signal};
 use agentctl::workflow::rules::{Choice, Purpose};
@@ -774,7 +775,7 @@ fn assert_invariants(world: &mut World, ids: &[&str]) {
         }
         let planned = open_effects(&w);
         let stops = |effect: &&Effect| matches!(effect.intent, Intent::Stop { .. });
-        assert!(w.holds.is_empty() || planned.iter().all(stops) || world.claim(id).is_none());
+        assert!(w.holds.is_empty() || engine::claimable(&w).all(|effect| stops(&effect)));
         let mut scope = w.brief.as_ref().map_or_else(Vec::new, |b| b.scope.clone());
         scope.extend(w.granted_scope.clone());
         for effect in planned {
@@ -803,8 +804,13 @@ fn assert_invariants(world: &mut World, ids: &[&str]) {
             .collect();
         assert!(supplements.len() <= 1, "{id} {supplements:?}");
         if let Some(gate) = &w.gate {
-            assert_eq!(Some(&gate.binding), w.binding_digest().as_ref());
-            assert_eq!(Some(&gate.evidence), w.evidence_digest().as_ref());
+            let used = (Some(gate.binding.clone()), Some(gate.evidence.clone()));
+            if used != (w.binding_digest(), w.evidence_digest()) {
+                // Another workflow changed the evidence. Nothing starts before the merge read.
+                let waits = Hold::Prerequisite(Prerequisite::MergeState);
+                assert!(holds(&w).contains(&waits), "{id} has an old Gate");
+                assert_eq!(engine::claimable(&w).count(), 0);
+            }
         }
         assert!(w.rounds_used <= 3);
     }

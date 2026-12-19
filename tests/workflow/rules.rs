@@ -64,6 +64,7 @@ fn r01_admission_needs_a_complete_request_and_a_valid_policy() {
     let admit = |admission, policy| engine::admit(admission, policy, Ledger::default());
     let accepted = admit(admission(W), policy()).unwrap();
     assert_eq!(accepted.rules, [Rule::R1]);
+    trace(&accepted.workflow, &accepted.rules);
     let w = accepted.workflow;
     assert_eq!((w.phase, w.attempts_used), (Phase::Planning, 0));
     assert_eq!(w.policy, policy(), "the snapshot is complete");
@@ -251,6 +252,36 @@ fn r18_an_approved_artifact_is_delivered_without_a_merge() {
         panic!("no delivery");
     };
     assert_eq!(digest, "artifact-1");
+    assert_eq!(world.planned(W), ["ticket"]);
+}
+
+#[test]
+fn a_false_approval_of_an_artifact_needs_the_decision_of_the_owner() {
+    let mut world = artifact_world();
+    let gate = world.gate(W);
+    world.decide(W, Choice::Approve);
+    let declined = Body::GateDecided {
+        gate,
+        choice: Choice::Decline,
+    };
+    let at = world.now();
+    let confirmed = Body::Reconciled(Box::new(fact(at, declined.clone())));
+    world.tell(W, [declined, confirmed]);
+    let commit = "artifact-1".to_owned();
+    let hold = Hold::UnacceptedMerge {
+        commit: commit.clone(),
+    };
+    assert_eq!(holds(&world.wf(W)), [hold]);
+    assert_eq!(world.claim(W), None);
+
+    let choice = MergeChoice::Deliver;
+    world.instruct(W, Instruction::ResolveMerge { commit, choice });
+    let w = world.wf(W);
+    assert_eq!((w.phase, w.holds.len()), (Phase::Reconciling, 0));
+    let Some(Delivery::Artifact { reconciled_by, .. }) = &w.delivery else {
+        panic!("no artifact");
+    };
+    assert!(reconciled_by.is_some());
     assert_eq!(world.planned(W), ["ticket"]);
 }
 

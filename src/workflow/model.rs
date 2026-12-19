@@ -319,11 +319,14 @@ pub struct SourceFinding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FindingAnswer {
     pub finding: String,
+    pub workflow: String,
+    pub round: u32,
+    /// Zero for the full round. Each recheck gives its own answer, also for old digests.
+    pub recheck: u32,
+    pub slot: String,
     pub repository: String,
     pub line: Line,
     pub head: String,
-    pub round: u32,
-    pub slot: String,
     pub answer: Answer,
     pub binding: String,
     pub evidence: String,
@@ -505,6 +508,10 @@ pub struct SlotState {
 pub struct ActiveRound {
     pub number: u32,
     pub recheck: bool,
+    /// The number of this recheck. A receipt of an earlier one does not count.
+    pub rechecks: u32,
+    /// The candidate that the reviewers judge. A finding belongs to it, also after a move.
+    pub judged: (Line, Change),
     pub binding: String,
     pub evidence: String,
     pub slots: Vec<SlotState>,
@@ -531,6 +538,8 @@ pub struct Round {
     pub acceptance: String,
     /// Slot names and pins.
     pub slots: Vec<(String, Pin)>,
+    /// The round and its rechecks with every verdict that counted, as they ended.
+    pub history: Vec<ActiveRound>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,11 +561,16 @@ pub struct Gate {
     /// Blocking findings that are not resolved for this candidate.
     pub unresolved: BTreeSet<String>,
     pub rounds_used: u32,
+    /// The verdict of every slot behind the outcome. Empty if no review was required.
+    pub reviews: Vec<ActiveRound>,
+    /// Covers the purpose, the outcome, the decision and the verdicts.
+    pub outcome_digest: String,
     pub native: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Void {
+    /// The earliest date of all facts that void the approval. `None` is earlier than any merge.
     pub at: Option<u64>,
     /// The workflow version that voided the approval.
     pub version: u64,
@@ -565,9 +579,11 @@ pub struct Void {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub gate: String,
-    pub subject: Subject,
+    pub candidate: Candidate,
     pub binding: String,
     pub evidence: String,
+    /// The required results behind the approval. A fact that turns up later is judged by them.
+    pub checks: BTreeMap<String, CheckState>,
     pub at: Option<u64>,
     pub void: Option<Void>,
 }
@@ -604,6 +620,7 @@ pub enum Delivery {
     Artifact {
         digest: String,
         gate: String,
+        reconciled_by: Option<String>,
     },
 }
 
@@ -661,14 +678,28 @@ pub enum Prerequisite {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Hold {
-    AttemptFailed { attempt: u32 },
-    EffectUnknown { effect: u64 },
+    AttemptFailed {
+        attempt: u32,
+    },
+    EffectUnknown {
+        effect: u64,
+    },
     Prerequisite(Prerequisite),
-    Conflict { key: String },
-    ForeignChange { change: String },
-    ReviewInconclusive { round: u32, slot: String },
+    Conflict {
+        key: String,
+    },
+    ForeignChange {
+        change: String,
+    },
+    ReviewInconclusive {
+        round: u32,
+        slot: String,
+    },
     OwnerDirection,
-    UnacceptedMerge { commit: String },
+    /// For an artifact this names its digest.
+    UnacceptedMerge {
+        commit: String,
+    },
     TicketWrite,
 }
 
@@ -704,6 +735,7 @@ pub enum Intent {
         slot: String,
         pin: Pin,
         recheck: bool,
+        rechecks: u32,
         binding: String,
         evidence: String,
         signals: BTreeSet<Signal>,
@@ -878,7 +910,7 @@ pub enum Body {
     ForeignChangeAccepted {
         change: String,
     },
-    /// A source finding changed the report of this candidate.
+    /// A source finding or the history of another PR changed the decision for this candidate.
     FindingsChanged {
         revision: String,
     },
@@ -956,8 +988,6 @@ pub struct Ledger {
     pub lines: BTreeMap<Line, LineRecord>,
     /// Every source finding of the repository.
     pub findings: BTreeMap<String, SourceFinding>,
-    /// Answers that this decision adds.
-    pub answers: Vec<FindingAnswer>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1013,4 +1043,6 @@ pub struct Decision {
     pub outcomes: Vec<(String, Outcome)>,
     /// The rules that ran, in order.
     pub rules: Vec<Rule>,
+    /// Answers that this decision adds. They are no part of the value, so they are stored once.
+    pub answers: Vec<FindingAnswer>,
 }

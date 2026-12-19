@@ -106,6 +106,7 @@ fn a_caller_reaches_only_its_own_scope_and_never_the_owner_decisions() {
     };
     let operator = |workflow: &str| Caller::Operator {
         may_admit: false,
+        may_write_ticket: false,
         workflows: BTreeSet::from([workflow.to_owned()]),
     };
     let nothing = Observation {
@@ -539,6 +540,25 @@ fn the_schema_protects_counters_floors_findings_and_locks() {
     ] {
         assert!(connection.execute(forbidden, []).is_err(), "{forbidden}");
     }
+}
+
+#[test]
+fn the_schema_permits_one_open_workflow_per_pr() {
+    let files = Files::new("one-owner");
+    let mut world = files.world();
+    for (id, number) in [(W, 1), ("w2", 2)] {
+        world.start(id, policy());
+        world.candidate(id, number, &change("head-1", &[ROUTINE]));
+    }
+    let connection = Connection::open(files.database()).unwrap();
+    let take = "UPDATE pr_reviews SET active_workflow = 'w2' WHERE pull_request = '1'";
+    let refused = connection.execute(take, []).unwrap_err().to_string();
+    assert!(
+        refused.contains("another open workflow has the PR"),
+        "{refused}"
+    );
+    world.cancel(W);
+    assert_eq!(connection.execute(take, []).unwrap(), 1);
 }
 
 #[test]

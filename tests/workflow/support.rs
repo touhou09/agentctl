@@ -236,7 +236,9 @@ impl World {
 
     pub fn see(&mut self, id: &str, facts: Vec<Fact>, merge: MergeRead) -> Decision {
         let observation = Observation { facts, merge };
-        self.store.observe(&self.owner, id, &observation).unwrap()
+        let decision = self.store.observe(&self.owner, id, &observation).unwrap();
+        trace(&decision.workflow, &decision.rules);
+        decision
     }
 
     /// Observes facts of now, one by one, while the PR is open.
@@ -269,13 +271,16 @@ impl World {
             facts: Vec::new(),
             merge: MergeRead::Open,
         };
-        self.store.claim(&self.owner, id, &observation).unwrap()
+        let effect = self.store.claim(&self.owner, id, &observation).unwrap();
+        trace(&self.wf(id), &[]);
+        effect
     }
 
     pub fn settle(&mut self, id: &str, sequence: u64, result: &EffectResult) -> Decision {
-        self.store
-            .settle(&self.owner, id, sequence, result)
-            .unwrap()
+        let store = &mut self.store;
+        let decision = store.settle(&self.owner, id, sequence, result).unwrap();
+        trace(&decision.workflow, &decision.rules);
+        decision
     }
 
     /// Claims and applies every effect that is allowed now. Returns their keys.
@@ -323,9 +328,9 @@ impl World {
     // ------------------------------------------------------------------------ the normal path
 
     pub fn admit(&mut self, id: &str, policy: ProjectPolicy) {
-        self.store
-            .admit(&self.owner, &format!("key-{id}"), admission(id), policy)
-            .unwrap();
+        let key = format!("key-{id}");
+        let admitted = self.store.admit(&self.owner, &key, admission(id), policy);
+        trace(&admitted.unwrap(), &[]);
     }
 
     /// Admits a request, accepts the brief and starts the first attempt.
@@ -589,6 +594,17 @@ pub fn missing(item: Prerequisite) -> Vec<Hold> {
     vec![Hold::Prerequisite(item)]
 }
 
+/// The session of one reviewer dispatch.
+pub fn reviewer_session(dispatch: &str) -> Principal {
+    Principal {
+        name: "reviewer".into(),
+        project_id: "demo-project".into(),
+        caller: Caller::Reviewer {
+            dispatch: dispatch.into(),
+        },
+    }
+}
+
 /// An assigned operator or worker without any extra authority.
 pub fn operator(workflows: &[&str]) -> Principal {
     Principal {
@@ -596,23 +612,17 @@ pub fn operator(workflows: &[&str]) -> Principal {
         project_id: "demo-project".into(),
         caller: Caller::Operator {
             may_admit: false,
+            may_write_ticket: false,
             workflows: paths(workflows),
         },
     }
 }
 
 impl World {
-    /// `principal` names the reviewer who raised the finding and tries to withdraw it.
     pub fn withdraw_as(&mut self, principal: &Principal, finding: &str) -> bool {
-        let owner = self.owner.clone();
-        let workflow = finding.split('/').next().unwrap();
-        let stored = self.store.load(&owner, workflow).unwrap();
-        let reviewer = stored.ledger.findings[finding].reviewer.clone();
         let at = Some(self.now());
-        let store = &mut self.store;
-        store
-            .withdraw(principal, finding, &reviewer, "a reason", at)
-            .is_ok()
+        let withdrawn = self.store.withdraw(principal, finding, "a reason", at);
+        withdrawn.is_ok()
     }
 }
 
@@ -638,4 +648,34 @@ impl Random {
     pub fn pick<'a, T>(&mut self, values: &'a [T]) -> &'a T {
         &values[self.below(values.len() as u64) as usize]
     }
+}
+
+/// Tells `traceability.rs` what the engine did in this test: one line per call with the test,
+/// the workflow, the rules that ran and the open holds.
+pub fn trace(workflow: &Workflow, rules: &[Rule]) {
+    let Some(path) = std::env::var_os("AGENTCTL_TRACE") else {
+        return;
+    };
+    let thread = std::thread::current();
+    let rules: Vec<_> = rules.iter().map(|rule| format!("{rule:?}")).collect();
+    let holds: Vec<_> = holds(workflow).iter().map(hold_name).collect();
+    let (id, test) = (&workflow.admission.workflow_id, thread.name().unwrap());
+    let line = format!("{test}\t{id}\t{}\t{}\n", rules.join(","), holds.join(","));
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    std::io::Write::write_all(&mut file, line.as_bytes()).unwrap();
+}
+
+/// The name of a hold in the architecture, for example `attempt_failed`.
+fn hold_name(hold: &Hold) -> String {
+    let mut name = String::new();
+    for letter in format!("{hold:?}").chars() {
+        if !letter.is_ascii_alphabetic() {
+            break;
+        }
+        if letter.is_ascii_uppercase() && !name.is_empty() {
+            name.push('_');
+        }
+        name.push(letter.to_ascii_lowercase());
+    }
+    name
 }

@@ -31,7 +31,21 @@ Evidence:    full revision, command and actual result
 - **Then** names a value that a test can compare. "Works correctly" is not a result.
 - For new behavior or a fix, run the new test before the change. Record that it fails for the expected reason.
 - A planned scenario has no evidence. Never report it as passed.
+- Work tests-first as [below](#tests-first). A test that never failed does not show that it can find the fault.
 - A fix for a production incident needs a `regression` scenario with synthetic input. A merge is not evidence that the service recovered. See the [incident extension](incident-extension.md#ticket-draft-and-owner-decisions), which is planned.
+
+### Tests first
+
+This order applies to each new behavior and each fix:
+
+1. **Invariant.** Write the statement that must always hold. Do not only write the example that failed. For the workflow engine, add it to the [invariants](m1-workflow-engine.md#invariants).
+2. **Red.** Write the test on the unchanged production code and run it. Take the expected value from the contract and never from the code. Check the message: the test must fail because of the fault, and not because the test is wrong.
+3. **Commit the tests alone.** The commit message names the command, the number of failed tests and the parent revision. Do not push this commit alone, because the hook refuses a revision with failing checks.
+4. **Green.** Fix the cause, and search for the same cause in the other callers. Do not change an existing expected value to make a test pass. If the contract itself was wrong, change the contract in the same PR and say so.
+5. **Generated sequences.** If the order, repetition or concurrency of inputs matters, extend the model in `tests/workflow/properties.rs`. Add the seed of each failure to `tests/workflow/seeds.txt`.
+6. **Prove the test.** Put the fault back into a temporary copy of the sources and run the tests. At least one test must fail. If none fails, a test is missing.
+
+`scripts/ci.sh` runs every suite by default. Never mark a test as ignored, and never put a suite behind an option.
 
 ### Worked examples
 
@@ -161,7 +175,7 @@ The Feature Map connects what a user can do with the code, the scenarios and the
 | F10. Opt-in boundary | Incomplete MCP flags, paths and unsupported CLI verbs produce nonzero exit with structured error | `cli_requires_explicit_fixture_scope_and_rejects_untrusted_arguments` |
 | F11. Reproducible example | Send the checked-in synthetic request file to executable and verify response IDs, list, status, preview and denied calls | `documented_session_is_reproducible` |
 | F12. Local CI | `scripts/ci.sh` runs every check and fails if one fails. The hook tests the exact pushed commit, skips deletions and refuses the push on failure. The installer preserves existing hooks and configuration. These checks run the scripts with a stub `cargo` or a stub check in temporary repositories. | `tests/local_ci.rs`: all tests |
-| F13. Workflow engine and storage (library, no entry point) | `Store` calls with simulated facts and receipts. One transaction per call, one rule per step, no repeated effect after a restart. | `tests/workflow/`: all tests, listed in the [M1 test map](m1-workflow-engine.md#scenario-and-test-map). Unit tests in `src/workflow/`, `src/store.rs` and `src/access.rs` |
+| F13. Workflow engine and storage (library, no entry point) | `Store` calls with simulated facts and receipts. One transaction per call, one rule per step, no repeated effect after a restart. | `tests/workflow/`: all tests, listed in the [M1 test map](m1-workflow-engine.md#scenario-and-test-map) and the [invariants](m1-workflow-engine.md#invariants). Unit tests in `src/workflow/`, `src/store.rs` and `src/access.rs` |
 
 ### Worked entry
 

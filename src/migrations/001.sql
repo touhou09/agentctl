@@ -75,6 +75,12 @@ CREATE TRIGGER floor_never_falls BEFORE UPDATE ON pr_reviews
 WHEN NEW.reviewer_floor < OLD.reviewer_floor
 BEGIN SELECT RAISE(ABORT, 'the reviewer floor cannot fall'); END;
 
+CREATE TRIGGER one_open_workflow_per_pr BEFORE UPDATE ON pr_reviews
+WHEN NEW.active_workflow <> OLD.active_workflow AND EXISTS (
+    SELECT 1 FROM workflows
+    WHERE workflow_id = OLD.active_workflow AND phase NOT IN ('Completed', 'Cancelled'))
+BEGIN SELECT RAISE(ABORT, 'another open workflow has the PR'); END;
+
 CREATE TRIGGER pr_history_stays BEFORE DELETE ON pr_reviews
 BEGIN SELECT RAISE(ABORT, 'the history of a PR cannot be deleted'); END;
 
@@ -91,19 +97,20 @@ CREATE INDEX findings_by_repository ON findings (repository);
 CREATE TRIGGER findings_stay BEFORE DELETE ON findings
 BEGIN SELECT RAISE(ABORT, 'a source finding cannot be deleted'); END;
 
--- A recheck repeats the answer of a round for new evidence, so both digests are in the key.
+-- One row per reviewer request. The digests can repeat, for example when a base moves back.
 CREATE TABLE finding_answers (
     finding_id      TEXT NOT NULL REFERENCES findings,
+    workflow_id     TEXT NOT NULL REFERENCES workflows,
+    round           INTEGER NOT NULL,
+    recheck         INTEGER NOT NULL,
+    slot            TEXT NOT NULL,
     repository      TEXT NOT NULL,
     pull_request    TEXT NOT NULL,
     head            TEXT NOT NULL,
-    round           INTEGER NOT NULL,
-    slot            TEXT NOT NULL,
     binding_digest  TEXT NOT NULL,
     evidence_digest TEXT NOT NULL,
     answer          TEXT NOT NULL,
-    PRIMARY KEY (finding_id, repository, pull_request, head, round, slot,
-                 binding_digest, evidence_digest)
+    PRIMARY KEY (finding_id, workflow_id, round, recheck, slot)
 ) STRICT;
 
 CREATE TABLE evidence (

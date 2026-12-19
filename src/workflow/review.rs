@@ -185,15 +185,17 @@ impl Workflow {
         )
     }
 
-    /// The newest result of every required check, and each finding with an effect.
+    /// The newest result of every required check, and everything else that the review decision
+    /// uses and the binding does not cover.
     ///
     /// An `absent` finding has no effect on the candidate, so it does not void an approval.
     pub fn evidence_digest(&self) -> Option<String> {
         let candidate = self.candidate.as_ref()?;
-        let findings: BTreeMap<_, _> = self
-            .finding_reports()
-            .into_iter()
-            .filter(|(_, report)| *report != FindingReport::Absent)
+        let (judged, elsewhere) = self.judgement()?;
+        let findings: BTreeMap<_, _> = judged
+            .findings
+            .iter()
+            .filter(|(_, report)| **report != FindingReport::Absent)
             .collect();
         let checks: BTreeMap<_, _> = self
             .policy
@@ -201,7 +203,9 @@ impl Workflow {
             .iter()
             .map(|check| (check, self.check(candidate, check)))
             .collect();
-        Some(digest(&(checks, findings)))
+        // Only this workflow can raise the floor of its own PR, with a round that uses it.
+        let inputs = (&judged.signals, &judged.follow_up, elsewhere);
+        Some(digest(&(checks, findings, inputs)))
     }
 
     fn check(&self, candidate: &Candidate, check: &str) -> Option<&CheckState> {
@@ -286,18 +290,27 @@ impl Workflow {
             .flat_map(|check| self.report_of(check))
     }
 
-    /// The contract report, only from the check that the policy names.
-    pub fn contract(&self) -> Option<&Contract> {
+    /// The contract report, only from the check that the policy names. The worst job counts.
+    pub fn contract(&self) -> Option<Contract> {
         let check = self.policy.contract_check.as_ref()?;
-        self.report_of(check)
-            .find_map(|report| report.contract.as_ref())
+        let reports = self.report_of(check);
+        reports
+            .filter_map(|report| report.contract.clone())
+            .reduce(|left, right| match (left, right) {
+                (Contract::Changed, _) | (_, Contract::Changed) => Contract::Changed,
+                (Contract::Unchanged, other) | (other, Contract::Unchanged) => other,
+                (Contract::Incomplete { mut missing }, Contract::Incomplete { missing: more }) => {
+                    missing.extend(more);
+                    Contract::Incomplete { missing }
+                }
+            })
     }
 
     /// The comparisons that a supplement has to add, if the contract report is not complete.
     pub fn missing_comparisons(&self) -> Option<Vec<String>> {
         match self.contract() {
             Some(Contract::Unchanged | Contract::Changed) => None,
-            Some(Contract::Incomplete { missing }) => Some(missing.clone()),
+            Some(Contract::Incomplete { missing }) => Some(missing),
             None => Some(vec!["complete contract report".into()]),
         }
     }
@@ -363,7 +376,7 @@ impl Workflow {
         if self.uncovered() {
             signals.entry(Signal::Uncovered).or_default();
         }
-        if self.contract() != Some(&Contract::Unchanged) {
+        if self.contract() != Some(Contract::Unchanged) {
             signals.entry(Signal::PublicContract).or_default();
         }
         signals
@@ -371,16 +384,31 @@ impl Workflow {
 
     /// The decision from the six inputs. It stores every input that it used.
     pub fn decide_review(&self) -> Option<ReviewDecision> {
+        Some(ReviewDecision {
+            binding: self.binding_digest()?,
+            evidence: self.evidence_digest()?,
+            ..self.judgement()?.0
+        })
+    }
+
+    /// The decision without its digests. The evidence digest is computed from it, so a changed
+    /// input cannot leave an old decision current. The number is the floor of the other PRs.
+    fn judgement(&self) -> Option<(ReviewDecision, u8)> {
         let candidate = self.candidate.as_ref()?;
         let findings = self.finding_reports();
         let signals = self.signals(candidate);
 
         let mut floor = 0;
         let mut floor_source = None;
+        let mut elsewhere = 0;
         let mut raise = |line: &Line| {
-            if let Some(record) = self.ledger.lines.get(line)
-                && record.floor > floor
-            {
+            let Some(record) = self.ledger.lines.get(line) else {
+                return;
+            };
+            if *line != candidate.line {
+                elsewhere = record.floor.max(elsewhere);
+            }
+            if record.floor > floor {
                 floor = record.floor;
                 floor_source = record.floor_source.clone();
             }
@@ -420,18 +448,19 @@ impl Workflow {
             .values()
             .any(|report| *report == FindingReport::Undecided);
         let slots = level.unwrap_or(0).max(floor).max(u8::from(undecided));
-        Some(ReviewDecision {
-            binding: self.binding_digest()?,
-            evidence: self.evidence_digest()?,
+        let decision = ReviewDecision {
+            binding: String::new(),
+            evidence: String::new(),
             signals,
-            contract: self.contract().cloned(),
+            contract: self.contract(),
             floor,
             floor_source,
             follow_up,
             findings,
             open_risks,
             slots,
-        })
+        };
+        Some((decision, elsewhere))
     }
 
     /// The first slots of the policy. Two slots need two known, different model families.
