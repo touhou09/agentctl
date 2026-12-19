@@ -1,2 +1,25 @@
 # agentctl
-A Rust CLI for coordinating development workflows with Orca and Obsidian Kanban.
+
+A Rust CLI for coordinating development workflows with Orca and Obsidian Kanban. The M0 milestone establishes the architecture and a small executable interface proof.
+
+## Try the fixture interface
+
+With a stable Rust toolchain (including Cargo):
+
+```sh
+cargo build --locked
+target/debug/agentctl fixture status demo-project demo-workflow
+target/debug/agentctl fixture preview-request demo-project DEMO-1 sample-request-1 development
+target/debug/agentctl mcp --stdio --fixture < examples/mcp-session.jsonl
+```
+
+All three commands use synthetic data. The preview is stateless. The optional MCP server exposes two read-only tools over local stdio and ends when its input closes. It has no runtime, ticket, filesystem, model, or GitHub integration. The CLI and the MCP server share one typed router and one grant check, and both refuse anything that is not listed.
+
+## Documentation
+
+- [M0 architecture and phased backlog](docs/m0-architecture.md)
+- [Reuse audit and migration plan](docs/reuse-and-migration.md)
+- [Gemini-facing MCP contract and compatibility](docs/gemini-mcp.md)
+- [Personal HTTPS MCP bridge assessment (design only)](docs/https-bridge-design.md)
+- [Development and verification workflow](docs/development-workflow.md)
+- [한국어 사용 안내](docs/guide.ko.md)
