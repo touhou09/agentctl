@@ -217,3 +217,184 @@ fn entry_point_runs_every_check_and_propagates_each_failure() {
     fs::write(fixture.repo.join("state"), "trailing \n").unwrap();
     assert!(!run("none").status.success(), "whitespace error was hidden");
 }
+
+/// Puts the real entry point with a short limit and a stub `cargo` into the fixture.
+fn limited_entry_point(fixture: &Fixture, seconds: u32, cargo: &str) -> String {
+    let script = fs::read_to_string(format!("{SCRIPTS}/ci.sh")).unwrap();
+    assert_eq!(script.matches("\nlimit=600\n").count(), 1);
+    let script = script.replace("\nlimit=600\n", &format!("\nlimit={seconds}\n"));
+    write_executable(&fixture.repo.join("scripts/ci.sh"), &script);
+    fs::create_dir_all(fixture.repo.join("examples")).unwrap();
+    fs::write(fixture.repo.join("examples/mcp-session.jsonl"), "{}\n").unwrap();
+    let bin = fixture.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    write_executable(&bin.join("cargo"), cargo);
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
+#[test]
+fn time_limit_refuses_the_push_and_stops_every_process() {
+    let fixture = Fixture::installed("limit");
+    // Ignores TERM and leaves a grandchild, so only a group KILL ends both.
+    let path = limited_entry_point(
+        &fixture,
+        5,
+        "#!/bin/sh\ntrap '' TERM\nsleep 300 &\necho $! >> \"$CI_LOG\"\necho $$ >> \"$CI_LOG\"\nwait\n",
+    );
+    fixture.commit("good");
+    let output = fixture
+        .command("git")
+        .args(["push", "origin", "main"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stopped after 5 seconds"), "{stderr}");
+    assert_eq!(fixture.remote_refs(), "");
+
+    let pids = fixture.tested();
+    assert_eq!(pids.len(), 2);
+    for pid in pids {
+        let alive = || {
+            let probe = Command::new("kill").args(["-0", &pid]).output().unwrap();
+            probe.status.success()
+        };
+        // The system reaps an orphan shortly after it is killed.
+        let gone = (0..50).any(|_| {
+            !alive() || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                false
+            }
+        });
+        assert!(gone, "process {pid} survived the time limit");
+    }
+}
+
+#[test]
+fn time_limit_applies_to_each_commit_and_not_to_the_push() {
+    let fixture = Fixture::installed("limit-each");
+    let path = limited_entry_point(&fixture, 6, "#!/bin/sh\n[ \"$2\" != fmt ] || sleep 3.5\n");
+    fixture.commit("good");
+    fixture.ok(&["checkout", "-q", "-b", "other"]);
+    fixture.commit("good");
+    let output = fixture
+        .command("git")
+        .args(["push", "origin", "main", "other"])
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Branch `legacy` predates the entry point. `main` adopted it and is on the remote.
+fn adopted(name: &str) -> Fixture {
+    let fixture = Fixture::installed(name);
+    fs::remove_file(fixture.repo.join("scripts/ci.sh")).unwrap();
+    fixture.commit("good");
+    fixture.ok(&["branch", "legacy"]);
+    fs::create_dir_all(fixture.repo.join("scripts")).unwrap();
+    write_executable(&fixture.repo.join("scripts/ci.sh"), STUB_CI);
+    fixture.commit("good");
+    fixture.ok(&["push", "origin", "main"]);
+    fixture
+}
+
+#[test]
+fn a_legacy_commit_is_checked_with_the_entry_point_from_main() {
+    let fixture = adopted("legacy");
+    fixture.ok(&["checkout", "-q", "legacy"]);
+    let good = fixture.commit("good");
+    fixture.ok(&["push", "origin", "legacy"]);
+    assert_eq!(fixture.tested().last(), Some(&good));
+
+    let bad = fixture.commit("bad");
+    let output = fixture.git(&["push", "origin", "legacy"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(fixture.tested().last(), Some(&bad));
+    assert_eq!(fixture.ok(&["ls-remote", "origin", "legacy"])[..40], good);
+}
+
+#[test]
+fn removing_the_entry_point_after_adoption_is_refused() {
+    let fixture = adopted("removed");
+    let before = (fixture.tested(), fixture.remote_refs());
+    let refused = |branch: &str| {
+        let output = fixture.git(&["push", "origin", branch]);
+        assert!(!output.status.success(), "{branch}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("removed scripts/ci.sh"), "{stderr}");
+        assert_eq!((fixture.tested(), fixture.remote_refs()), before);
+    };
+
+    fixture.ok(&["checkout", "-q", "-b", "removal"]);
+    fixture.ok(&["rm", "-q", "scripts/ci.sh"]);
+    fixture.commit("good");
+    refused("removal");
+
+    // A merge that discards the script also counts as a removal.
+    fixture.ok(&["checkout", "-q", "legacy"]);
+    fixture.ok(&["merge", "-q", "-s", "ours", "-m", "merge", "main"]);
+    refused("legacy");
+}
+
+#[test]
+fn a_missing_toolchain_fails_without_an_install_attempt() {
+    let fixture = Fixture::new("toolchain");
+    limited_entry_point(&fixture, 60, "");
+    fixture.commit("good");
+    let home = fixture.root.join("rustup");
+    fs::create_dir_all(&home).unwrap();
+    // Real rustup proxy, empty home, and a closed local port instead of the network.
+    let output = fixture
+        .command("scripts/ci.sh")
+        .env_remove("RUSTUP_AUTO_INSTALL")
+        .env("RUSTUP_HOME", &home)
+        .env("RUSTUP_DIST_SERVER", "http://127.0.0.1:9")
+        .env("RUSTUP_UPDATE_ROOT", "http://127.0.0.1:9")
+        .env("RUSTUP_MAX_RETRIES", "0")
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("is not installed"), "{stderr}");
+    assert!(!stderr.contains("127.0.0.1"), "{stderr}");
+}
+
+#[test]
+fn installer_rejects_an_inactive_copy_and_leaves_it_unchanged() {
+    let fixture = Fixture::installed("inactive");
+    let hook = fixture.repo.join(".git/hooks/pre-push");
+    let content = fs::read(&hook).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o644)).unwrap();
+    let output = fixture.install();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("chmod +x"));
+    assert_eq!(fs::read(&hook).unwrap(), content);
+    let mode = fs::metadata(&hook).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+
+    let target = fixture.root.join("linked");
+    fs::rename(&hook, &target).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&target, &hook).unwrap();
+    assert!(!fixture.install().status.success());
+    assert!(fs::symlink_metadata(&hook).unwrap().is_symlink());
+}
+
+#[test]
+fn hidden_untracked_files_still_mark_the_checkout_as_dirty() {
+    let fixture = Fixture::new("untracked");
+    let path = limited_entry_point(&fixture, 60, "#!/bin/sh\n");
+    fixture.commit("good");
+    fixture.ok(&["config", "status.showUntrackedFiles", "no"]);
+    let passed = || {
+        let mut command = fixture.command("scripts/ci.sh");
+        let output = command.env("PATH", &path).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(!passed().contains("with uncommitted changes"));
+    fs::write(fixture.repo.join("untracked.rs"), "").unwrap();
+    assert!(passed().contains("with uncommitted changes"));
+}

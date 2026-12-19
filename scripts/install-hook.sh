@@ -9,7 +9,11 @@ if git config --get core.hooksPath > /dev/null; then
 fi
 hook=$(git rev-parse --path-format=absolute --git-common-dir)/hooks/pre-push
 if [ -e "$hook" ] || [ -L "$hook" ]; then
-  if cmp -s "$source" "$hook"; then
+  if [ ! -L "$hook" ] && cmp -s "$source" "$hook"; then
+    if [ ! -x "$hook" ]; then
+      echo "installed but inactive; left unchanged. To activate it: chmod +x '$hook'" >&2
+      exit 1
+    fi
     echo "already installed: $hook"
     exit 0
   fi

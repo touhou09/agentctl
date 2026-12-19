@@ -27,9 +27,20 @@ while read -r _ oid ref _; do
   git clone --quiet --shared --no-checkout --template= "$repo" "$tree"
   git -C "$tree" checkout --quiet --detach "$commit"
   [ "$(git -C "$tree" rev-parse HEAD)" = "$commit" ]
-  if [ ! -x "$tree/scripts/ci.sh" ]; then
-    echo "local CI: $commit ($ref) has no scripts/ci.sh; update the branch from main" >&2
-    exit 1
+  if ! git -C "$tree" cat-file -e "$commit:scripts/ci.sh" 2> /dev/null; then
+    # A branch from before adoption has no such file in its history. Anything else removed it.
+    adopted=$(git -C "$repo" log -1 --format=%h --full-history "$commit" -- scripts/ci.sh)
+    if [ -n "$adopted" ]; then
+      echo "local CI: $commit ($ref) removed scripts/ci.sh; push refused" >&2
+      exit 1
+    fi
+    mkdir -p "$tree/scripts"
+    git -C "$repo" show refs/remotes/origin/main:scripts/ci.sh > "$tree/scripts/ci.sh" || {
+      echo "local CI: $commit ($ref) and origin/main have no scripts/ci.sh; push refused" >&2
+      exit 1
+    }
+    chmod 755 "$tree/scripts/ci.sh"
+    echo "local CI: $commit predates scripts/ci.sh; using the one from origin/main" >&2
   fi
   (cd "$tree" && scripts/ci.sh) < /dev/null >&2 || {
     echo "local CI: failed for $commit ($ref); push refused" >&2
