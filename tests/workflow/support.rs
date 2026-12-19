@@ -238,6 +238,11 @@ impl World {
         let observation = Observation { facts, merge };
         let decision = self.store.observe(&self.owner, id, &observation).unwrap();
         trace(&decision.workflow, &decision.rules);
+        assert_eq!(
+            decision.workflow,
+            self.wf(id),
+            "the caller gets the stored value"
+        );
         decision
     }
 
@@ -272,7 +277,10 @@ impl World {
             merge: MergeRead::Open,
         };
         let effect = self.store.claim(&self.owner, id, &observation).unwrap();
-        trace(&self.wf(id), &[]);
+        let w = self.wf(id);
+        trace(&w, &[]);
+        let stored = |effect: &Effect| w.ledger.effects.contains(effect);
+        assert!(effect.as_ref().is_none_or(stored), "the claim is stored");
         effect
     }
 
@@ -280,6 +288,11 @@ impl World {
         let store = &mut self.store;
         let decision = store.settle(&self.owner, id, sequence, result).unwrap();
         trace(&decision.workflow, &decision.rules);
+        assert_eq!(
+            decision.workflow,
+            self.wf(id),
+            "the caller gets the stored value"
+        );
         decision
     }
 

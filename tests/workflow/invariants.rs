@@ -1996,3 +1996,38 @@ fn i12_a_supplement_that_never_started_can_be_planned_again() {
     assert_eq!((w.phase, w.rounds_used), (Phase::Implementing, 0));
     assert_eq!(world.planned(W), ["attempt:2"]);
 }
+
+/// Two open PRs that follow each other, so each change of one comes back through the other.
+#[test]
+fn i06_a_change_that_comes_back_through_another_pr_is_stored_once() {
+    for mutual in [false, true] {
+        let mut world = World::new();
+        let follows = |line| Brief {
+            follows: Some(Follows {
+                line: Line::Pr(line),
+                risks: BTreeMap::new(),
+            }),
+            ..brief(1)
+        };
+        world.start_with(W, policy(), follows(2));
+        let other = if mutual { follows(1) } else { brief(1) };
+        world.start_with("w2", policy(), other);
+        world.candidate("w2", 2, &change("head-9", &[AUTHORITY, ROUTINE]));
+        world.candidate(W, 1, &change("head-1", &[AUTHORITY, ROUTINE]));
+        world.pass("w2", 10);
+        world.pass(W, 10);
+        world.run("w2");
+        world.run(W);
+        let blocking = world.verdict(W, "review-a", vec![finding("bug", ROUTINE)], None);
+        world.tell(W, [blocking]);
+        let source = world.raised_by(W);
+        let finds = world.wf("w2").ledger.findings.contains_key(&source);
+        assert!(finds, "mutual: {mutual}");
+        // Each side still works: the Store refuses no call because of its own change.
+        for id in [W, "w2"] {
+            world.run(id);
+            world.see(id, Vec::new(), MergeRead::Open);
+        }
+        assert_eq!(classes(&world.wf(W)), ["bug"]);
+    }
+}

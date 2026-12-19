@@ -222,14 +222,22 @@ fn concurrent_facts_are_all_kept_and_a_duplicate_is_applied_once() {
         for version in 1..=6u64 {
             let (path, barrier, passed) = (&path, &barrier, &passed);
             scope.spawn(move || {
-                let mut world = World::with(Store::open(path).unwrap());
+                // Not through `World`: it compares the result with the stored value, and another
+                // thread can write between the two.
+                let mut store = Store::open(path).unwrap();
                 barrier.wait();
                 let ticket = Body::Ticket {
                     ticket_id: "DEMO-w1".into(),
                     version,
                     column: format!("column {version}"),
                 };
-                world.tell(W, [passed.clone(), ticket]);
+                for body in [passed.clone(), ticket] {
+                    let observation = Observation {
+                        facts: vec![fact(2000, body)],
+                        merge: MergeRead::Open,
+                    };
+                    store.observe(&owner(), W, &observation).unwrap();
+                }
             });
         }
     });
