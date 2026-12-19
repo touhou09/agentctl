@@ -131,7 +131,7 @@ The verification module is Rust code that the required checks call. It reports f
 | Coverage | Result per scenario ID and assertion | A selected test that did not run is not a pass |
 | Contract | `unchanged`, `changed`, `incomplete` | Runs the contract assertions of the base on the candidate and compares the complete output of both. `incomplete` names each output, error or limit that nothing compared. |
 | Test edits | `none`, `not_weakened`, `uncertain` | `not_weakened` needs the [proof](development-workflow.md#edits-of-existing-tests) for every edited test, and a run of the base version of every edited suite on the candidate. The report names each edited suite and its run. A suite that did not run is `uncertain`. Everything else is `uncertain` too. |
-| Open findings | `carried`, `undecided`, `absent` | One value for each open blocking finding of the repository, from any PR. See [Open findings](#open-findings). |
+| Open findings | `carried`, `undecided`, `absent` | One value for each source finding of the repository and this candidate. See [Open findings](#open-findings). |
 | Follow-up | `independent`, `not_proven` | Compares the follow-up with the PR that it follows. See [Follow-up scope](#follow-up-scope). |
 | Failures | Failed check, scenario, assertion, short output, command, number of all failures, reference to the full log | This is the only failure text that a repair brief gets |
 
@@ -141,21 +141,31 @@ Each report belongs to one subject, so a new head or base makes it stale. The Fe
 
 #### Open findings
 
-A blocking finding belongs to a change and not to a commit SHA or a PR. A cherry-pick, a rebase, a squash or a new PR gives the same change a new SHA, and the finding stays open. When a finding is raised, the engine stores the base, the head, the patch identity of the complete change and of each commit, and the paths and Feature Map entries that the finding names. A deleted branch therefore does not remove them.
+A blocking finding belongs to a change and not to a commit SHA or a PR. Two records keep the fault and its effect on one candidate apart.
 
-For every candidate, the verification module compares this record with the diff from the bound base to the head. The first matching row applies.
+| Record | Content | Ends |
+| --- | --- | --- |
+| **Source finding** | The fault in a change: base, head, the patch identity of the complete change and of each commit, and the paths and Feature Map entries that the finding names. Later also each accepted fix. | Only when the reviewer who raised it withdraws it with a reason. An answer, a fix, a merge, a closed PR or a deleted branch does not end it. |
+| **Answer** | What one reviewer slot says about the finding for one PR and one head or artifact: `fixed`, `does not apply` with a reason, or `still blocking` | With that head or artifact. It never changes another candidate. |
+
+For every candidate, the verification module compares each **open** finding, which is a source finding that is not withdrawn, with the diff from the bound base to the head. It covers every PR of the repository, open or closed. The first matching row applies.
 
 | Report | Condition | Effect |
 | --- | --- | --- |
-| `undecided` | A settled attempt names a change as the fix for this finding, and that change is not part of the change on which it was raised | The finding stays open. A review round decides. |
+| `undecided` | A settled attempt names a change as the fix for this finding, and that change is not part of the change on which it was raised | A review round decides for this candidate |
 | `carried` | The head or artifact is the same, the complete change is equivalent, or an equivalent commit touches a path of the finding | The finding blocks this candidate (`needs_repair`). No new round starts. |
-| `absent` | This is not the PR that raised the finding, and the comparison is complete: no unmerged commit in common, no equivalent change, and no path and no Feature Map entry of the finding is touched. Both names of a renamed file count. | The finding stays open on its own change and is linked as an open risk |
-| `undecided` | Everything else, for example an edited copy, a shared path, or a record that cannot be compared | The finding stays open. A review round decides. |
+| `absent` | This is not a PR of the source finding, and the comparison is complete: no unmerged commit in common, no equivalent change, and no path and no Feature Map entry of the finding is touched. Both names of a renamed file count. | No effect on this candidate. The finding is linked as an open risk. |
+| `absent` | The bound base contains the merged PR with an accepted fix, the fix left lines in that base, and the candidate changes none of them | Same as above |
+| `undecided` | Everything else, for example an edited copy, a shared path, or a record that cannot be compared | A review round decides for this candidate |
 
 - If a finding names no path, all paths of its change count.
-- The comparison covers every PR of the repository, open or closed. If a finding is not `absent`, the PR that raised it counts as an earlier PR, and its floor applies even if the author did not declare it.
-- `undecided` never reaches rule 8a. Each reviewer gets the finding and answers it with `fixed`, `does not apply` with a reason, or `still blocking`. A verdict without this answer is not usable (rule 15).
-- Only an answer of every slot in a completed round, or a withdrawal by the reviewer who raised the finding, closes it.
+- If a finding is not `absent`, the PR that raised it counts as an earlier PR, and its floor applies even if the author did not declare it.
+- `undecided` never reaches rule 8a. Each reviewer gets the finding and must answer it. A verdict without an answer is not usable (rule 15).
+- `fixed` from every slot of a completed round also stores the named change as an accepted fix of the source finding. `still blocking` is a blocking finding for rules 13 and 14. It adds the change of this candidate to the source finding, so a copy of it is `carried` too.
+- A finding is **resolved for a candidate** when it is `absent` or withdrawn, or when every slot of a completed round answered `fixed` or `does not apply` for exactly this head or artifact. Only this candidate can then go on. A copy of the original change on any later PR is `carried` again.
+- A new head is a new candidate: its report is computed again, and old answers do not count. After a moved base or a CI rerun, every slot repeats its answer in the recheck (rule 9).
+- The reports are part of the evidence digest. If a source finding is added, extended or withdrawn, the report of every open candidate is computed again. A changed report counts as a newer check result (X7).
+- The transaction that closes a round stores the answers and the change of the source finding. A restart reads both records and gives the same report.
 
 ### Review decision (planned)
 
@@ -195,7 +205,7 @@ A smaller follow-up can have less risk than the PR before it. A split must not b
 
 1. It is another PR, and it carries neither an equivalent of the change nor an unmerged commit of the earlier PR. Every open blocking finding of the earlier PR is `absent`.
 2. It changes no path that gave the earlier PR a signal. If a signal had no path, for example `unclear` or `uncovered`, every changed path of the earlier PR counts.
-3. It shares no Feature Map entry with an **open risk** of the earlier PR: an open blocking finding, a missing or inconclusive review, or an unknown effect.
+3. It shares no Feature Map entry with an **open risk** of the earlier PR: an open blocking finding that is not resolved for the last head of that PR, a missing or inconclusive review, or an unknown effect.
 4. Every open risk is listed with its link and the reason why it does not apply here.
 
 With `independent`, the engine decides from the follow-up's own inputs. With `not_proven`, it uses the earlier floor. The stored decision names both PRs, their base and head, and the result for each point, so the owner can repeat the comparison. The report is computed again for a new head. A floor that was stored for the follow-up never falls later.
@@ -224,7 +234,7 @@ The **binding** is one digest over:
 
 A change to any field creates a new binding. Evidence, verdicts and Gates of the old binding stay in history and no longer count. This covers a retargeted PR, a moved base and a changed policy even when the head SHA is the same. Open blocking findings are the exception: they follow the change, also under a new SHA, and not the binding. See [Open findings](#open-findings).
 
-The binding says what is judged. The **evidence digest** says which check results it was judged on. It covers the newest result of every required check: check name, run ID, attempt, job ID, conclusion, reported coverage and contract result. Each review decision, each verdict and each Gate stores both digests and counts only while both are current. A CI rerun therefore voids an approval even when the binding did not change.
+The binding says what is judged. The **evidence digest** says which check results it was judged on. It covers the newest result of every required check: check name, run ID, attempt, job ID, conclusion, reported coverage, contract result and finding reports. Each review decision, each verdict and each Gate stores both digests and counts only while both are current. A CI rerun therefore voids an approval even when the binding did not change.
 
 A check result belongs to a **subject**: repository, PR, base SHA, head SHA and check name, or the artifact digest. The engine stores every result under its subject in every phase. The newest run and attempt for a subject is the current one, and an attempt that has started but not finished counts as "no final result". An older attempt that arrives late never replaces a newer one. A result without a provable subject does not count.
 
@@ -285,9 +295,9 @@ Six guards are used by name.
 | 7a | `Verifying` | `checks_passed`, not `needs_repair`, and `can_supplement` | `Implementing` | Dispatch one supplement attempt. Its brief names the missing comparisons. |
 | 8 | `Verifying` | `needs_repair`, and not `can_repair` | `Verifying` + hold `owner_direction` | None |
 | 8a | `Verifying` | `checks_passed`, not `needs_repair`, and not `review_required` | `AwaitingOwner` (`Accept`) | Store the decision `not_required`, request Gate. No reviewer is dispatched. |
-| 9 | `Verifying` | `checks_passed`, not `needs_repair`, `review_required`, every blocking finding is closed or `absent`, and an earlier round was completed. The latest completed round passed on the same patch, acceptance and reviewer slots. | `Reviewing`, same round reopened | Dispatch a recheck to every slot |
+| 9 | `Verifying` | `checks_passed`, not `needs_repair`, `review_required`, every blocking finding is resolved for this candidate, and an earlier round was completed. The latest completed round passed on the same patch, acceptance and reviewer slots. | `Reviewing`, same round reopened | Dispatch a recheck to every slot |
 | 10 | `Verifying` | `checks_passed`, not `needs_repair`, `review_required`, rule 9 does not apply, and fewer than three rounds are used | `Reviewing`, new round | Dispatch every slot that the decision names |
-| 11 | `Verifying` | `checks_passed`, not `needs_repair`, `review_required`, rule 9 does not apply, and three rounds are used | `AwaitingOwner` (`Disposition`) | Store the review outcome: `blocked` if an open blocking finding is not `absent`, otherwise `exhausted`. Propose follow-up, request Gate. |
+| 11 | `Verifying` | `checks_passed`, not `needs_repair`, `review_required`, rule 9 does not apply, and three rounds are used | `AwaitingOwner` (`Disposition`) | Store the review outcome: `blocked` if a blocking finding is not resolved for this candidate, otherwise `exhausted`. Propose follow-up, request Gate. |
 | 12 | `Reviewing` | Verdict from a settled reviewer, and another slot is open | `Reviewing` | None |
 | 13 | `Reviewing` | Last slot settled, any slot has a blocking finding, fewer than three rounds are used, and `can_repair` | `Implementing` | Dispatch repair |
 | 13a | `Reviewing` | Same as 13, but not `can_repair` | `Reviewing` + hold `owner_direction` | None. The round is closed and its findings are kept. |
@@ -376,7 +386,7 @@ These rules apply only when the review decision is `required`.
 - Opening a round reserves one number and all required slots in one transaction. The count rises by one per round, not per reviewer, and never falls.
 - A slot result needs a settled reviewer, the active round and the current binding. Each slot counts once. Late results from superseded rounds stay in history.
 - One pass is not enough. The engine waits until every required slot has settled. An unknown reviewer is neither a pass nor a failure.
-- A blocking finding stays open until the reviewer who raised it withdraws it with a reason, or every slot of a later completed round answers that it is fixed or does not apply. A moved base, a CI rerun, a superseded round, a new SHA or another PR does not close it. After a repair that names its fix, the finding is `undecided`, and the next round decides. A repair that changes nothing for the finding leaves it `carried`.
+- A source finding stays until the reviewer who raised it withdraws it. A round resolves it only for its own candidate, as [Open findings](#open-findings) says. A moved base, a CI rerun, a superseded round, a new SHA or another PR resolves nothing. After a repair that names its fix, the finding is `undecided`, and the next round decides. A repair that changes nothing for the finding leaves it `carried`.
 - Rule 9 reopens a passed round when only the base, PR identity, evidence set, check results or policy moved. Every slot must confirm the new binding and evidence, and the old verdicts do not count. A changed patch, acceptance or reviewer slot always needs a full round.
 - Three full rounds is the limit, not a target. After that the engine proposes a follow-up and asks the owner. That decision cannot turn a blocking finding or missing evidence into a pass. The follow-up is a new workflow, and it can adopt the same PR after this workflow has ended. The reviewer floor of the PR stays.
 
@@ -388,8 +398,8 @@ A Gate stores its purpose, its binding, its evidence digest, the digest of the r
 | --- | --- | --- | --- |
 | `Accept` (rule 16) | `passed` | The passing verdict of every required slot | Approve (rule 17 or 18) or decline (rule 19) |
 | `Accept` (rule 8a) | `not_required` | The stored decision with its inputs. No reviewer ran. | Approve (rule 17 or 18) or decline (rule 19) |
-| `Disposition` (rule 14, or rule 11 with an open finding) | `blocked` | The open blocking findings, the settled verdicts and the three used rounds | Follow-up or stop (rule 20) |
-| `Disposition` (rule 11 without an open finding) | `exhausted` | The three used rounds, and the reason why no passed round applies to this patch | Follow-up or stop (rule 20) |
+| `Disposition` (rule 14, or rule 11 with an unresolved finding) | `blocked` | The open blocking findings, the settled verdicts and the three used rounds | Follow-up or stop (rule 20) |
+| `Disposition` (rule 11 without an unresolved finding) | `exhausted` | The three used rounds, and the reason why no passed round applies to this patch | Follow-up or stop (rule 20) |
 
 A `Disposition` Gate never authorizes a merge. `blocked` and `exhausted` are never shown as `passed` or `not_required`. An approval on a `Disposition` Gate is not applicable and changes nothing, and a merge in that state is X1. After a revoked Gate, the new Gate has the same purpose and outcome while the binding and the evidence are current.
 
@@ -449,7 +459,7 @@ M1 must test at least these cases. "Same result" means an equal phase, binding, 
 | A32 | An earlier workflow on the same PR opened a round with two slots and ended. A new workflow adopts the PR. Ticket, diff, policy, coverage and contract are the same as in A22. | The last required check of the new workflow passes | Floor two: rule 10 opens round 1 of the new workflow with both slots. The decision names the earlier round as the reason. Earlier checks and verdicts do not count. Only the history differs from A22. |
 | A33 | Two slots required. They have different providers and the same model family. Or one family is missing. | The last required check passes | Hold `prerequisite`. No dispatch. |
 | A34 | Round 3 open | The last slot settles, and one slot has a blocking finding. Then the owner approves, or the PR is merged. | Rule 14: `Disposition` with `blocked` and the open findings. The approval changes nothing. The merge is X1. No `AwaitingMerge`. |
-| A35 | Round 3 passed. A rerun then failed, and the repair changed the patch. | The last required check passes | Rule 11: `Disposition` with `exhausted`, because no passed round applies to the new patch. No finding is open. Approval and merge as in A34. |
+| A35 | Rounds 1 and 2 were superseded without a finding. Round 3 passed. A rerun then failed, and the repair changed the patch. | The last required check passes | Rule 11: `Disposition` with `exhausted`, because no passed round applies to the new patch. No finding is unresolved. Approval and merge as in A34. |
 | A36 | Same as A22, but the contract report is `incomplete`, and `can_supplement` is true | The last required check passes | Rule 7a: `Implementing`, one supplement attempt, `attempts_used` + 1. No reviewer and no Gate. |
 | A37 | State after A36, and the new candidate has passed all other checks | The contract report is `unchanged`, `changed` or still `incomplete` | Rule 8a. Rule 10 with both slots. Rule 10 with both slots and no second supplement. |
 | A38 | Same as A36, with one difference: no attempt remains, this workflow opened a round, or the floor or another signal already needs two slots | The last required check passes | No supplement. Both slots are required. |
@@ -459,10 +469,13 @@ M1 must test at least these cases. "Same result" means an equal phase, binding, 
 | A41 | Same as A40, with one difference: a shared path with a signal, an unmerged commit of the earlier PR, a shared feature with an open risk, or an open risk that is not listed | The last required check passes | `not_proven`. Floor two: rule 10 with both slots. The brief contains the open risks. |
 | A42 | A PR with an open blocking finding is closed. Another PR carries an equivalent change under a new SHA: cherry-picked, rebased, squashed, or only the commit with the finding. The author declares no earlier PR. | The last required check passes | `carried`. Rule 7 or 8. The floor of the earlier PR applies too. No round, no rule 8a and no Gate for acceptance. |
 | A42a | Same as A42, but the copy is edited, the new PR touches a path of the finding in another way, or the record cannot be compared | The last required check passes | `undecided`. Rule 10 with the earlier floor. The brief contains the finding. |
-| A42b | State after A42a, or a repair that names its fix | All slots pass. One of them does not answer the finding, or all answer `fixed`. | Without an answer: rule 15, and the finding stays open. With all answers: the finding is closed, and rule 16 applies. |
+| A42b | State after A42a, or a repair that names its fix | All slots pass. One of them does not answer the finding, or all answer `fixed`. | Without an answer: rule 15, and the finding stays open. With all answers: the finding is resolved for this candidate, and rule 16 applies. The source finding stays, with the accepted fix. |
 | A42c | A repair or a rebase on the same PR gives a new SHA, and the change is still equivalent | The last required check passes | `carried`. Rule 7 or 8, never rule 10. |
+| A42d | PR A has a source finding. The unrelated PR B touches the same path and is `undecided`. Every slot of B answers `does not apply`, and B goes on to its Gate. Then the process restarts. | PR C carries a cherry-pick of A. Also: B gets a new head. Also: C copies only B. | B: rule 16, and the source finding of A is unchanged. C with A: `carried`, rule 7 or 8, as if B did not exist. B with the new head: `undecided` without an answer. C with B: `undecided`, because the answer does not move with a copy. |
+| A42e | A fix of A is accepted by every slot. Then A is merged, or it is not. | Another PR copies only the original change of A. Or it starts from the merged base and touches the same path. Or it reverts the fix. | `carried`. `absent`. `undecided`. |
+| A42f | B is an edited copy of A, and one slot answers `still blocking` | PR D copies the change of B. Another open candidate already has an equivalent change and a Gate. | D is `carried`. The report of the other candidate changes to `carried`, so X7 voids its Gate. |
 | A43 | A required check fails with 3 failures and a log of 5 MB | Rule 7 plans the repair | The brief has the failed scenarios, short output, the total of 3 and a reference to the log. All required checks run on the new candidate. |
-| A44 | A finding has the same class as a finding of an earlier full round | The round closes with the finding open | The finding needs a `prevention`, in the repair brief or as a linked follow-up. It stays open until its reviewer withdraws it or the next round confirms the fix. |
+| A44 | A finding has the same class as a finding of an earlier full round | The round closes with the finding open | The finding needs a `prevention`, in the repair brief or as a linked follow-up. A prevention does not resolve it. |
 
 ## Ownership, storage and recovery (planned)
 
@@ -484,7 +497,9 @@ A timeout, an expired local lease or a missing observation does not prove that a
 | `effects` | `effect_id`, unique `(workflow_id, sequence)`, global queue order. Expected identity and version, state (`planned`, `in_flight`, `unknown`, `applied`, `not_applied`), receipt |
 | `effect_locks` | Unique active lock per conflict scope: a worktree, a PR or a ticket |
 | `ownership` | Unique active row per `(runtime_id, worktree_id)` across projects |
-| `pr_reviews` | Unique `(repository, pull_request)`. Reviewer floor (0, 1 or 2) that never falls, the workflow and round that set it, the blocking findings with the stored record of their change and their state, the earlier PR with the follow-up report and open risks, and at most one nonterminal workflow. It outlives the workflow. |
+| `pr_reviews` | Unique `(repository, pull_request)`. Reviewer floor (0, 1 or 2) that never falls, the workflow and round that set it, the earlier PR with the follow-up report and open risks, and at most one nonterminal workflow. It outlives the workflow. |
+| `findings` | Unique `finding_id`, found by repository. The source finding: PR, round, reviewer and class, each change on which it blocks, paths and Feature Map entries, accepted fixes, withdrawal. It outlives its PR. An answer for another candidate never deletes or ends it. |
+| `finding_answers` | Unique `(finding_id, repository, pull_request, head SHA, round, slot)`, or the artifact digest instead of PR and head. Answer, reason, binding and evidence digest. |
 | `evidence` | Unique `(project_id, subject, check, run ID, attempt, job ID)`. Reports of the verification module, scenario and assertion references, command, tool versions, log reference. No log text. |
 | `deliveries` | `workflow_id`, and unique `(repository, pull_request)` or artifact digest |
 
@@ -560,6 +575,7 @@ The order M1, M2, M3, M4 is fixed: observation is proven before any effect, and 
 | A follow-up is reassessed only with proven independence | A distinct small change does not need the reviewers of another risk, and a split must not avoid them | Always the old floor, or always a fresh start |
 | Incomplete contract evidence is completed once before the fallback | One added comparison costs less than two reviews and stays as a test | An immediate review by two, or repeated attempts |
 | A blocking finding follows the change and not the SHA | A cherry-pick or a new PR would otherwise drop the finding and keep only the number of reviewers | Findings by head SHA, or only the floor |
+| A source finding and the answers for a candidate are separate records | An unrelated PR must go on, and its answer must not remove the fault for a later copy | One state per finding that any round can close |
 | An edited test needs a proof that it is not weaker | A harmless edit and a hidden change look similar in a diff | Trust in the author, or a review of every edit |
 | Incidents have their own engine and identity | A merge does not prove a recovery, and production data needs other permissions | Incident phases in the development workflow |
 | A PR must exist before verification of code | Every check and review then has a PR binding | Reviewing first and reassessing after the PR opens |

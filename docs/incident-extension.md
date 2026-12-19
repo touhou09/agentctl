@@ -68,7 +68,7 @@ The same key with the same content is a duplicate and changes nothing. The same 
 
 - A higher revision replaces the current content. It never lowers the peak. An incident that one order would open therefore opens in every order, and a corrected count leads to a recovery or a dismissal instead of a lost incident.
 - If two contents name different correlation keys, the event counts for each of them.
-- The status and the draft name every conflict. Until the source sends a higher revision, the affected window cannot prove a recovery.
+- An event with more than one revision is a **correction**. The status and the draft name every conflict and every correction, with each revision and content. The window of a conflict cannot prove a recovery until the source sends a higher revision.
 - Counts from two sources are not added, because both can report the same failure. The highest count of one source is used.
 
 ## Incident identity
@@ -88,8 +88,8 @@ The incident engine is a pure function and is separate from the development engi
 
 Two things stay after a sync even if later facts change the state:
 
-- **An opened incident and its draft.** The peak never falls, so every order of the same facts opens the same incident. A sync in between can open it earlier, but it cannot create another one.
-- **A closure.** I6 or I7 freezes the incident. Facts that arrive later follow I8 and I9.
+- **An opened incident and the existence of its draft.** The peak never falls, so every order of the same facts opens the same incident. A sync in between can open it earlier, but it cannot create another one.
+- **A closure.** I6 or I7 freezes the incident and its draft. Facts that arrive later follow I8 and I9.
 
 A sync in between can also show `Recovered` before a late failure arrives. This changes only the phase in the incident and in a draft that is not frozen. It sends nothing and authorizes nothing.
 
@@ -181,7 +181,14 @@ A hypothesis is never shown as a cause. The analysis cannot change identity, pha
 
 ## Ticket draft and owner decisions
 
-Each incident has exactly one draft, in the local database. It holds the incident ID, correlation key, versions, severity with its row, evidence references, unknowns, the labeled analysis if there is one, a proposed regression scenario, and a link to the earlier incident for I8. A sync changes the draft only for a new phase, severity, version, recurrence or analysis. Live counts stay in the incident.
+Each incident has exactly one draft, in the local database. It holds:
+
+- The incident ID, the correlation key, the phase, the recurrences, the versions, the severity with its row, and a link to the earlier incident for I8.
+- References to the facts that opened the incident, and to the recovery window if there is one.
+- Every conflict and every correction of an event of this incident: the event key, and the count and digest of each content in each revision.
+- The unknowns, a proposed regression scenario, and the labeled analysis if there is one.
+
+Until the draft is frozen, every sync computes it again from the stored facts, also when the phase does not change. The sync does not edit the old text. Lists have a fixed order. The draft contains no sync time, arrival order, signal or live total, so its digest changes only when its content does. The same facts therefore give the same draft and digest, and a replay changes nothing.
 
 | Owner decision | Effect | It does not |
 | --- | --- | --- |
@@ -189,7 +196,9 @@ Each incident has exactly one draft, in the local database. It holds the inciden
 | Start development | Admits a normal request through [rule 1](m0-architecture.md#phase-rules), with the incident as a reference | Approve a result, a merge or a release |
 | Dismiss | I7 with a reason | Delete facts |
 
-Each decision is separate and binds to the incident ID and the draft digest. A changed draft needs a new decision. After publication the draft is frozen, and the status shows newer evidence next to it.
+Each decision is separate and binds to the incident ID and the digest of the computed draft. The transaction that changes the digest also voids every decision that has not taken effect. A voided decision never becomes valid again, even if a later draft has the old digest.
+
+The draft is frozen when the publication of exactly its digest is claimed, or when the sync observes the card that the owner created from it. A sync never changes the frozen content, its digest or the ticket. It still computes the current draft. The status shows that draft, its digest and the difference as newer evidence, and a later decision binds to that digest.
 
 The existing guards stay in force. Until M3 proves an owner-only decision path, the owner acts in the native tools, and the extension only observes. Until M4 proves the Kanban guard, the owner creates the card from the draft. An analysis is a model dispatch, so it needs the M3 guards too.
 
@@ -203,7 +212,7 @@ The development workflow of an incident has the normal rules. Its brief needs a 
 | `source_cursors` | Unique `(project_id, source_id)`. Moves in the transaction that stores the facts. |
 | `incidents` | Unique `(project_id, incident_id)`. At most one row per correlation key that is not closed. Phase, signal, severity, recurrences, recovery window, `recurrence_of`, references to ticket and workflow. |
 | `incident_analyses` | Unique `(project_id, incident_id, number)`. State, pinned model, fact IDs, output digest. |
-| `ticket_drafts` | Unique `(project_id, incident_id)`. Content, digest, owner decision. |
+| `ticket_drafts` | Unique `(project_id, incident_id)`. Current content and digest, frozen content and digest, owner decisions with their digest and state. |
 
 The database can hold several projects. Every query, limit, deletion and status is scoped to the project of the grant. An incident of another project looks like a missing one.
 
@@ -239,9 +248,10 @@ M6 must test at least these cases. All are planned. They follow the [scenario ru
 | # | Given | When | Then |
 | --- | --- | --- | --- |
 | IA1 | The facts of the worked example | Sync at each time in the table | Each result of the table |
-| IA2 | One set of facts within the retention limit, with duplicates, conflicts, revisions and late facts. No sync closes the incident, and the owner decides nothing in between. | The facts arrive in any order, with a sync and a restart after each one or only one sync at the end | The same incident ID, phase, recurrences, recovery window, counts, versions, severity and draft content without the analysis part. One incident and one draft. Only the analyses can differ, within the limits. |
-| IA2a | Two contents of one key with 5 failures and 1 failure. `open_count` is 5. | Both orders, with a sync between them. Also revision 1 with 5 and revision 2 with 1. | `INC-1` with one draft in every order. The draft names the conflict or the revision. |
+| IA2 | One set of facts within the retention limit, with duplicates, conflicts, revisions and late facts. No sync closes the incident, and the owner decides nothing in between. | The facts arrive in any order, with a sync and a restart after each one or only one sync at the end | The same incident ID, phase, recurrences, recovery window, counts, versions, severity and draft. With `analyst: null` the draft digest is the same too. Otherwise only the analysis part can differ, within the limits. One incident and one draft. |
+| IA2a | Two contents of one key with 5 failures and 1 failure. `open_count` is 5. | Both orders, with a sync between them. Also revision 1 with 5 and revision 2 with 1. | `INC-1` with one draft in every order. Its content and digest are the same, and it names both contents or both revisions. A replay with another restart does not change the digest. |
 | IA2b | State after IA2a, then complete coverage. Also: one window of that coverage has two contents, in both orders. | Sync | `Recovered` in every order. `Open` in every order until a higher revision of that window arrives. |
+| IA2c | A draft from 5 failures. The owner decided to publish it, and nothing is claimed yet. Or it is already published and frozen. | A conflict or a correction arrives, and the phase stays `Open`. Then the phase changes and changes back. | Not claimed: a new digest, the decision is void and stays void, and no ticket. Frozen: the frozen content, its digest and the ticket do not change, and the status shows the newer evidence. A decision for the old digest has no effect. |
 | IA3 | A stored event | The same key arrives with the same content, other content, or a higher revision | Duplicate. Conflict with both contents kept. The current count is replaced, and the peak stays. |
 | IA4 | Two sources report the same failures | Sync | The counts are not added |
 | IA5 | Failures that differ only in version. Or only in environment, service, feature or signature. | Sync | One incident with two versions. Two incidents. |

@@ -317,8 +317,10 @@ The `git cherry` command above finds single commits that were copied.
 | Result | What to do |
 | --- | --- |
 | The change, or the commit with the finding, is equivalent | The finding blocks the candidate. Repair it first. Do not ask for a new review, and do not ask the owner to accept. |
-| The change is edited, a path or feature of the finding is touched, a fix is claimed, or the comparison is not possible | The finding stays open. A review is required, with at least the floor of the earlier PR. Every reviewer must answer the finding: fixed, does not apply with a reason, or still blocking. A verdict without an answer is inconclusive. |
+| The change is edited, a path or feature of the finding is touched, a fix is claimed, or the comparison is not possible | A review is required, with at least the floor of the earlier PR. Every reviewer must answer the finding: fixed, does not apply with a reason, or still blocking. A verdict without an answer is inconclusive. |
 | Nothing of the finding is in the candidate, and the comparison is complete | Link the finding as an open risk |
+
+An answer counts only for this PR and this head. It lets this candidate go on, and it never removes the finding from the original change. A later copy of that change is blocked again. Only the reviewer who raised the finding can withdraw it. Keep the original finding in its PR, and record the answers in the PR of the candidate.
 
 The second row also applies after each repair on the same PR. The full rules are in [Open findings](m0-architecture.md#open-findings).
 
@@ -351,7 +353,7 @@ Policy: docs/development-workflow.md at the base
 Coverage: S1 -> <test name>, S2 -> <test name>, all passed in scripts/ci.sh at the head
 Contract: unchanged, <contract test names> of the base pass without an edit and compare the whole affected output
 PR history: no earlier review round, no reviewer floor
-Open findings: none | <link>: carried, undecided or absent, <comparison>
+Open findings: none | <link>: carried, undecided or absent, <comparison>, <answer of each reviewer for this head>
 Test edits: none | not weaker, <each edited suite with its base run> | uncertain
 Follows: none | <PR>, independent or not proven, <result for each point>, open risks <links>
 ```
