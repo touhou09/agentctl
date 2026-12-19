@@ -65,6 +65,8 @@ struct InitializeParams {
     _capabilities: Map<String, Value>,
     #[serde(rename = "clientInfo")]
     _client_info: ClientInfo,
+    #[serde(default, rename = "_meta")]
+    _metadata: Map<String, Value>,
 }
 
 #[derive(Deserialize)]

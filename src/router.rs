@@ -1,5 +1,6 @@
 use crate::policy::Grant;
-use serde::{Deserialize, Serialize};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 const PROJECT_ID: &str = "demo-project";
@@ -90,6 +91,7 @@ struct PreviewRequest {
     project_id: String,
     ticket_id: String,
     request_id: String,
+    #[serde(deserialize_with = "kind_from_string")]
     kind: RequestKind,
 }
 
@@ -103,6 +105,11 @@ pub(crate) enum RequestKind {
 
 impl RequestKind {
     const ALL: [Self; 3] = [Self::Development, Self::Investigation, Self::Review];
+}
+
+/// A derived enum also accepts `{"review": null}`. The advertised schema allows a string only.
+fn kind_from_string<'de, D: Deserializer<'de>>(input: D) -> Result<RequestKind, D::Error> {
+    RequestKind::deserialize(String::deserialize(input)?.into_deserializer())
 }
 
 enum Command {

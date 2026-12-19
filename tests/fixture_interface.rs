@@ -462,6 +462,63 @@ fn task_metadata_is_ignored_when_the_task_capability_is_not_declared() {
 }
 
 #[test]
+fn request_kind_must_be_a_json_string() {
+    let mut client = McpClient::ready();
+    for (offset, kind) in [
+        json!({"review": null}),
+        json!({"development": null}),
+        json!({"investigation": null}),
+        json!(["review"]),
+        json!(null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = json!(10 + offset);
+        let mut arguments = preview_args();
+        arguments["kind"] = kind;
+        let response = client.call(id.clone(), "preview_request", arguments);
+        assert_eq!(tool_data(&response, id, true)["code"], "invalid_arguments");
+    }
+    let valid = client.call(json!(20), "preview_request", preview_args());
+    assert_eq!(tool_data(&valid, json!(20), false), expected_preview());
+    client.finish(true);
+}
+
+#[test]
+fn malformed_initialize_metadata_preserves_uninitialized_phase() {
+    let mut client = McpClient::start();
+    let initialize = |meta: Value| {
+        json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "fixture-client", "version": "1"},
+            "_meta": meta
+        })
+    };
+    for (offset, meta) in [json!([]), json!([{}]), json!(null), json!("owner")]
+        .into_iter()
+        .enumerate()
+    {
+        let id = json!(10 + offset);
+        let invalid = client.request(id.clone(), "initialize", initialize(meta));
+        rpc_error(&invalid, id, -32602);
+        // The session must still wait for initialize, not for the notification.
+        client.initialized();
+        let id = json!(20 + offset);
+        let unready = client.request(id.clone(), "tools/list", json!({}));
+        rpc_error(&unready, id, -32000);
+    }
+
+    let valid = client.request(json!(30), "initialize", initialize(json!({"example": 1})));
+    assert_eq!(valid["result"]["protocolVersion"], PROTOCOL);
+    client.initialized();
+    let listing = client.request(json!(31), "tools/list", json!({}));
+    assert_eq!(listing["result"]["tools"].as_array().unwrap().len(), 2);
+    client.finish(true);
+}
+
+#[test]
 fn malformed_frames_do_not_advance_lifecycle_or_leak_arguments() {
     let mut client = McpClient::start();
     client.send_raw(b"{broken\n");
