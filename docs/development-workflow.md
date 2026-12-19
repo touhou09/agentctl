@@ -243,11 +243,16 @@ Run the assertions of the base on the code of the candidate. Do not use the test
 base=$(git merge-base origin/main HEAD)
 dir=$(mktemp -d)
 git archive HEAD | tar -x -C "$dir"
-git archive "$base" tests | tar -x -C "$dir"
-(cd "$dir" && cargo +stable test --locked --test fixture_interface)
+rm -r "$dir/tests" "$dir/examples"
+git archive "$base" tests examples | tar -x -C "$dir"
+(cd "$dir" && CARGO_TARGET_DIR="$dir/target" cargo +stable test --locked --no-fail-fast --test '*')
+git diff --name-only "$base" HEAD -- tests examples
 ```
 
-This covers the files in `tests/`. It does not replace unit tests inside `src/`.
+- The run covers every suite in `tests/` with the input files of the base, so it includes `fixture_interface` (F1–F11) and `local_ci` (F12). A run of one suite is evidence only for that suite.
+- The last command lists the edited files. The output of the run must contain a `Running tests/<suite>.rs` line for each edited suite and for each suite that uses an edited input, with more than zero tests and none ignored or filtered.
+- Use a new build directory. With a shared one, Cargo can reuse the test binary of another tree, and a failure stays hidden.
+- The run does not replace unit tests inside `src/`.
 
 If the evidence is incomplete, use this order:
 
@@ -261,10 +266,10 @@ An assertion that fails on the head and passes on the base found a contract chan
 
 An edit is **provably not weaker** only if all of these points are true:
 
-- The base version of every edited test file passes on the head. The commands above show this for `tests/`. A unit test inside `src/` has no such separate run, so an edit of its inputs or assertions is uncertain.
+- The base version of every edited suite ran on the head and passed, as the commands above show. Name each edited suite with its result. A pass of another suite proves nothing: if a change edits `tests/local_ci.rs`, a run of only `fixture_interface` leaves the edit uncertain. A unit test inside `src/` has no such separate run, so an edit of its inputs or assertions is uncertain.
 - Every existing input and assertion is still there without a change. The edit only adds inputs or assertions, or it is mechanical: formatting, a comment, a move or a new name.
 - The edit adds no skip, `#[ignore]`, condition, early return, retry or longer limit, and it does not change a shared helper, fixture or stub that an existing assertion uses.
-- The test run lists every earlier test, with its new name if it was renamed.
+- The run of the candidate's own tests lists every earlier test of each edited suite, with its new name if it was renamed.
 
 Record the proof with the decision. Every other edit is **uncertain** and is `checks_changed`. Examples are a changed expected value, a wider tolerance, a removed case and a changed stub. A correct edit can be uncertain. The review then checks it.
 
@@ -279,7 +284,7 @@ Never change, skip or delete a check so that a candidate passes. If a check is w
 | Policy | This section, as it is in the base revision. A change cannot lower its own level. |
 | Coverage | Each scenario ID with its assertion and the result on the exact head |
 | Contract | The [contract evidence](#contract-evidence) for the exact base and head |
-| PR history | The reviewer floor: the highest number of reviewers in any earlier round of this PR. For a follow-up, the PR that it follows and its open risks. |
+| PR history | The reviewer floor: the highest number of reviewers in any earlier round of this PR. Every open blocking finding of the repository. For a follow-up, the PR that it follows and its open risks. |
 
 The same inputs give the same level. The confidence of the author is not an input. Anyone can raise the level. Nobody lowers it by judgment.
 
@@ -287,7 +292,7 @@ The **reviewer floor** stays with the PR, also after a repair and in later work 
 
 ### Follow-up PRs
 
-A distinct follow-up gets a decision from its own inputs only if the record proves the four points of the [follow-up scope](m0-architecture.md#follow-up-scope): another patch, no path that carried a signal, no feature with an open risk, and a complete list of the open risks. Compare the two diffs by command, for example:
+A distinct follow-up gets a decision from its own inputs only if the record proves the four points of the [follow-up scope](m0-architecture.md#follow-up-scope): another change and no open blocking finding in it, no path that carried a signal, no feature with an open risk, and a complete list of the open risks. Compare the two diffs by command, for example:
 
 ```sh
 # PR 1 is the earlier PR. Variables hold full SHAs. The shell is bash or zsh.
@@ -298,7 +303,28 @@ git merge-base --is-ancestor "$(git merge-base "$head1" "$head2")" "$base2"
 
 The first command lists shared paths. None of them may have carried a signal in the earlier PR. The second lists patches that both PRs carry, and its output must be empty. The third must exit zero. Otherwise the follow-up contains an unmerged commit of the earlier PR. A squashed or edited copy of a patch can escape the second command, so a shared path always needs a look at the lines. The other points have no command. Write down the reason for each.
 
-If a point is not proven, the earlier floor applies. In both cases the new PR links every open finding and unresolved risk of the earlier PR. Continued work on the same PR is never a follow-up, and its floor never falls.
+### Open blocking findings
+
+A blocking finding follows the change. A new SHA, a cherry-pick, a rebase, a squash, a closed PR or a new PR does not remove it. Before the decision, look at every open blocking finding of the repository and compare its change with the candidate. The first column of these two lines is equal if the complete changes are equivalent:
+
+```sh
+git diff "$base1...$head1" | git patch-id --stable
+git diff "$base2...$head2" | git patch-id --stable
+```
+
+The `git cherry` command above finds single commits that were copied.
+
+| Result | What to do |
+| --- | --- |
+| The change, or the commit with the finding, is equivalent | The finding blocks the candidate. Repair it first. Do not ask for a new review, and do not ask the owner to accept. |
+| The change is edited, a path or feature of the finding is touched, a fix is claimed, or the comparison is not possible | The finding stays open. A review is required, with at least the floor of the earlier PR. Every reviewer must answer the finding: fixed, does not apply with a reason, or still blocking. A verdict without an answer is inconclusive. |
+| Nothing of the finding is in the candidate, and the comparison is complete | Link the finding as an open risk |
+
+The second row also applies after each repair on the same PR. The full rules are in [Open findings](m0-architecture.md#open-findings).
+
+### Floor and open risks
+
+If a point of the follow-up scope is not proven, the earlier floor applies. In both cases the new PR links every open finding and unresolved risk of the earlier PR. Continued work on the same PR is never a follow-up, and its floor never falls.
 
 ### Outcomes
 
@@ -308,7 +334,7 @@ Record exactly one outcome for the final candidate.
 | --- | --- |
 | Not required | The decision and its inputs are recorded. No reviewer ran. Never report this as a passed review. |
 | Passed | Every required reviewer settled with an applicable passing verdict |
-| Blocked | A required reviewer has an open blocking finding |
+| Blocked | A required reviewer has an open blocking finding, or the candidate carries one from an earlier round or PR |
 | Exhausted | Three full rounds are used, no blocking finding is open, and no passed round applies to the current patch |
 | Missing or inconclusive | A review is required and a usable verdict is missing, or there is no decision record. This is never "not required". |
 
@@ -325,7 +351,8 @@ Policy: docs/development-workflow.md at the base
 Coverage: S1 -> <test name>, S2 -> <test name>, all passed in scripts/ci.sh at the head
 Contract: unchanged, <contract test names> of the base pass without an edit and compare the whole affected output
 PR history: no earlier review round, no reviewer floor
-Test edits: none | not weaker, <proof> | uncertain
+Open findings: none | <link>: carried, undecided or absent, <comparison>
+Test edits: none | not weaker, <each edited suite with its base run> | uncertain
 Follows: none | <PR>, independent or not proven, <result for each point>, open risks <links>
 ```
 
@@ -338,7 +365,9 @@ Follows: none | <PR>, independent or not proven, <result for each point>, open r
 | Fix an internal fault and add a test that failed before. The contract evidence is the same as above. | Not required | Simple fix, every scenario covered |
 | The same fix without an assertion for one scenario | One | `uncovered`. Adding the assertion first removes the signal. |
 | Relax an assertion in `tests/fixture_interface.rs` | One | `checks_changed` |
-| Add a new input to an existing test. The base version of the file passes on the head, and no existing line changed. | Not required | Provably not weaker. The other inputs are routine. |
+| Add a new input to an existing test. The base version of that suite passes on the head, and no existing line changed. | Not required | Provably not weaker. The other inputs are routine. |
+| Edit `tests/local_ci.rs`, and run only the base version of `fixture_interface` | One | `checks_changed`. The edited suite has no evidence. |
+| Open a new PR with a cherry-picked commit that has an open blocking finding | None yet: blocked | The finding is in the candidate. A repair comes first, and then a review with at least the earlier floor. |
 | Change an expected value in an existing test because it was wrong | One | `checks_changed`. The edit can be correct, but the proof is missing. |
 | The ticket says "routine", and the diff changes `src/policy.rs`. The contract evidence is the same as above. | One | `authority`. The diff overrides the ticket. |
 | Change this section | One | `authority` |

@@ -45,9 +45,9 @@ An adapter reads a source and returns only the fields below. It drops every othe
 | Field | Content |
 | --- | --- |
 | `kind` | `failure` or `coverage` |
-| `source_id`, `event_key`, `revision` | The source, the ID of the event or of a closed time bucket, and the version of that record at the source |
+| `project_id`, `source_id`, `event_key`, `revision` | The project of the sync, the source in its policy, the ID of the event or of a closed time bucket, and the version of that record at the source. The project comes from the grant and never from the record. |
 | `window` | Start and end in the time of the source |
-| `environment`, `service`, `version`, `feature` | Values from the allowlist of the incident policy, otherwise `unknown` |
+| `environment`, `service`, `version`, `feature` | Values that the incident policy lists, otherwise `unknown`. Versions and features are listed per service. |
 | `signature` | A code from the policy for one kind of failure, otherwise `unmapped` |
 | `count` | Failures in the window. For `coverage`: successful uses of the feature. |
 | `complete` | Only for `coverage`: the source saw the whole window |
@@ -57,18 +57,25 @@ A `failure` says that something went wrong. A `coverage` fact says that the sour
 
 ### Event deduplication
 
-The key of an event is `(source_id, event_key, revision)`.
+The key of an event is `(project_id, source_id, event_key, revision)`. Two projects can use the same source name and the same event ID. Their events never match each other.
 
-- The same key with the same content is a duplicate and changes nothing.
-- The same key with other content is a conflict. The first content stays, and the window cannot prove a recovery.
-- A higher revision replaces the count of the lower one. It does not add to it.
+The same key with the same content is a duplicate and changes nothing. The same key with other content is a **conflict**. The store keeps each different content once, and no content wins because it arrived first. The engine derives two values from the whole set:
+
+| Value | Rule | Used for |
+| --- | --- | --- |
+| Peak failures | The highest failure count of the event in any content and any revision. An event counts once per correlation key. | Opening, severity |
+| Current content | Every content of the highest revision. If they differ, a failure in any of them counts, with the highest count, and coverage in any of them is not complete. | Recovery, recurrence, displayed counts and versions |
+
+- A higher revision replaces the current content. It never lowers the peak. An incident that one order would open therefore opens in every order, and a corrected count leads to a recovery or a dismissal instead of a lost incident.
+- If two contents name different correlation keys, the event counts for each of them.
+- The status and the draft name every conflict. Until the source sends a higher revision, the affected window cannot prove a recovery.
 - Counts from two sources are not added, because both can report the same failure. The highest count of one source is used.
 
 ## Incident identity
 
 Event deduplication answers "did I read this record before?". Incident identity answers "is this the same problem?". They use different keys.
 
-The **correlation key** is `(project, environment, service, feature, signature)`. At most one incident per correlation key is not closed. The incident ID names one episode of that key and never changes.
+The **correlation key** is `(project, environment, service, feature, signature)`. At most one incident per correlation key is not closed. The incident ID is the correlation key plus an episode number, so it does not depend on the order of other incidents. It never changes. `INC-1` is short for it in this document.
 
 - **Version** is correlated, but it is not part of the key. The incident lists every affected version. Otherwise a failure that continues after a release would look like a new problem, and the old one would look recovered because nobody uses the old version.
 - **Environment** is part of the key. A success in a test environment proves nothing about production.
@@ -77,7 +84,14 @@ The **correlation key** is `(project, environment, service, feature, signature)`
 
 ## Lifecycle
 
-The incident engine is a pure function and is separate from the development engine. It sorts the stored facts by the time of the source and computes the state again at every sync. The time of the sync is an input that is stored. The arrival order therefore does not change the result until the incident is closed.
+The incident engine is a pure function and is separate from the development engine. It computes the state again at every sync from the set of stored facts, in the order of the source time, and from the time of the sync. It never uses the arrival order or the result of an earlier sync.
+
+Two things stay after a sync even if later facts change the state:
+
+- **An opened incident and its draft.** The peak never falls, so every order of the same facts opens the same incident. A sync in between can open it earlier, but it cannot create another one.
+- **A closure.** I6 or I7 freezes the incident. Facts that arrive later follow I8 and I9.
+
+A sync in between can also show `Recovered` before a late failure arrives. This changes only the phase in the incident and in a draft that is not frozen. It sends nothing and authorizes nothing.
 
 | Phase | Meaning |
 | --- | --- |
@@ -89,32 +103,32 @@ The **signal** is a separate value: `failing`, `healthy` or `unknown`. It is `un
 
 | # | Phase | Fact and guard | Result |
 | --- | --- | --- | --- |
-| I1 | none | The failures of one correlation key reach `open_count` within `open_minutes` | `Open` with a new ID. Create its ticket draft. |
+| I1 | none | The peak failures of one correlation key reach `open_count` within `open_minutes` | `Open` with a new ID. Create its ticket draft. |
 | I2 | `Open` | Another failure | Update count, versions and severity |
 | I3 | `Open` | Recovery evidence is complete | `Recovered`. Store the window and the versions. |
 | I4 | `Recovered` | A late failure inside the recovery window | `Open`. The recovery was wrong. This is not a recurrence. |
 | I5 | `Recovered` | A failure after the recovery window | `Open`, same incident, `recurrences` + 1 |
 | I6 | `Recovered` | Complete coverage of `recurrence_minutes` after the recovery window, without a matching failure | `Closed` |
 | I7 | `Open`, `Recovered` | The owner dismissed the incident | `Closed` |
-| I8 | `Closed` | Failures newer than the boundary reach the threshold of I1 | New incident with `recurrence_of`. The closed one does not change. |
-| I9 | any | A late failure older than the recovery window or the boundary | Recorded. It can change counts and versions of an incident that is not closed. The phase does not change. |
+| I8 | `Closed` | Peak failures that end after the boundary reach the threshold of I1 | New incident with `recurrence_of`. The closed one does not change. |
+| I9 | any | A late failure older than the recovery window or the boundary | Recorded. It can change counts, versions and recurrences of an incident that is not closed. The phase does not change. |
 
 The **boundary** of a closed incident is the start of its recovery window, or the time of the dismissal. A late failure inside the recovery window therefore still counts after the closure: it can open a linked incident through I8.
 
 ### Recovery evidence
 
-All conditions must hold for one continuous window of `recovery_minutes` after the last matching failure:
+All conditions must hold for one continuous window of `recovery_minutes` that starts after the incident opened and after the last matching failure:
 
 1. Coverage is complete for the same environment, service and feature, without a gap or a conflict.
 2. At least `min_successes` successful uses were seen. No traffic is not a recovery.
-3. Every coverage fact names the version that was serving.
+3. Every coverage fact names a version that the policy lists. An `unknown` version proves nothing.
 4. No matching failure of any version lies in the window.
 
 A merged PR, a completed development workflow, a closed ticket, a release note and a missing alert are not recovery evidence. The reverse is also true: `Recovered` does not complete a development workflow. The cause of a recovery stays `unproven` unless the source shows that the serving version contains the linked fix. Even then the record says "recovered on a version with the fix" and not "fixed".
 
 ### Severity
 
-Severity comes from a table in the incident policy. Its inputs are the environment, the criticality of the feature and the failure count. The highest matching row applies. A missing input gives `unknown`, which is listed before `high`. Severity does not fall within an incident, except by a recorded owner decision. It sets the order of the list. It authorizes nothing.
+Severity comes from a table in the incident policy. Its inputs are the environment, the criticality of the feature and the peak failures. The highest matching row applies. A missing input gives `unknown`, which is listed before `high`. Severity does not fall within an incident, except by a recorded owner decision. It sets the order of the list. It authorizes nothing.
 
 ### Incident policy
 
@@ -126,7 +140,9 @@ Severity comes from a table in the incident policy. Its inputs are the environme
     "demo-probe": {"kind": "coverage", "bucket_minutes": 5}
   },
   "environments": ["demo-production"],
-  "services": {"demo-service": {"features": {"status-query": "critical"}}},
+  "services": {
+    "demo-service": {"versions": ["1.4.0", "1.4.1"], "features": {"status-query": "critical"}}
+  },
   "signatures": {"E_STATUS_TIMEOUT": "status_timeout"},
   "severity": [
     {"environment": "demo-production", "criticality": "critical", "min_count": 1, "severity": "high"}
@@ -139,6 +155,8 @@ Severity comes from a table in the incident policy. Its inputs are the environme
 ```
 
 The numbers are examples. Each project sets its own.
+
+The owner adds a version to the list before its release. A version that is not listed still opens an incident, but its coverage cannot prove a recovery. A stored fact keeps the values of the policy that was active at its import. After a policy change the new list applies to new windows. If a stored window is read again and now has other values, it is a conflict, which can only delay a recovery.
 
 ## Cost and analysis
 
@@ -181,15 +199,17 @@ The development workflow of an incident has the normal rules. Its brief needs a 
 
 | Table | Key and invariant |
 | --- | --- |
-| `incident_facts` | Unique `(source_id, event_key, revision)`. Normalized fields and content digest. |
+| `incident_facts` | Unique `(project_id, source_id, event_key, revision, content digest)`. Normalized fields. Two rows that differ only in the digest are a conflict. |
 | `source_cursors` | Unique `(project_id, source_id)`. Moves in the transaction that stores the facts. |
-| `incidents` | `incident_id`. At most one row per correlation key that is not closed. Phase, signal, severity, recurrences, recovery window, `recurrence_of`, references to ticket and workflow. |
-| `incident_analyses` | Unique `(incident_id, number)`. State, pinned model, fact IDs, output digest. |
-| `ticket_drafts` | Unique `incident_id`. Content, digest, owner decision. |
+| `incidents` | Unique `(project_id, incident_id)`. At most one row per correlation key that is not closed. Phase, signal, severity, recurrences, recovery window, `recurrence_of`, references to ticket and workflow. |
+| `incident_analyses` | Unique `(project_id, incident_id, number)`. State, pinned model, fact IDs, output digest. |
+| `ticket_drafts` | Unique `(project_id, incident_id)`. Content, digest, owner decision. |
+
+The database can hold several projects. Every query, limit, deletion and status is scoped to the project of the grant. An incident of another project looks like a missing one.
 
 One transaction stores the facts, moves the cursor, writes the incident and writes the draft. After a crash the next sync reads from the old cursor and finds duplicates or the same new facts. The result is the same incident and the same draft.
 
-`fact_retention_days` applies to facts that belong to no incident or to a closed one. The incident keeps its counts and references. An event older than the retention limit is refused as `expired`, so a deletion cannot cause a second import. A window that lies in the future at the time of the sync is recorded as a conflict.
+`fact_retention_days` applies to facts that belong to no incident or to a closed one. The incident keeps its counts and references. An event older than the retention limit is refused as `expired`, so a deletion cannot cause a second import. A deletion removes all contents and revisions of an event together. A window that ends after the time of the sync is stored and not used before that time. The status shows it.
 
 ## Worked example
 
@@ -203,7 +223,7 @@ This example uses the policy above and synthetic data. The key is `(demo-project
 | 10:30 | The owner decides to publish the ticket. In a second decision, the owner starts development. | Ticket `DEMO-7`, one development workflow |
 | 10:40 | Regression scenario: given a synthetic dependency that does not answer, when the status is requested, then the bounded error arrives within the limit | The test fails before the fix and passes after it |
 | 11:00 | The owner merges the PR. The development workflow completes. | `INC-1` stays `Open`. The signal is `unknown`, because no coverage arrives. |
-| 11:30 | Someone with separate authority releases 1.4.1 outside `agentctl` | No effect by itself |
+| 11:30 | Someone with separate authority releases 1.4.1 outside `agentctl`. The policy already lists this version. | No effect by itself |
 | 11:45 | Complete coverage 11:30–11:45 on 1.4.1, 30 successes | `Open`. The window is shorter than 30 minutes. |
 | 11:50 | No coverage for 11:45–11:50 | The window starts again |
 | 12:20 | Complete coverage 11:50–12:20 on 1.4.1, 60 successes | I3: `Recovered` |
@@ -219,12 +239,14 @@ M6 must test at least these cases. All are planned. They follow the [scenario ru
 | # | Given | When | Then |
 | --- | --- | --- | --- |
 | IA1 | The facts of the worked example | Sync at each time in the table | Each result of the table |
-| IA2 | One set of facts for an incident that is not closed | The facts arrive in any order, with a sync and a restart after each one | The same phase, recurrences, recovery window and severity. One incident and one draft. |
-| IA3 | A stored event | The same key arrives with the same content, other content, or a higher revision | Duplicate. Conflict with the first content kept. Replaced count. |
+| IA2 | One set of facts within the retention limit, with duplicates, conflicts, revisions and late facts. No sync closes the incident, and the owner decides nothing in between. | The facts arrive in any order, with a sync and a restart after each one or only one sync at the end | The same incident ID, phase, recurrences, recovery window, counts, versions, severity and draft content without the analysis part. One incident and one draft. Only the analyses can differ, within the limits. |
+| IA2a | Two contents of one key with 5 failures and 1 failure. `open_count` is 5. | Both orders, with a sync between them. Also revision 1 with 5 and revision 2 with 1. | `INC-1` with one draft in every order. The draft names the conflict or the revision. |
+| IA2b | State after IA2a, then complete coverage. Also: one window of that coverage has two contents, in both orders. | Sync | `Recovered` in every order. `Open` in every order until a higher revision of that window arrives. |
+| IA3 | A stored event | The same key arrives with the same content, other content, or a higher revision | Duplicate. Conflict with both contents kept. The current count is replaced, and the peak stays. |
 | IA4 | Two sources report the same failures | Sync | The counts are not added |
 | IA5 | Failures that differ only in version. Or only in environment, service, feature or signature. | Sync | One incident with two versions. Two incidents. |
 | IA6 | An event without an environment or a service. Or with an unmapped signature. | Sync | No incident, and the status counts the event. A group of its own. |
-| IA7 | `Open`, and the failures stop | Coverage is missing, partial or in conflict. Or it has too few successes or an unknown version. | `Open` in each case. The signal is `unknown` without complete coverage. |
+| IA7 | `Open`, and the failures stop | Coverage is missing, partial or in conflict. Or it has too few successes, or a version that the policy does not list. | `Open` in each case. The signal is `unknown` without complete coverage. |
 | IA8 | No incident and no coverage | Sync | Signal `unknown`, never healthy |
 | IA9 | `Open` with a linked workflow | The PR is merged, and the ticket is closed | `Open`. Only recovery evidence changes the phase. |
 | IA10 | `Recovered` | A failure arrives from before, inside or after the recovery window | I9. I4 without a recurrence. I5 with one recurrence. No second draft. |
@@ -238,6 +260,7 @@ M6 must test at least these cases. All are planned. They follow the [scenario ru
 | IA18 | A development worker, a reviewer or an external MCP client | It calls an incident operation | Refused before the arguments are read. The operation is not listed. |
 | IA19 | Any incident state | A caller asks for a deployment, rollback or restart | No such operation exists |
 | IA20 | M6 is not configured | Any development workflow runs | The same results as without this extension. No incident table is needed. |
+| IA21 | Two projects in one database. Both have a source `demo-errors` and an event with the same key, revision and content. | Both projects sync, in any order, with a restart between them | Two stored facts, cursors, incidents and drafts. Neither is a duplicate or a conflict. A decision, limit or deletion in one project changes nothing in the other. |
 
 ## Entry and exit
 
