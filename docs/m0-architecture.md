@@ -116,11 +116,13 @@ The **binding** is one digest over:
 - For code: repository, PR, base ref, base SHA and head SHA. For other work: the digest of an immutable artifact.
 - The acceptance criteria, the set of required evidence, and the policy snapshot.
 
-A change to any field creates a new binding. Evidence, verdicts and Gates of the old binding stay in history and no longer count. This covers a retargeted PR, a moved base and a changed policy even when the head SHA is the same.
+A change to any field creates a new binding. Evidence, verdicts and Gates of the old binding stay in history and no longer count. This covers a retargeted PR, a moved base and a changed policy even when the head SHA is the same. Open blocking findings are the exception: they follow the patch, which is identified by the head SHA or artifact digest, and not the binding.
 
-The binding says what is judged. The **evidence digest** says which check results it was judged on. It covers the newest result of every required check: check name, run ID, attempt and conclusion. Each verdict and each Gate stores both digests and counts only while both are current. A CI rerun therefore voids an approval even when the binding did not change.
+The binding says what is judged. The **evidence digest** says which check results it was judged on. It covers the newest result of every required check: check name, run ID, attempt, job ID and conclusion. Each verdict and each Gate stores both digests and counts only while both are current. A CI rerun therefore voids an approval even when the binding did not change.
 
 A check result belongs to a **subject**: repository, PR, base SHA, head SHA and check name, or the artifact digest. The engine stores every result under its subject in every phase. The newest run and attempt for a subject is the current one, and an attempt that has started but not finished counts as "no final result". An older attempt that arrives late never replaces a newer one. A result without a provable subject does not count.
+
+One workflow run can hold several jobs, and they share its run ID and attempt. Each job is a separate result under its own check name, so a rerun of one job does not supersede another job. If two jobs of the same run and attempt report the same required check name, the check passes only when all of them pass.
 
 | Phase | Meaning |
 | --- | --- |
@@ -147,7 +149,7 @@ Events are facts from an authority. A caller cannot submit a conclusion such as 
 
 Storing a fact is not the same as using it. Rules 6–16 judge the stored evidence, not the incoming fact. The engine runs rules 6–11 when the workflow enters `Verifying` and after each check result. It runs rules 12–16 after each verdict. It runs the rules of the current phase again when the last hold is cleared. In the same way, when an attempt, candidate, round or Gate becomes current, the engine applies the pending facts that name it. All of this happens in the transaction that made the change. A check that finished before the implementation settled is therefore used on entry to `Verifying`. Polling it again is a duplicate, but nothing waits for that second delivery.
 
-A fact key comes from the source object and its version, not from the act of observing. A check uses run ID, attempt and status, so "started" and "finished" are two facts. A Gate uses its ID and decision state. A merge uses repository and merge commit. Polling the same merge twice is therefore one fact. An object without a native version gets the digest of its value plus the key of the previous recorded change, so a head that moves A → B → A is three facts.
+A fact key comes from the source object and its version, not from the act of observing. A check uses its subject, run ID, attempt, job ID and status. "Started" and "finished" are therefore two facts, and two jobs of one run are two facts. The same job with the same status is a duplicate. A Gate uses its ID and decision state. A merge uses repository and merge commit. Polling the same merge twice is therefore one fact. An object without a native version gets the digest of its value plus the key of the previous recorded change, so a head that moves A → B → A is three facts.
 
 ### Phase rules
 
@@ -170,10 +172,10 @@ Four guards are used by name.
 | 3 | `Implementing` | Dispatch receipt matches worker, checkout, model and effort | `Implementing` | None |
 | 4 | `Implementing` | Attempt settled as succeeded, and the source confirms the candidate (for code, an open PR at the expected head) | `Verifying` | None |
 | 5 | `Implementing` | Attempt settled as failed or was fenced, whether or not an open PR exists. Or it settled as succeeded and the source does not confirm the candidate. | `Implementing` + hold `attempt_failed` | None |
-| 6 | `Verifying` | Not `checks_final` | `Verifying` | Request each check that has no run, once per subject, if the policy allows it. Otherwise X6 applies. |
+| 6 | `Verifying` | Not `checks_final` | `Verifying` | Request each check that has no run, once per subject, if the policy allows it. Otherwise X6 applies. See "Check requests". |
 | 7 | `Verifying` | `needs_repair` and `can_repair` | `Implementing` | Dispatch repair |
 | 8 | `Verifying` | `needs_repair`, and not `can_repair` | `Verifying` + hold `owner_direction` | None |
-| 9 | `Verifying` | `checks_passed`, not `needs_repair`, no blocking finding is open on this patch, and the last round passed on the same patch, acceptance and reviewer slots | `Reviewing`, same round reopened | Dispatch a recheck to every slot |
+| 9 | `Verifying` | `checks_passed`, not `needs_repair`, no blocking finding is open on this patch, and an earlier round was completed. The latest completed round passed on the same patch, acceptance and reviewer slots. | `Reviewing`, same round reopened | Dispatch a recheck to every slot |
 | 10 | `Verifying` | `checks_passed`, not `needs_repair`, rule 9 does not apply, and fewer than three rounds are used | `Reviewing`, new round | Dispatch every required slot |
 | 11 | `Verifying` | `checks_passed`, not `needs_repair`, rule 9 does not apply, and three rounds are used | `AwaitingOwner` (`Disposition`) | Propose follow-up, request Gate |
 | 12 | `Reviewing` | Verdict from a settled reviewer, and another slot is open | `Reviewing` | None |
@@ -191,13 +193,21 @@ Four guards are used by name.
 | 23 | `Reconciling` | The Kanban shows the admitted disposition | `Completed` | None |
 | 24 | `Stopping` | Every attempt is settled or proven never started, and no effect is unknown | `Cancelled` | None |
 
+Rule 9 needs an earlier passed round. If no round was completed, for example because the first one was superseded, rule 10 or 11 applies.
+
+#### Check requests
+
+"Has no run" is a result of a source read that started after the candidate was known. It is never assumed from a missing fact. A check that has started counts as a run, so rule 6 waits and requests nothing.
+
+A run can still appear after a request is planned, because the source started it on its own. Sync reads the source again before it claims the request. If a run for that subject exists, the request is obsolete and is dropped. A request that is already in flight is settled by its receipt. If that leads to a second run, the second run is a newer result and the normal rules apply.
+
 ### Cross-cutting rules
 
 These apply in every nonterminal phase unless the row says otherwise.
 
 | # | Fact | Result |
 | --- | --- | --- |
-| X1 | A merge that rule 21 does not accept | Record the merge. Open hold `unaccepted_merge`. The phase does not change. |
+| X1 | A merge that rule 21 does not accept | Record the merge. Open hold `unaccepted_merge`. The phase does not change. See "Merge order". |
 | X2 | The binding changed, in `Verifying`, `Reviewing`, `AwaitingOwner` or `AwaitingMerge` | Void the Gate, close the active round as superseded and go to `Verifying`. If someone else changed the head or retargeted the PR, also open hold `foreign_change`. A base that only moved forward opens no hold. |
 | X3 | The current Gate was revoked, in `AwaitingOwner` or `AwaitingMerge` | Void the decision. Go to `AwaitingOwner` + hold `owner_direction`. A new owner decision is required. |
 | X4 | The owner stopped the workflow | Go to `Stopping`. Request a native stop for live attempts. Keep any delivery receipt. |
@@ -205,15 +215,31 @@ These apply in every nonterminal phase unless the row says otherwise.
 | X6 | A required model, identity, permission, policy or source is unavailable. Or a required check has no run and may not be requested. Or `check_timeout_minutes` passed without a final result. | Open hold `prerequisite`. It names the missing item. |
 | X7 | A newer attempt of a required check started or finished on the unchanged binding, in `Reviewing`, `AwaitingOwner` or `AwaitingMerge` | Store the result. Void the Gate and any approval, close the active round as superseded, and go to `Verifying`. This applies to a pass as well as a failure. |
 
-After X7 the normal rules lead to delivery again. A failure goes to rule 7 or 8. A pass goes to rule 9, where every slot confirms the new evidence, and then to a new Gate. The old approval never becomes valid again.
+After X7 the normal rules lead to delivery again. A failure goes to rule 7 or 8. A pass with an open blocking finding also goes to rule 7 or 8, or to rule 11 after three rounds. Any other pass goes to rule 9 if an earlier round passed, where every slot confirms the new evidence, and then to a new Gate. Without an earlier passed round it goes to rule 10 or 11. The old approval never becomes valid again.
 
-Before the engine judges an approval or a merge, it reads the Gate and the required checks again, because a change may not have been observed yet. Rule 21 needs an owner decision that is earlier than the merge, was not revoked before it, and matches the binding and evidence that were current when the PR merged. If a newer check attempt started before the merge, the approval was already void and X1 applies. The same is true if the source cannot order the two. A check attempt that started after the merge does not undo the delivery. It is recorded and shown in the status. In every case the merge itself stays recorded as a fact.
+### Merge order
 
-A merged PR produces a merge fact only. The merge also moves the base branch, and that movement is not a binding change. The base in the receipt is the commit that the merge was applied to.
+A merge is judged by the approval and evidence that were valid when GitHub merged the PR, not by the order in which `agentctl` saw the facts. The date of a check attempt is its start time.
+
+1. **Read the merge state first.** Before sync applies X2, X3 or X7, and before it claims a repair, recheck, check request or Gate request for code, it reads the merge state of the PR. This read starts after the read that returned the new fact. A merge that came before a rerun is therefore visible. If the merge state cannot be read, the new fact stays `pending`, X6 opens hold `prerequisite`, and no effect starts.
+2. **Split at the merge.** If the PR is merged, sync also reads the Gate and the required checks. It applies the facts dated before the merge in source order, then the merge, then the later facts. For the facts before the merge, only X2, X3, X7 and the owner decision rules 17 and 19 run. Rules 6–16 do not run, so this step plans no repair, review or Gate and uses no attempt.
+3. **Judge.** Rule 21 accepts the merge if the workflow is in `AwaitingMerge` at that point, with the bound PR, base and head. Otherwise X1 applies. Accepting stores the approval, binding and evidence as of the merge in the delivery receipt.
+4. **Uncertain order.** If the source cannot order a fact and the merge, the fact is placed where it does not help acceptance. A check attempt, revocation or binding change counts as earlier. An approval counts as later. The merge is then not accepted, and the owner decides.
+
+Later facts cannot undo an accepted delivery. A rerun that starts after the merge and fails is recorded and shown in the status. It causes no X7, no repair and no change to the delivery.
+
+While hold `unaccepted_merge` is open, X2, X3, X7 and the phase rules do not run. Facts are only recorded. The workflow moves on by the owner decision that clears the hold, or by X4.
+
+Two late discoveries are possible when a source returns old data:
+
+- A merge turns up after X2, X3 or X7 was applied, and the merge is older than that fact. The engine judges it by the record as of the merge. If the approval was valid then, rule 21 accepts it. Unclaimed effects from the later fact are dropped, and holds that it opened are cleared. Counters do not fall.
+- A fact that would have voided the approval turns up in `Reconciling`, and it is older than the merge. The merge and the receipt stay recorded. Hold `unaccepted_merge` opens before any ticket write.
+
+In every case the merge itself stays recorded as a fact. A merged PR produces a merge fact only. The merge also moves the base branch, and that movement is not a binding change. The base in the receipt is the commit that the merge was applied to.
 
 ### Holds
 
-A hold stops effects. It does not stop facts, and it does not hide the phase. Reads continue. When the last hold is cleared, the engine applies the phase rules to the stored evidence and plans the effects that the phase still needs. One effect ignores holds: a native stop that the owner requested. It still respects conflict locks.
+A hold stops effects. It does not stop facts, and it does not hide the phase. Only `unaccepted_merge` also stops the rules, as described above. Reads continue. When the last hold is cleared, the engine applies the phase rules to the stored evidence and plans the effects that the phase still needs. One effect ignores holds: a native stop that the owner requested. It still respects conflict locks.
 
 | Hold | Cleared by |
 | --- | --- |
@@ -252,28 +278,35 @@ The engine stores the delivery receipt before it plans any ticket write. For cod
 
 ### Acceptance cases
 
-M1 must test at least these cases. "Same result" means an equal workflow value and the same set of planned effects.
+M1 must test at least these cases. "Same result" means an equal phase, binding, evidence, counters, holds and delivery, and the same effects that are not dropped. The journal order can differ.
 
 | # | Given | Order of facts | Expected |
 | --- | --- | --- | --- |
-| A1 | One required check, attempt live | Check passed, then attempt succeeded with a confirmed PR | `Reviewing`, one round, one dispatch per slot |
-| A2 | Same as A1 | Attempt succeeded, then check passed | Same result as A1 |
+| A1 | One required check, attempt live. The run for the candidate has already started at the source. | Check passed, then attempt succeeded with a confirmed PR | Rule 10: `Reviewing`, one round, one dispatch per slot. No check request. |
+| A2 | Same as A1 | Attempt succeeded, then check passed | Rule 6 waits for the started run and requests nothing. Then the same result as A1. |
 | A3 | State after A1 | The same check is polled again | Duplicate. No change. |
-| A4 | Same as A1 | Check failed, then attempt succeeded. Also the reverse order. | Rule 7 or 8 in both orders, with the same result |
+| A4 | Same as A1 | Check failed, then attempt succeeded. Also the reverse order. | Rule 7 or 8 in both orders, with the same result and no check request |
 | A5 | Same as A1 | Check passed on another head, then attempt succeeded | The check does not count. Rule 6. |
-| A6 | `Verifying`, and a required check has no run | Request allowed. Request not allowed. No final result before the timeout. | One check request. Hold `prerequisite`. Hold `prerequisite`. |
+| A6 | `Verifying`. A read after the candidate was known shows no run of a required check. | Request allowed. Request not allowed. No final result before the timeout. | One check request. Hold `prerequisite`. Hold `prerequisite`. |
+| A6a | Request planned as in A6 | The source starts the run on its own before the claim, and it passes. Also: the run appears after the claim. | The request is dropped, then the same result as A2. After the claim, the receipt settles the request, and a second run is a newer result. |
 | A7 | Attempt live, open PR at the expected head | Attempt failed. PR observed before and after the settlement. | Rule 5 in both orders. The PR is not a candidate. |
-| A8 | `AwaitingMerge`, binding unchanged | A rerun of a required check fails | Approval void, `Verifying`, then rule 7 or 8. A merge is not accepted. |
+| A8 | `AwaitingMerge`, binding unchanged, PR open | A rerun of a required check fails | Merge state is read first. Approval void, `Verifying`, then rule 7 or 8. A later merge is not accepted. |
 | A9 | Same as A8 | The rerun passes | Approval void. Recheck by every slot without a new round number, then a new Gate. Delivery needs the new decision. |
-| A10 | Same as A8 | The rerun starts before the merge, and the merge is observed first | Sync reads the checks, then X1. The merge is recorded. No delivery and no ticket write. |
-| A11 | Same as A8 | The merge happens, then a rerun starts and fails | Delivery stays accepted. The failure is recorded. |
+| A10 | Same as A8 | The rerun starts, then the PR is merged before sync runs. The rerun or the merge is seen first. | Same result in both orders: X7, then X1 in `Verifying`. The merge is recorded. No repair, delivery or ticket write. |
+| A11 | Same as A8 | The PR is merged, then a rerun starts and fails. The merge or the failure is seen first. | Same result in both orders: rule 21 accepts the delivery as of the merge. The failure is recorded. No X7 and no repair. |
+| A11a | Same as A8 | A rerun and a merge have no provable order. Either one is seen first. | Same result in both orders as A10. The owner decides. |
+| A11b | Same as A8 | A failed rerun is seen, and the merge state cannot be read | The result is `pending`. Hold `prerequisite`. No repair. When the state is readable, A8, A10 or A11 applies. |
 | A12 | Attempt 2 of a check is current | Attempt 1 arrives late | No change |
 | A13 | `max_attempts: 1`, first attempt used | A required check fails. Or the owner declines the Gate and a new brief is accepted. | Rule 8. Rule 2a. Hold `owner_direction` and no dispatch in both cases. |
 | A14 | Same as A13 | The last reviewer reports a blocking finding | Rule 13a. Hold `owner_direction`. No dispatch. |
 | A15 | Attempts remain | A failed check or a blocking finding needs a change outside the admitted scope | Rule 8 or 13a. No dispatch. |
 | A16 | State after A14 | The owner grants one attempt | Exactly one repair dispatch. `attempts_used` is 2. The next failure holds again. |
-| A17 | State after A14 | The base moves, or CI passes again | Rule 8. The finding stays open. No new round and no Gate. |
+| A17 | State after A14: one round used, one open blocking finding, hold `owner_direction` | The base moves | X2, then `Verifying`. The finding and the hold stay. Old results do not count for the new base, so rule 6 or X6 applies. The hold also blocks a check request. Once the new checks are final, rule 8 applies for a pass or a failure. No new round and no Gate. |
+| A17a | State after A14 | CI runs again on the unchanged base and passes | X7, then `Verifying`. Rule 6 until the rerun is final, then rule 8. The finding and the hold stay. |
 | A18 | Dispatch or Gate request sent, receipt not stored yet | The settlement or owner decision is observed first | The fact is `pending` and is applied when the receipt is stored |
+| A19 | First round open, no completed round | A required check is rerun and passes | X7 supersedes round 1. Rule 9 does not apply. Rule 10 opens round 2. |
+| A20 | Required checks `lint` and `test` are two jobs of run 10, attempt 1 | Both pass, in any order, and each is polled twice | Two facts and two duplicates. No `conflict`. Rule 6 until both are final, then rule 10. |
+| A21 | State after A20 | Only `test` runs again as attempt 2 | X7 for `test`. The result of `lint` stays current. |
 
 ## Ownership, storage and recovery (planned)
 
@@ -303,7 +336,7 @@ One transaction checks the workflow version, stores the fact, writes the next va
 
 An external system and SQLite cannot commit together. Each effect therefore follows four steps.
 
-1. **Claim.** One transaction checks that the effect still belongs to the current phase, attempt or round, binding and evidence digest, that no hold blocks it, that earlier conflicting effects of the workflow are settled, and that every conflict scope is free. An unclaimed effect that no longer belongs is dropped. Conflicting effects from different workflows run in global queue order. The transaction takes the locks and sets `in_flight`.
+1. **Claim.** One transaction checks that the effect still belongs to the current phase, attempt or round, binding and evidence digest, that no hold blocks it, that earlier conflicting effects of the workflow are settled, and that every conflict scope is free. For code, the merge state was read first (see "Merge order"). An unclaimed effect that no longer belongs is dropped. Conflicting effects from different workflows run in global queue order. The transaction takes the locks and sets `in_flight`.
 2. **Apply** with the stable `effect_id` through a guard that the authority checks at the moment of the change. Reading first and writing later is not a guard.
 3. **Record** the authoritative receipt, set `applied` or `not_applied`, and release the locks in one transaction.
 4. **If the result is unknown**, keep the locks and ask the authority about the same request. Retry only with the same ID and only when the authority guarantees one outcome. Never repeat it on a new Dispatch.
@@ -342,7 +375,7 @@ Keep references and short evidence, not transcripts. A live worker is not restar
 | Phase | Scope | Exit criteria |
 | --- | --- | --- |
 | M0 | Design, reuse audit, typed router, grant check, fixture CLI and stdio MCP | The checks in the [development workflow](development-workflow.md) pass |
-| M1 | Pure engine, full policy snapshot, SQLite, simulated effects | Each rule, hold and acceptance case (A1–A18) above has a test, and a test proves that at most one phase rule matches. Also: duplicate and conflicting keys, A → B → A, late verdicts, recheck without a new round, the three-round limit, same-head retarget and policy change, Gate revoked before an observed merge, concurrent claims, a crash around each effect step, delivery stored before the ticket write, migration rollback |
+| M1 | Pure engine, full policy snapshot, SQLite, simulated effects | Each rule, hold and acceptance case (A1–A21) above has a test, and a test proves that at most one phase rule matches. Also: duplicate and conflicting keys, A → B → A, late verdicts, recheck without a new round, the three-round limit, same-head retarget and policy change, Gate revoked before an observed merge, concurrent claims, a crash around each effect step, delivery stored before the ticket write, migration rollback |
 | M2 | Read-only Orca adapter | Contract tests on recorded synthetic receipts. An authorized read-only run proves runtime, worktree, Dispatch, model and effort. Wrong runtime, historical Run, dirty checkout, unknown liveness and missing effort all open a hold. |
 | M3 | Native effects and owner Gate | The Orca guards above are proven. Tests cover takeover between read and write, an unknown earlier effect, a retry with the same ID, and a forged or stale approval. Real mutations need a separately authorized trial. |
 | M4 | GitHub and Kanban reconciliation | A disposable vault and test repository prove the delivery rules, an edit in Obsidian between read and write, a refused write and a crash after each step. Without a proven Kanban guard, M4 ships observation only. |
