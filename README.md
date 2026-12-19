@@ -21,5 +21,5 @@ All three commands use synthetic data. The preview is stateless. The optional MC
 - [Reuse audit and migration plan](docs/reuse-and-migration.md)
 - [Gemini-facing MCP contract and compatibility](docs/gemini-mcp.md)
 - [Personal HTTPS MCP bridge assessment (design only)](docs/https-bridge-design.md)
-- [Development and verification workflow](docs/development-workflow.md)
+- [Development workflow: acceptance scenarios, checks and review decision](docs/development-workflow.md)
 - [한국어 사용 안내](docs/guide.ko.md)
