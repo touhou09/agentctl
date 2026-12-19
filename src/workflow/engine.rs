@@ -85,8 +85,10 @@ pub fn decide(workflow: &Workflow, observation: &Observation) -> Decision {
     let mut engine = Engine::new(workflow, known);
 
     // Another workflow changed an input of the decision, and nobody reported when.
-    let reported = |pending: &Pending| matches!(pending.fact.body, Body::FindingsChanged { .. });
-    let moved = engine.stale() && !workflow.pending.iter().any(reported);
+    let waiting = workflow.pending.iter().map(|pending| &pending.fact);
+    let mut given = waiting.chain(&observation.facts);
+    let reported = given.any(|fact| matches!(fact.body, Body::FindingsChanged { .. }));
+    let moved = engine.stale() && !reported;
     let moved = moved.then(|| Fact {
         at: None,
         body: Body::FindingsChanged {

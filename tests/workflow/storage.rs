@@ -562,6 +562,26 @@ fn the_schema_permits_one_open_workflow_per_pr() {
 }
 
 #[test]
+fn every_recheck_keeps_its_own_answer_row() {
+    let files = Files::new("answers");
+    let mut world = files.world();
+    let raised = finding("class", AUTHORITY);
+    world.earlier_pr("w0", 1, &change("head-0", &[AUTHORITY]), raised);
+    world.start(W, policy());
+    world.candidate(W, 2, &change("head-2", &[AUTHORITY]));
+    let answer = || Some(Answer::DoesNotApply("other code".into()));
+    world.pass(W, 10);
+    world.review_passes(W, answer());
+    world.pass(W, 11);
+    world.review_passes(W, answer());
+    let rows = |recheck: u32| {
+        let sql = "SELECT count(*) FROM finding_answers WHERE workflow_id = 'w1' AND recheck = ";
+        count(&files.database(), &format!("{sql}{recheck}"))
+    };
+    assert_eq!((rows(0), rows(1)), (1, 1));
+}
+
+#[test]
 fn the_database_keeps_references_and_no_complete_output() {
     let files = Files::new("content");
     let mut world = files.world();
