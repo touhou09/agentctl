@@ -31,6 +31,7 @@ Evidence:    full revision, command and actual result
 - **Then** names a value that a test can compare. "Works correctly" is not a result.
 - For new behavior or a fix, run the new test before the change. Record that it fails for the expected reason.
 - A planned scenario has no evidence. Never report it as passed.
+- A fix for a production incident needs a `regression` scenario with synthetic input. A merge is not evidence that the service recovered. See the [incident extension](incident-extension.md#ticket-draft-and-owner-decisions), which is planned.
 
 ### Worked examples
 
@@ -142,26 +143,70 @@ target/debug/agentctl mcp --stdio --fixture < examples/mcp-session.jsonl
 
 Expect initialization with protocol `2025-11-25`, a two-tool list, `workflow_status`, `request_preview` with `persisted: false`, JSON-RPC error `-32602` for an unavailable tool, and an `invalid_arguments` tool error for the extra command field. The synthetic input closes at EOF. The automated example test asserts this same sequence. See [Smoke and assertions](#smoke-and-assertions).
 
-## Verification map
+## Feature Map
 
-Unless a row names another file, its checks run the built `agentctl` binary as a subprocess. No check requires an external model account, live ticket system or native runtime connection.
+The Feature Map connects what a user can do with the code, the scenarios and the tests that prove it. A change of behavior updates its row in the same PR. Unless a row names another file, its checks run the built `agentctl` binary as a subprocess. No check requires an external model account, live ticket system or native runtime connection.
 
-| User-facing feature | Entry point and acceptance | Automated evidence (default: `tests/fixture_interface.rs`) |
+| ID and user-facing feature | Entry point and acceptance | Automated evidence (default: `tests/fixture_interface.rs`) |
 | --- | --- | --- |
-| Status query and request preview | CLI fixture commands and `tools/call`, same structured JSON, fixed synthetic scope, repeated preview deterministic, fixture state unchanged | `cli_and_stdio_use_the_same_machine_readable_fixture_contract` |
-| MCP connection and discovery | `mcp --stdio --fixture`, handshake, initialized notification, ping, fixed list and annotations, no pagination, lifecycle rejection | `stdio_negotiates_lifecycle_and_advertises_only_two_read_only_tools` |
-| Permission boundary | Reject execution, approval, ticket mutation, unsupported resource/task methods and claimed role | `stdio_rejects_unsupported_tools_methods_and_capability_claims` |
-| Shared grant | Discovery and calls follow one grant. An ungranted tool is hidden and fails like an unknown tool. The router refuses an ungranted operation before it reads arguments. An ungranted project fails like a missing project. | `src/mcp.rs`: `a_narrower_grant_hides_and_refuses_the_same_tools`. `src/router.rs`: `an_ungranted_operation_is_refused_before_its_arguments_are_read`, `an_ungranted_project_is_indistinguishable_from_a_missing_one` |
-| Task metadata | Ignore a `task` object without the tasks capability and answer normally. Reject another type. It does not make a denied tool callable. | `task_metadata_is_ignored_when_the_task_capability_is_not_declared` |
-| Input boundary | Reject arbitrary path/command, extra fields, unknown IDs, invalid types/kind and malformed tool arguments with bounded errors. `kind` must be a JSON string. | `stdio_rejects_paths_commands_extra_fields_and_out_of_scope_identifiers`, `request_kind_must_be_a_json_string` |
-| Protocol recovery | Invalid JSON, UTF-8, envelope and handshake, including array-shaped client information, `_meta` that is not an object, and array-shaped initialized notification parameters. Errors or ignored malformed notifications preserve the prior phase, and a valid handshake can proceed. | `malformed_frames_do_not_advance_lifecycle_or_leak_arguments`, `malformed_initialize_client_info_preserves_uninitialized_phase`, `malformed_initialize_metadata_preserves_uninitialized_phase`, `malformed_initialized_notification_preserves_await_initialized_phase` |
-| Error envelope and correlation | Preserve a readable request ID for malformed envelopes/params and omit unreadable/invalid IDs. Verify normal result correlation too. | `error_envelopes_preserve_readable_ids_and_omit_unreadable_ids` |
-| Inbound protocol framing limit | Frame with exactly 16 KiB accepted. Oversized or unterminated input produces one error, connection closes and exits nonzero. Retain a long valid ID when the outbound result exceeds the inbound bound. | `stdio_enforces_size_and_delimiter`, `inbound_frame_limit_preserves_long_response_correlation_ids` |
-| Opt-in boundary | Incomplete MCP flags, paths and unsupported CLI verbs produce nonzero exit with structured error | `cli_requires_explicit_fixture_scope_and_rejects_untrusted_arguments` |
-| Reproducible example | Send the checked-in synthetic request file to executable and verify response IDs, list, status, preview and denied calls | `documented_session_is_reproducible` |
-| Local CI | `scripts/ci.sh` runs every check and fails if one fails. The hook tests the exact pushed commit, skips deletions and refuses the push on failure. The installer preserves existing hooks and configuration. These checks run the scripts with a stub `cargo` or a stub check in temporary repositories. | `tests/local_ci.rs`: all tests |
+| F1. Status query and request preview | CLI fixture commands and `tools/call`, same structured JSON, fixed synthetic scope, repeated preview deterministic, fixture state unchanged | `cli_and_stdio_use_the_same_machine_readable_fixture_contract` |
+| F2. MCP connection and discovery | `mcp --stdio --fixture`, handshake, initialized notification, ping, fixed list and annotations, no pagination, lifecycle rejection | `stdio_negotiates_lifecycle_and_advertises_only_two_read_only_tools` |
+| F3. Permission boundary | Reject execution, approval, ticket mutation, unsupported resource/task methods and claimed role | `stdio_rejects_unsupported_tools_methods_and_capability_claims` |
+| F4. Shared grant | Discovery and calls follow one grant. An ungranted tool is hidden and fails like an unknown tool. The router refuses an ungranted operation before it reads arguments. An ungranted project fails like a missing project. | `src/mcp.rs`: `a_narrower_grant_hides_and_refuses_the_same_tools`. `src/router.rs`: `an_ungranted_operation_is_refused_before_its_arguments_are_read`, `an_ungranted_project_is_indistinguishable_from_a_missing_one` |
+| F5. Task metadata | Ignore a `task` object without the tasks capability and answer normally. Reject another type. It does not make a denied tool callable. | `task_metadata_is_ignored_when_the_task_capability_is_not_declared` |
+| F6. Input boundary | Reject arbitrary path/command, extra fields, unknown IDs, invalid types/kind and malformed tool arguments with bounded errors. `kind` must be a JSON string. | `stdio_rejects_paths_commands_extra_fields_and_out_of_scope_identifiers`, `request_kind_must_be_a_json_string` |
+| F7. Protocol recovery | Invalid JSON, UTF-8, envelope and handshake, including array-shaped client information, `_meta` that is not an object, and array-shaped initialized notification parameters. Errors or ignored malformed notifications preserve the prior phase, and a valid handshake can proceed. | `malformed_frames_do_not_advance_lifecycle_or_leak_arguments`, `malformed_initialize_client_info_preserves_uninitialized_phase`, `malformed_initialize_metadata_preserves_uninitialized_phase`, `malformed_initialized_notification_preserves_await_initialized_phase` |
+| F8. Error envelope and correlation | Preserve a readable request ID for malformed envelopes/params and omit unreadable/invalid IDs. Verify normal result correlation too. | `error_envelopes_preserve_readable_ids_and_omit_unreadable_ids` |
+| F9. Inbound protocol framing limit | Frame with exactly 16 KiB accepted. Oversized or unterminated input produces one error, connection closes and exits nonzero. Retain a long valid ID when the outbound result exceeds the inbound bound. | `stdio_enforces_size_and_delimiter`, `inbound_frame_limit_preserves_long_response_correlation_ids` |
+| F10. Opt-in boundary | Incomplete MCP flags, paths and unsupported CLI verbs produce nonzero exit with structured error | `cli_requires_explicit_fixture_scope_and_rejects_untrusted_arguments` |
+| F11. Reproducible example | Send the checked-in synthetic request file to executable and verify response IDs, list, status, preview and denied calls | `documented_session_is_reproducible` |
+| F12. Local CI | `scripts/ci.sh` runs every check and fails if one fails. The hook tests the exact pushed commit, skips deletions and refuses the push on failure. The installer preserves existing hooks and configuration. These checks run the scripts with a stub `cargo` or a stub check in temporary repositories. | `tests/local_ci.rs`: all tests |
 
-Record the exact revision, relevant commands, actual results and limitations. A fixture result proves the fixture contract. Live system acceptance requires an authorized test of the intended native identity, source data and environment. Any later change to the relevant code, tests, environment or acceptance invalidates affected evidence.
+### Worked entry
+
+This is F1 in full. The table above is the short form of the same fields.
+
+```text
+Feature:    F1, status query and request preview
+Entry:      agentctl fixture status | preview-request
+            MCP tools/call get_workflow_status | preview_request
+Paths:      src/main.rs, src/mcp.rs, src/router.rs, src/policy.rs
+Contract:   the complete JSON object of both operations, equal for CLI and MCP
+Scenarios:  E1 happy     same result for CLI and MCP, status unchanged by previews
+            N1 negative  unknown project, extra field, path or command is refused
+            N2 negative  `kind` that is not a JSON string is refused
+            G1 boundary  a project outside the grant looks like a missing project
+Assertions: tests/fixture_interface.rs
+              E1  cli_and_stdio_use_the_same_machine_readable_fixture_contract
+              N1  stdio_rejects_paths_commands_extra_fields_and_out_of_scope_identifiers
+              N2  request_kind_must_be_a_json_string
+            src/router.rs
+              G1  an_ungranted_project_is_indistinguishable_from_a_missing_one
+Not needed: recovery, because both operations are stateless
+Evidence:   <full head SHA>, scripts/ci.sh, result of each named test
+```
+
+A change in `src/router.rs` selects F1 and every other feature with that path. A row without paths is selected by every change. Run the selected tests first for a fast answer. The final candidate always needs the complete `scripts/ci.sh`.
+
+### Evidence and invalidation
+
+Record the exact head and base, the command, the actual result, the tool versions and the limits. A fixture result proves the fixture contract. Live system acceptance requires an authorized test of the intended native identity, source data and environment.
+
+| Change | Evidence that no longer counts |
+| --- | --- |
+| Head | All check results, the contract comparison, the follow-up scope, the review decision and the owner decision |
+| Base or PR target | The contract comparison, the follow-up scope, the review decision and the owner decision |
+| Test, fixture, stub or command | Every scenario that uses it |
+| Toolchain or environment | Results from the old environment |
+| Acceptance | The coverage of the changed scenarios, and the owner decision |
+| Policy | The review decision and the owner decision |
+| Newer result of a required check | The older result, the review decision and the owner decision |
+
+Old evidence stays in the record as history. Nobody copies it to a new head.
+
+### Failures in a repair brief
+
+Give the agent that repairs a failure only what it needs: the failed check, the scenario, the assertion, a short part of the output, the command that repeats it, and the Feature Map entry. Name the total number of failures and where the complete log is. Do not send the output of passing checks. A short brief never means a short check: the new candidate runs `scripts/ci.sh` completely.
 
 ## Review decision
 
@@ -175,11 +220,11 @@ The highest matching level applies.
 
 | Level | Signals |
 | --- | --- |
-| Two independent reviewers | `migration`: stored data or its schema changes. `personal_data`: personal data is read, stored or sent. `public_contract`: CLI or MCP arguments, output, errors or documented limits change, or there is no evidence that they are unchanged. |
-| One independent reviewer | `unclear`: the risk is unclear, or an input is missing. `boundary`: behavior changes across components or processes. `concurrency`. `recovery`. `authority`: permissions, grants, Gates or this review policy. `checks_changed`: an existing test or a CI check is changed, removed or weakened. `uncovered`: a scenario has no automated assertion, for example because the change is hard to test. |
+| Two independent reviewers | `migration`: stored data or its schema changes. `personal_data`: personal data is read, stored or sent. `public_contract`: CLI or MCP arguments, output, errors or documented limits change, or the [evidence](#contract-evidence) that they are unchanged is still incomplete after one supplement. |
+| One independent reviewer | `unclear`: the risk is unclear, or an input is missing. `boundary`: behavior changes across components or processes. `concurrency`. `recovery`. `authority`: permissions, grants, Gates or this review policy. `checks_changed`: a CI check is changed, or an existing test is changed or removed without [proof](#edits-of-existing-tests) that it is not weaker. `uncovered`: a scenario has no automated assertion, for example because the change is hard to test. |
 | Review not required | No signal above, and the whole change is routine: internal implementation behind stable contracts, a simple fix, a refactor or low-risk documentation. Every scenario is objective and has a passing assertion. Evidence shows that the public contract is unchanged. The PR has no reviewer floor. |
 
-- Only adding tests is not `checks_changed`. An edit of an existing test is, because the diff alone does not prove that the test is still as strict.
+- Only adding tests is not `checks_changed`.
 - Low-risk documentation describes existing behavior. Its assertion can be a command with a result to compare. A document that changes a policy, a contract, or a security or recovery instruction is not low-risk.
 - Two reviewers must use different model families. The same family from two providers is not independent. If two families are not available, the review stays missing.
 
@@ -187,10 +232,48 @@ The highest matching level applies.
 
 A harmless path, a ticket that declares no signal and passing new tests do not show that the contract is unchanged. One of these does:
 
-- The diff changes only tests, or documents that do not define a contract. It changes no code, build file or script. An edited test is still `checks_changed`.
+- The diff changes only tests, or documents that do not define a contract. It changes no code, build file or script. An edited test still needs its own proof.
 - The contract assertions of the base pass on the head without an edit, and they compare the whole value of every output, error and limit that the change can affect.
 
-An assertion that reads only one field does not prove the rest of the output. If it is not certain what the change can affect, the evidence is missing and the signal is `public_contract`.
+An assertion that reads only one field does not prove the rest of the output.
+
+Run the assertions of the base on the code of the candidate. Do not use the tests of the branch for this, because the branch can change the expected value together with the code.
+
+```sh
+base=$(git merge-base origin/main HEAD)
+dir=$(mktemp -d)
+git archive HEAD | tar -x -C "$dir"
+rm -r "$dir/tests" "$dir/examples"
+git archive "$base" tests examples | tar -x -C "$dir"
+(cd "$dir" && CARGO_TARGET_DIR="$dir/target" cargo +stable test --locked --no-fail-fast --test '*')
+git diff --name-only "$base" HEAD -- tests examples
+```
+
+- The run covers every suite in `tests/` with the input files of the base, so it includes `fixture_interface` (F1–F11) and `local_ci` (F12). A run of one suite is evidence only for that suite.
+- The last command lists the edited files. The output of the run must contain a `Running tests/<suite>.rs` line for each edited suite and for each suite that uses an edited input, with more than zero tests and none ignored or filtered.
+- Use a new build directory. With a shared one, Cargo can reuse the test binary of another tree, and a failure stays hidden.
+- The run does not replace unit tests inside `src/`.
+
+If the evidence is incomplete, use this order:
+
+1. **Supplement once.** Name each output, error or limit that nothing compares. Add an assertion of the whole value. Show that it passes on the base and on the head.
+2. **Decide again** for the new final candidate.
+3. **Fall back.** If something is still not compared, or if it is not certain what the change can affect, the signal is `public_contract`.
+
+An assertion that fails on the head and passes on the base found a contract change. Do not adapt it to the head. The signal is `public_contract`.
+
+### Edits of existing tests
+
+An edit is **provably not weaker** only if all of these points are true:
+
+- The base version of every edited suite ran on the head and passed, as the commands above show. Name each edited suite with its result. A pass of another suite proves nothing: if a change edits `tests/local_ci.rs`, a run of only `fixture_interface` leaves the edit uncertain. A unit test inside `src/` has no such separate run, so an edit of its inputs or assertions is uncertain.
+- Every existing input and assertion is still there without a change. The edit only adds inputs or assertions, or it is mechanical: formatting, a comment, a move or a new name.
+- The edit adds no skip, `#[ignore]`, condition, early return, retry or longer limit, and it does not change a shared helper, fixture or stub that an existing assertion uses.
+- The run of the candidate's own tests lists every earlier test of each edited suite, with its new name if it was renamed.
+
+Record the proof with the decision. Every other edit is **uncertain** and is `checks_changed`. Examples are a changed expected value, a wider tolerance, a removed case and a changed stub. A correct edit can be uncertain. The review then checks it.
+
+Never change, skip or delete a check so that a candidate passes. If a check is wrong, say so and correct it as a visible change with its own reason. A blocker stays until it is resolved or the owner decides. A new PR, a smaller diff or another reviewer does not remove it.
 
 ### Inputs
 
@@ -201,11 +284,49 @@ An assertion that reads only one field does not prove the rest of the output. If
 | Policy | This section, as it is in the base revision. A change cannot lower its own level. |
 | Coverage | Each scenario ID with its assertion and the result on the exact head |
 | Contract | The [contract evidence](#contract-evidence) for the exact base and head |
-| PR history | The reviewer floor: the highest number of reviewers in any earlier round of this PR |
+| PR history | The reviewer floor: the highest number of reviewers in any earlier round of this PR. Every open blocking finding of the repository. For a follow-up, the PR that it follows and its open risks. |
 
 The same inputs give the same level. The confidence of the author is not an input. Anyone can raise the level. Nobody lowers it by judgment.
 
-The **reviewer floor** stays with the PR, also after a repair and in later work on the same PR. A follow-up PR starts with the floor of the PR that it follows. Two equal diffs can therefore have different levels when only one PR had a review round. Name the earlier round in the record. The floor sets only the number of reviewers. Checks, verdicts and the owner decision must still be current for the new head.
+The **reviewer floor** stays with the PR, also after a repair and in later work on the same PR. A follow-up PR starts with the floor of the PR that it follows, unless its independence is proven. Two equal diffs can therefore have different levels when only one PR had a review round. Name the earlier round in the record. The floor sets only the number of reviewers. Checks, verdicts and the owner decision must still be current for the new head.
+
+### Follow-up PRs
+
+A distinct follow-up gets a decision from its own inputs only if the record proves the four points of the [follow-up scope](m0-architecture.md#follow-up-scope): another change and no open blocking finding in it, no path that carried a signal, no feature with an open risk, and a complete list of the open risks. Compare the two diffs by command, for example:
+
+```sh
+# PR 1 is the earlier PR. Variables hold full SHAs. The shell is bash or zsh.
+comm -12 <(git diff --name-only "$base1...$head1" | sort) <(git diff --name-only "$base2...$head2" | sort)
+git cherry "$head1" "$head2" "$base2" | grep '^-'
+git merge-base --is-ancestor "$(git merge-base "$head1" "$head2")" "$base2"
+```
+
+The first command lists shared paths. None of them may have carried a signal in the earlier PR. The second lists patches that both PRs carry, and its output must be empty. The third must exit zero. Otherwise the follow-up contains an unmerged commit of the earlier PR. A squashed or edited copy of a patch can escape the second command, so a shared path always needs a look at the lines. The other points have no command. Write down the reason for each.
+
+### Open blocking findings
+
+A blocking finding follows the change. A new SHA, a cherry-pick, a rebase, a squash, a closed PR or a new PR does not remove it. Before the decision, look at every open blocking finding of the repository and compare its change with the candidate. The first column of these two lines is equal if the complete changes are equivalent:
+
+```sh
+git diff "$base1...$head1" | git patch-id --stable
+git diff "$base2...$head2" | git patch-id --stable
+```
+
+The `git cherry` command above finds single commits that were copied.
+
+| Result | What to do |
+| --- | --- |
+| The change, or the commit with the finding, is equivalent | The finding blocks the candidate. Repair it first. Do not ask for a new review, and do not ask the owner to accept. |
+| The change is edited, a path or feature of the finding is touched, a fix is claimed, or the comparison is not possible | A review is required, with at least the floor of the earlier PR. Every reviewer must answer the finding: fixed, does not apply with a reason, or still blocking. A verdict without an answer is inconclusive. |
+| Nothing of the finding is in the candidate, and the comparison is complete | Link the finding as an open risk |
+
+An answer counts only for this PR and this head. It lets this candidate go on, and it never removes the finding from the original change. A later copy of that change is blocked again. Only the reviewer who raised the finding can withdraw it. Keep the original finding in its PR, and record the answers in the PR of the candidate.
+
+The second row also applies after each repair on the same PR. The full rules are in [Open findings](m0-architecture.md#open-findings).
+
+### Floor and open risks
+
+If a point of the follow-up scope is not proven, the earlier floor applies. In both cases the new PR links every open finding and unresolved risk of the earlier PR. Continued work on the same PR is never a follow-up, and its floor never falls.
 
 ### Outcomes
 
@@ -215,7 +336,7 @@ Record exactly one outcome for the final candidate.
 | --- | --- |
 | Not required | The decision and its inputs are recorded. No reviewer ran. Never report this as a passed review. |
 | Passed | Every required reviewer settled with an applicable passing verdict |
-| Blocked | A required reviewer has an open blocking finding |
+| Blocked | A required reviewer has an open blocking finding, or the candidate carries one from an earlier round or PR |
 | Exhausted | Three full rounds are used, no blocking finding is open, and no passed round applies to the current patch |
 | Missing or inconclusive | A review is required and a usable verdict is missing, or there is no decision record. This is never "not required". |
 
@@ -232,6 +353,9 @@ Policy: docs/development-workflow.md at the base
 Coverage: S1 -> <test name>, S2 -> <test name>, all passed in scripts/ci.sh at the head
 Contract: unchanged, <contract test names> of the base pass without an edit and compare the whole affected output
 PR history: no earlier review round, no reviewer floor
+Open findings: none | <link>: carried, undecided or absent, <comparison>, <answer of each reviewer for this head>
+Test edits: none | not weaker, <each edited suite with its base run> | uncertain
+Follows: none | <PR>, independent or not proven, <result for each point>, open risks <links>
 ```
 
 ### Examples
@@ -243,11 +367,17 @@ PR history: no earlier review round, no reviewer floor
 | Fix an internal fault and add a test that failed before. The contract evidence is the same as above. | Not required | Simple fix, every scenario covered |
 | The same fix without an assertion for one scenario | One | `uncovered`. Adding the assertion first removes the signal. |
 | Relax an assertion in `tests/fixture_interface.rs` | One | `checks_changed` |
+| Add a new input to an existing test. The base version of that suite passes on the head, and no existing line changed. | Not required | Provably not weaker. The other inputs are routine. |
+| Edit `tests/local_ci.rs`, and run only the base version of `fixture_interface` | One | `checks_changed`. The edited suite has no evidence. |
+| Open a new PR with a cherry-picked commit that has an open blocking finding | None yet: blocked | The finding is in the candidate. A repair comes first, and then a review with at least the earlier floor. |
+| Change an expected value in an existing test because it was wrong | One | `checks_changed`. The edit can be correct, but the proof is missing. |
 | The ticket says "routine", and the diff changes `src/policy.rs`. The contract evidence is the same as above. | One | `authority`. The diff overrides the ticket. |
 | Change this section | One | `authority` |
 | Add a field to the output of `get_workflow_status`. The ticket declares no signal, the path is routine and new tests cover the field. | Two | `public_contract`. Tests of the new field do not make the contract unchanged. |
-| Change code behind an error message that no assertion compares in full | Two | `public_contract`, because the evidence is missing |
+| Change code behind an error message that no assertion compares in full | First supplement. Then not required or two. | An added assertion that passes on base and head completes the evidence. Without it, `public_contract`. |
 | A repair removes the migration from a PR that had a round with two reviewers | Two | Reviewer floor. The same diff in a PR that has no earlier round and follows no such PR is decided from its other inputs. |
+| A follow-up corrects a README sentence after a PR with two reviewers. Both diffs share no path, and the open risks are linked. | Not required | Independent follow-up with a recorded proof |
+| A follow-up contains the remaining part of a split change and shares a path with the first PR | Two | Independence is not proven, so the floor stays |
 
 ## Public change and review
 
@@ -261,6 +391,7 @@ Reevaluate checks, the review decision and the owner decision after a newer resu
 
 - **Recheck.** When only the base, PR identity, evidence set, check results or policy moved, every required reviewer may confirm the new binding as a recheck of the same round.
 - **Full round.** A changed patch, acceptance or reviewer set needs a full round if a review is required.
+- **Repeated finding.** When the same class of finding appears in a second full round or a second PR, add a deterministic prevention: a test, a lint, or a type or module boundary. Use the first one that covers the whole class. If it is outside the scope, link a follow-up. A prevention does not close the finding.
 - **Ceiling.** Three full rounds is the maximum, not a target. After that, record the follow-up and obtain the applicable owner decision. That decision is a disposition. It does not authorize a merge, and it does not turn a blocking finding or missing evidence into a pass.
 
 Address actionable findings and report pending items. The owner merges after the required checks and decision. "Review not required" never replaces the owner decision.
