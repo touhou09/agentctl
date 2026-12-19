@@ -38,7 +38,7 @@ These scenarios describe current behavior. Each test starts a real local process
 
 | ID and kind | Given | When | Then | Assertion |
 | --- | --- | --- | --- | --- |
-| E1, happy | The fixture project `demo-project` | The CLI and the MCP tool read the status, before and after previews | Both return the same JSON with `source: "fixture"` and `phase: "awaiting_owner"`. The previews do not change it. | `cli_and_stdio_use_the_same_machine_readable_fixture_contract` |
+| E1, happy | The fixture project `demo-project` | The CLI reads the status once and makes one preview. Then one MCP session reads the status, makes several previews and reads the status again. | The CLI status has `source: "fixture"` and `phase: "awaiting_owner"`. The first MCP status and the same MCP preview equal the CLI results. The last MCP status still equals that status. The CLI does not read the status again. | `cli_and_stdio_use_the_same_machine_readable_fixture_contract` |
 | E2, negative | An MCP session whose client claims to be the owner | The client calls the tool `approve` | JSON-RPC error `-32602` with the request ID and no `result` | `stdio_rejects_unsupported_tools_methods_and_capability_claims` |
 | E3, boundary | A new MCP process | The client sends a frame of exactly 16 KiB, or one byte more | The exact limit gets a normal result and exit status zero. One byte more gets error `-32600`, the connection closes, and the exit status is nonzero. | `stdio_enforces_size_and_delimiter` |
 | E4, recovery | An MCP process that received invalid JSON and a failed `initialize` | The client completes a valid handshake and reads the status | The earlier requests got errors, and `tools/list` got `-32000`. After the handshake, the status is the expected fixture. | `malformed_frames_do_not_advance_lifecycle_or_leak_arguments` |
@@ -175,12 +175,22 @@ The highest matching level applies.
 
 | Level | Signals |
 | --- | --- |
-| Two independent reviewers | `migration`: stored data or its schema changes. `personal_data`: personal data is read, stored or sent. `public_contract`: CLI or MCP arguments, output, errors or documented limits change. |
+| Two independent reviewers | `migration`: stored data or its schema changes. `personal_data`: personal data is read, stored or sent. `public_contract`: CLI or MCP arguments, output, errors or documented limits change, or there is no evidence that they are unchanged. |
 | One independent reviewer | `unclear`: the risk is unclear, or an input is missing. `boundary`: behavior changes across components or processes. `concurrency`. `recovery`. `authority`: permissions, grants, Gates or this review policy. `checks_changed`: an existing test or a CI check is changed, removed or weakened. `uncovered`: a scenario has no automated assertion, for example because the change is hard to test. |
-| Review not required | No signal above, and the whole change is routine: internal implementation behind stable contracts, a simple fix, a refactor or low-risk documentation. Every scenario is objective and has a passing assertion. |
+| Review not required | No signal above, and the whole change is routine: internal implementation behind stable contracts, a simple fix, a refactor or low-risk documentation. Every scenario is objective and has a passing assertion. Evidence shows that the public contract is unchanged. The PR has no reviewer floor. |
 
 - Only adding tests is not `checks_changed`. An edit of an existing test is, because the diff alone does not prove that the test is still as strict.
 - Low-risk documentation describes existing behavior. Its assertion can be a command with a result to compare. A document that changes a policy, a contract, or a security or recovery instruction is not low-risk.
+- Two reviewers must use different model families. The same family from two providers is not independent. If two families are not available, the review stays missing.
+
+### Contract evidence
+
+A harmless path, a ticket that declares no signal and passing new tests do not show that the contract is unchanged. One of these does:
+
+- The diff changes only tests, or documents that do not define a contract. It changes no code, build file or script. An edited test is still `checks_changed`.
+- The contract assertions of the base pass on the head without an edit, and they compare the whole value of every output, error and limit that the change can affect.
+
+An assertion that reads only one field does not prove the rest of the output. If it is not certain what the change can affect, the evidence is missing and the signal is `public_contract`.
 
 ### Inputs
 
@@ -190,8 +200,12 @@ The highest matching level applies.
 | Actual diff | `git diff --name-status <base>...<head>` and the changed lines. It overrides the ticket when it shows a higher level. |
 | Policy | This section, as it is in the base revision. A change cannot lower its own level. |
 | Coverage | Each scenario ID with its assertion and the result on the exact head |
+| Contract | The [contract evidence](#contract-evidence) for the exact base and head |
+| PR history | The reviewer floor: the highest number of reviewers in any earlier round of this PR |
 
-The same inputs give the same level. The confidence of the author is not an input. Anyone can raise the level. Nobody lowers it by judgment. After a review round has started, the level of that PR does not fall.
+The same inputs give the same level. The confidence of the author is not an input. Anyone can raise the level. Nobody lowers it by judgment.
+
+The **reviewer floor** stays with the PR, also after a repair and in later work on the same PR. A follow-up PR starts with the floor of the PR that it follows. Two equal diffs can therefore have different levels when only one PR had a review round. Name the earlier round in the record. The floor sets only the number of reviewers. Checks, verdicts and the owner decision must still be current for the new head.
 
 ### Outcomes
 
@@ -202,7 +216,10 @@ Record exactly one outcome for the final candidate.
 | Not required | The decision and its inputs are recorded. No reviewer ran. Never report this as a passed review. |
 | Passed | Every required reviewer settled with an applicable passing verdict |
 | Blocked | A required reviewer has an open blocking finding |
+| Exhausted | Three full rounds are used, no blocking finding is open, and no passed round applies to the current patch |
 | Missing or inconclusive | A review is required and a usable verdict is missing, or there is no decision record. This is never "not required". |
+
+Only "not required" and "passed" can go to the owner for acceptance. "Blocked" after three rounds and "exhausted" go to the owner for a disposition: a follow-up or a stop. A disposition does not authorize a merge.
 
 Use this record in the PR:
 
@@ -213,20 +230,24 @@ Ticket: routine fix, no declared signal
 Diff: src/router.rs (internal), tests/fixture_interface.rs (only additions)
 Policy: docs/development-workflow.md at the base
 Coverage: S1 -> <test name>, S2 -> <test name>, all passed in scripts/ci.sh at the head
+Contract: unchanged, <contract test names> of the base pass without an edit and compare the whole affected output
+PR history: no earlier review round, no reviewer floor
 ```
 
 ### Examples
 
 | Change | Decision | Reason |
 | --- | --- | --- |
-| Rename a private function. The existing tests pass without an edit. | Not required | Refactor behind a stable contract |
+| Rename a private function. The contract assertions of the base pass without an edit and compare the whole affected output. | Not required | Refactor with evidence of an unchanged contract |
 | Correct a wrong sentence about existing behavior in the README | Not required | Low-risk documentation. A command shows the behavior. |
-| Fix an internal error and add a test that failed before | Not required | Simple fix, every scenario covered |
+| Fix an internal fault and add a test that failed before. The contract evidence is the same as above. | Not required | Simple fix, every scenario covered |
 | The same fix without an assertion for one scenario | One | `uncovered`. Adding the assertion first removes the signal. |
 | Relax an assertion in `tests/fixture_interface.rs` | One | `checks_changed` |
-| The ticket says "routine", and the diff changes `src/policy.rs` | One | `authority`. The diff overrides the ticket. |
+| The ticket says "routine", and the diff changes `src/policy.rs`. The contract evidence is the same as above. | One | `authority`. The diff overrides the ticket. |
 | Change this section | One | `authority` |
-| Add a field to the output of `get_workflow_status` | Two | `public_contract` |
+| Add a field to the output of `get_workflow_status`. The ticket declares no signal, the path is routine and new tests cover the field. | Two | `public_contract`. Tests of the new field do not make the contract unchanged. |
+| Change code behind an error message that no assertion compares in full | Two | `public_contract`, because the evidence is missing |
+| A repair removes the migration from a PR that had a round with two reviewers | Two | Reviewer floor. The same diff in a PR that has no earlier round and follows no such PR is decided from its other inputs. |
 
 ## Public change and review
 
@@ -234,12 +255,12 @@ Screen staged changes, commit message and PR text against the locally maintained
 
 After opening a PR, record the local CI result for the exact head and the [review decision](#review-decision). If no review is required, the next step is the owner decision.
 
-If a review is required, start it only for the final candidate. Give each reviewer the signals that caused the review, the scenarios and the evidence, so that the review stays focused. Have the required independent reviewers inspect the exact repository/PR, target/base SHA, head SHA, requirements, security boundary and applicable checks. Two reviewers use different model families and do not see each other's findings. Record each reviewer's binding, settlement, findings, disposition and limits. Aggregate a round as passing only after all required reviewers have settled with applicable passing verdicts. Missing independent evidence is inconclusive.
+If a review is required, start it only for the final candidate. Give each reviewer the signals that caused the review, the scenarios and the evidence, so that the review stays focused. Have the required independent reviewers inspect the exact repository/PR, target/base SHA, head SHA, requirements, security boundary and applicable checks. Two reviewers use different model families, not only different providers, and do not see each other's findings. Record each reviewer's binding, settlement, findings, disposition and limits. Aggregate a round as passing only after all required reviewers have settled with applicable passing verdicts. Missing independent evidence is inconclusive.
 
 Reevaluate checks, the review decision and the owner decision after a newer result of a required check, and after changes to the PR target/base, head, acceptance, required evidence or relevant policy. A revoked Gate requires an actual fresh owner decision.
 
 - **Recheck.** When only the base, PR identity, evidence set, check results or policy moved, every required reviewer may confirm the new binding as a recheck of the same round.
 - **Full round.** A changed patch, acceptance or reviewer set needs a full round if a review is required.
-- **Ceiling.** Three full rounds is the maximum, not a target. After that, record the follow-up and obtain the applicable owner decision. That decision does not turn a blocking finding or missing evidence into a pass.
+- **Ceiling.** Three full rounds is the maximum, not a target. After that, record the follow-up and obtain the applicable owner decision. That decision is a disposition. It does not authorize a merge, and it does not turn a blocking finding or missing evidence into a pass.
 
 Address actionable findings and report pending items. The owner merges after the required checks and decision. "Review not required" never replaces the owner decision.
