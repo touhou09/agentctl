@@ -1,0 +1,200 @@
+# M1 workflow engine
+
+## Status
+
+M1 implements the [workflow](m0-architecture.md#workflow), the [review decision](m0-architecture.md#review-decision) and the [storage](m0-architecture.md#ownership-storage-and-recovery) of the M0 architecture as a Rust library.
+
+**Everything outside the library is simulated.** The tests supply every source fact, verification report, reviewer, owner decision and effect receipt. M1 reads no Orca runtime, Kanban or GitHub data, and it starts no agent. No CLI command and no MCP tool uses the library, so the contracts of the `agentctl` binary are the same as before.
+
+```text
+Observation                      pure, no IO, no clock
+(facts + merge state) ---> engine::decide ---> next value, effects, findings
+        ^                     |       |                     |
+        |                  rules.rs  review.rs              v
+   simulated             (one table) (decision,       Store: one SQLite
+   sources                            findings,       transaction per call
+        ^                             follow-up)            |
+        |                                                   v
+        +---- receipt <---- simulated authority <---- claimed effect
+```
+
+| File | Content |
+| --- | --- |
+| `src/workflow/policy.rs` | The complete policy snapshot and its validation |
+| `src/workflow/model.rs` | The workflow value, facts, reports, holds and effects |
+| `src/workflow/rules.rs` | Every phase rule in one table. Each guard is evaluated on its own. |
+| `src/workflow/review.rs` | Digests, review decision, finding reports, follow-up scope |
+| `src/workflow/engine.rs` | `decide`, `claim`, `settle_effect` and `recover` as pure functions |
+| `src/store.rs`, `src/migrations/` | Transactions, locks, queue order, ownership and versioned migrations |
+| `src/access.rs` | What a caller may ask of the Store |
+
+## Decisions that the design left open
+
+| Question | Decision in M1 |
+| --- | --- |
+| What does one call of the engine get? | An observation: one or more facts, and the merge state that was read after them. Without a readable merge state, a fact that would void an approval stays `pending`. |
+| Which rules run while a hold is open? | Rules 2, 7, 7a, 8a, 9, 10, 11, 13, 14 and 16 wait, because they use an attempt, a round or a Gate. All other rules run. |
+| Does an `absent` finding change the evidence digest? | No. It has no effect on the candidate, so a new finding in an unrelated PR does not void an approval. |
+| When does another open candidate learn about a changed finding? | In the transaction that changes the finding. If the candidate has a round, a Gate or an approval, it waits for a read of its merge state and then X7 applies. |
+| Can a merge be accepted while a hold `conflict` is open? | No. Evidence in conflict cannot show that the approval was valid. |
+| What follows an effect that the authority did not apply? | After an unknown result, the proof clears the hold and the same work is planned again. After a direct refusal, hold `prerequisite` names the effect. A ticket write always opens `ticket_write`. Neither uses another attempt. |
+| Who may report a Gate decision? | Only the owner. M3 must prove that a native Gate shows who decided before an operator can report one. |
+| What if another open workflow has the PR? | Rule 4 does not run. Hold `conflict` opens, and it clears when the other workflow has ended. |
+| What happens to a planned effect that is no longer needed? | It gets the state `dropped` and stays in the table |
+
+## Scenario and test map
+
+Each test asserts the expected state or the rules that ran. `tests/workflow/traceability.rs` compares this map with the architecture and with the test sources. It fails if a case, rule or hold has no row, or if a named test does not exist.
+
+Run all of them with `cargo +stable test --locked --lib --test workflow`.
+
+### Acceptance cases
+
+| Case | Test |
+| --- | --- |
+| A1 | `a01_a_check_that_passed_before_the_settlement_is_used_on_entry` |
+| A2 | `a02_the_reverse_order_waits_for_the_started_run_and_gives_the_same_result` |
+| A3 | `a03_polling_the_same_check_again_changes_nothing` |
+| A4 | `a04_a_failed_check_leads_to_a_repair_or_a_hold_in_both_orders` |
+| A5 | `a05_a_check_on_another_head_does_not_count` |
+| A6 | `a06_a_check_without_a_run_is_requested_once_or_opens_a_hold` |
+| A6a | `a06a_a_run_that_starts_on_its_own_drops_the_request_or_is_followed_by_a_newer_one` |
+| A7 | `a07_a_failed_attempt_never_makes_the_open_pr_a_candidate` |
+| A8 | `a08_a_failed_rerun_voids_the_approval_and_a_later_merge_is_not_accepted` |
+| A9 | `a09_a_passed_rerun_needs_a_recheck_and_a_new_decision` |
+| A10 | `a10_a_rerun_that_started_before_the_merge_prevents_the_delivery_in_both_orders` |
+| A11 | `a11_a_rerun_after_the_merge_is_recorded_and_does_not_undo_the_delivery` |
+| A11a | `a11a_an_unknown_order_never_helps_acceptance` |
+| A11b | `a11b_without_a_merge_state_the_new_result_stays_pending` |
+| A12 | `a12_an_older_attempt_that_arrives_late_changes_nothing` |
+| A13 | `a13_the_first_attempt_can_be_the_only_one` |
+| A14 | `a14_a_blocking_finding_without_attempts_holds_for_the_owner` |
+| A15 | `a15_a_repair_outside_the_admitted_scope_is_not_dispatched` |
+| A16 | `a16_one_granted_attempt_gives_exactly_one_repair` |
+| A17 | `a17_a_moved_base_keeps_the_finding_and_the_hold` |
+| A17a | `a17a_a_passed_rerun_does_not_remove_the_finding` |
+| A18 | `a18_a_settlement_or_decision_before_the_receipt_waits_for_it` |
+| A19 | `a19_a_rerun_during_the_first_round_needs_a_second_round` |
+| A20 | `a20_two_jobs_of_one_run_are_two_facts` |
+| A21 | `a21_a_rerun_of_one_job_keeps_the_result_of_the_other` |
+| A22 | `a22_a_routine_change_with_complete_evidence_needs_no_review` |
+| A23 | `a23_each_missing_or_unclear_input_needs_one_reviewer` |
+| A24 | `a24_a_migration_needs_two_slots_or_holds` |
+| A25 | `a25_new_evidence_or_a_moved_base_needs_a_new_decision_and_gate` |
+| A26 | `a26_no_reviewer_starts_while_a_check_is_missing_running_or_failed` |
+| A27 | `a27_a_reviewer_without_a_usable_verdict_is_neither_passed_nor_not_required` |
+| A28 | `a28_a_repair_cannot_remove_the_reviewers_that_the_pr_needed` |
+| A29 | `a29_a_restart_uses_the_stored_decision_and_repeats_no_effect` |
+| A30 | `a30_a_changed_contract_needs_two_reviewers_on_a_routine_path` |
+| A31 | `a31_incomplete_contract_evidence_counts_as_a_changed_contract` |
+| A32 | `a32_a_later_workflow_on_the_same_pr_keeps_the_reviewer_floor` |
+| A33 | `a33_two_slots_need_two_known_model_families` |
+| A34 | `a34_a_finding_in_round_three_leads_to_a_disposition` |
+| A35 | `a35_a_new_patch_after_three_rounds_is_exhausted` |
+| A35a | `a35a_old_answers_do_not_resolve_a_finding_for_a_new_head` |
+| A36 | `a36_an_incomplete_contract_report_is_supplemented_first` |
+| A37 | `a37_after_the_supplement_the_report_decides_and_there_is_no_second_one` |
+| A38 | `a38_no_supplement_if_it_cannot_avoid_the_two_reviewers` |
+| A39 | `a39_a_proven_edit_of_a_test_adds_no_signal` |
+| A39a | `a39a_a_base_run_of_another_suite_proves_nothing` |
+| A40 | `a40_a_proven_independent_follow_up_is_decided_from_its_own_inputs` |
+| A41 | `a41_a_follow_up_without_the_proof_keeps_the_earlier_floor` |
+| A42 | `a42_a_copy_of_a_change_with_a_finding_is_blocked_under_a_new_sha` |
+| A42a | `a42a_an_edited_copy_or_an_incomplete_comparison_needs_a_review_round` |
+| A42b | `a42b_every_slot_must_answer_the_finding` |
+| A42c | `a42c_a_new_sha_with_the_same_change_stays_blocked` |
+| A42d | `a42d_an_answer_for_one_pr_never_changes_the_finding_of_another` |
+| A42e | `a42e_an_accepted_fix_counts_only_where_the_base_contains_it` |
+| A42f | `a42f_a_finding_that_still_blocks_a_copy_also_blocks_the_copies_of_that_copy` |
+| A42g | `a42g_the_paths_of_the_fix_count_and_not_only_the_paths_of_the_finding` |
+| A43 | `a43_the_repair_brief_has_short_outputs_and_a_reference_to_the_log` |
+| A44 | `a44_a_repeated_class_of_finding_needs_a_prevention` |
+
+### Rules
+
+Rules that an acceptance case covers name that test.
+
+| Rule | Test |
+| --- | --- |
+| 1 | `r01_admission_needs_a_complete_request_and_a_valid_policy` |
+| 2 | `r02_the_first_attempt_waits_for_the_brief_and_the_support_roles` |
+| 2a | `a13_the_first_attempt_can_be_the_only_one` |
+| 3 | `r03_the_receipt_must_match_worker_checkout_model_and_effort` |
+| 4 | `a01_a_check_that_passed_before_the_settlement_is_used_on_entry` |
+| 5 | `r05_a_success_that_the_source_does_not_confirm_is_a_failed_attempt`, `a07_a_failed_attempt_never_makes_the_open_pr_a_candidate` |
+| 6 | `a06_a_check_without_a_run_is_requested_once_or_opens_a_hold` |
+| 7 | `a04_a_failed_check_leads_to_a_repair_or_a_hold_in_both_orders` |
+| 7a | `a36_an_incomplete_contract_report_is_supplemented_first` |
+| 8 | `a04_a_failed_check_leads_to_a_repair_or_a_hold_in_both_orders` |
+| 8a | `a22_a_routine_change_with_complete_evidence_needs_no_review` |
+| 9 | `a09_a_passed_rerun_needs_a_recheck_and_a_new_decision` |
+| 10 | `a19_a_rerun_during_the_first_round_needs_a_second_round` |
+| 11 | `a35_a_new_patch_after_three_rounds_is_exhausted` |
+| 12 | `r12_one_pass_waits_for_the_other_slot` |
+| 13 | `a16_one_granted_attempt_gives_exactly_one_repair` |
+| 13a | `a14_a_blocking_finding_without_attempts_holds_for_the_owner` |
+| 14 | `a34_a_finding_in_round_three_leads_to_a_disposition` |
+| 15 | `a27_a_reviewer_without_a_usable_verdict_is_neither_passed_nor_not_required` |
+| 16 | `r12_one_pass_waits_for_the_other_slot` |
+| 17 | `a09_a_passed_rerun_needs_a_recheck_and_a_new_decision` |
+| 18 | `r18_an_approved_artifact_is_delivered_without_a_merge` |
+| 19 | `r19_a_declined_gate_returns_to_planning_and_waits_for_the_owner` |
+| 20 | `a34_a_finding_in_round_three_leads_to_a_disposition` |
+| 21 | `a11_a_rerun_after_the_merge_is_recorded_and_does_not_undo_the_delivery` |
+| 22 | `r22_a_pr_closed_without_a_merge_waits_for_the_owner` |
+| 23 | `r23_the_ticket_completes_the_workflow_whoever_moved_it` |
+| 24 | `r24_a_stop_waits_for_every_live_attempt` |
+| X1 | `x1_a_merge_before_the_approval_or_of_another_head_is_not_accepted` |
+| X2 | `x2_same_head_retarget_and_policy_change_void_the_approval`, `x2_a_changed_acceptance_needs_a_new_decision` |
+| X3 | `x3_a_gate_revoked_before_the_merge_prevents_the_delivery` |
+| X4 | `x4_a_stop_after_the_delivery_keeps_the_receipt` |
+| X5 | `hold_effect_unknown_needs_the_receipt_or_the_proof_that_nothing_happened` |
+| X6 | `hold_prerequisite_names_the_item_and_needs_evidence_for_exactly_it` |
+| X7 | `a25_new_evidence_or_a_moved_base_needs_a_new_decision_and_gate` |
+
+### Holds
+
+Each test opens the hold, shows that wrong evidence does not clear it or that effects stop, and clears it.
+
+| Hold | Test |
+| --- | --- |
+| `attempt_failed` | `hold_attempt_failed_needs_proof_and_a_remaining_attempt` |
+| `effect_unknown` | `hold_effect_unknown_needs_the_receipt_or_the_proof_that_nothing_happened` |
+| `prerequisite` | `hold_prerequisite_names_the_item_and_needs_evidence_for_exactly_it` |
+| `conflict` | `hold_conflict_is_cleared_by_the_value_of_the_source` |
+| `foreign_change` | `hold_foreign_change_needs_the_decision_on_exactly_that_change` |
+| `review_inconclusive` | `hold_review_inconclusive_needs_an_allowed_replacement_for_the_slot` |
+| `owner_direction` | `hold_owner_direction_stays_while_the_instruction_does_not_help` |
+| `unaccepted_merge` | `hold_unaccepted_merge_stops_the_rules_until_the_owner_decides` |
+| `ticket_write` | `hold_ticket_write_keeps_the_delivery_and_needs_the_owner_or_the_ticket` |
+
+### Exit criteria of M1
+
+| Criterion | Test |
+| --- | --- |
+| At most one phase rule matches | `at_most_one_phase_rule_matches_any_view`, over every combination of the guard inputs. `verification_and_a_settled_round_always_have_exactly_one_next_step` |
+| Same inputs and history, same decision | `equal_inputs_give_an_equal_decision_and_only_the_history_can_differ` |
+| The floor never falls, no round has zero slots, three rounds at most | `no_sequence_of_facts_breaks_the_limits`, `the_schema_protects_counters_floors_findings_and_locks` |
+| A `Disposition` Gate never leads to `AwaitingMerge` | `a_disposition_gate_never_leads_to_a_merge_or_a_delivery`, `a34_a_finding_in_round_three_leads_to_a_disposition` |
+| Duplicate and conflicting keys | `a03_polling_the_same_check_again_changes_nothing`, `hold_conflict_is_cleared_by_the_value_of_the_source`, `an_admission_is_repeated_by_key_and_refused_with_other_arguments` |
+| A → B → A | `x2_a_head_that_moves_and_returns_is_three_facts` |
+| Late verdicts | `a19_a_rerun_during_the_first_round_needs_a_second_round` |
+| Recheck without a new round | `a09_a_passed_rerun_needs_a_recheck_and_a_new_decision` |
+| At most one supplement | `a37_after_the_supplement_the_report_decides_and_there_is_no_second_one` |
+| Same-head retarget and policy change | `x2_same_head_retarget_and_policy_change_void_the_approval` |
+| Gate revoked before an observed merge | `x3_a_gate_revoked_before_the_merge_prevents_the_delivery` |
+| Late discovery of a merge or a doubt | `a_merge_found_late_is_judged_by_the_record_as_of_the_merge`, `hold_unaccepted_merge_stops_the_rules_until_the_owner_decides` |
+| Concurrent claims | `only_one_of_many_concurrent_callers_claims_an_effect`, `concurrent_facts_are_all_kept_and_a_duplicate_is_applied_once`, `conflicting_effects_of_two_workflows_run_in_queue_order` |
+| A crash around each effect step | `a_crash_around_each_step_of_an_effect_never_repeats_it`, `a29_a_restart_uses_the_stored_decision_and_repeats_no_effect` |
+| Delivery stored before the ticket write | `the_delivery_is_stored_before_any_ticket_write` |
+| Replay | `the_stored_state_is_complete_and_a_replay_gives_the_same_value` |
+| Migration and transaction rollback | `a_failed_migration_rolls_back_to_the_old_version_and_can_run_again`, `a_failure_inside_the_transaction_changes_nothing` |
+
+## Limits
+
+- The reports are input. M1 derives `carried`, `undecided`, `absent`, `independent` and `uncertain` from simulated diff facts. It reads no Git repository. M2 must prove that real diffs produce these facts.
+- A crash is simulated: the test drops the process state between two steps and opens the same file again, or a trigger aborts a transaction. No test kills a process or cuts the power.
+- The concurrency tests use threads with separate connections to one file on the local machine. They do not cover a network file system.
+- The Store loads the whole PR history and all findings of one repository for each call. This is simple and correct, and it gets slower with a long history.
+- An effect of a workflow with an open hold keeps its place in the global queue. It can delay a conflicting effect of another workflow, for example on the same ticket.
+- The guards of the real authorities are not proven. They belong to M3 and M4. See [Guards](m0-architecture.md#guards-that-must-be-proven-first).

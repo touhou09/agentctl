@@ -6,6 +6,8 @@
 
 M0 ships a fixture CLI, an opt-in local stdio MCP server, the typed Command Router and the first part of the shared policy contract. All data is synthetic. The Workflow Engine, SQLite storage and every adapter to a live system are designs in this document. Their status is marked **planned**.
 
+M1 implements the project policy, the review decision, the Workflow Engine and the Store as a library with simulated input. No CLI command or MCP tool uses it. The [M1 document](m1-workflow-engine.md) has the test map, the decisions that this design left open, and the limits.
+
 M0.5 adds only design: the verification module, the comparison of a candidate with its base, the scope of a follow-up and the optional [incident extension](incident-extension.md) for a running service. It adds no command, adapter or live capability.
 
 ### Authorities
@@ -41,15 +43,15 @@ flowchart LR
     Incident -.-> Store
 ```
 
-Solid lines exist in M0. Dotted lines are planned or design only.
+Solid lines exist in M0. Dotted lines are planned or design only. The Workflow Engine and the Store exist since M1, but no dotted line between them and an entry point or a source does.
 
 | Component | Contract |
 | --- | --- |
 | Entry points (`main.rs`, `mcp.rs`) | Decode a bounded request. Choose the `Grant` before reading any request content. Return typed JSON. |
 | Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`. Check the grant, then call one handler. Handlers for status and preview have no write access. |
 | Policy Engine (`policy.rs`) | Answer whether a grant permits an operation and covers a project. Refuse everything that is not listed. |
-| Workflow Engine (planned) | A pure function: `decide(&Workflow, &Fact) -> Decision`. A `Decision` holds the next workflow value and a list of typed effect intents. It performs no IO. |
-| Store (planned) | Commit a fact, the next workflow value and its effect intents in one transaction. |
+| Workflow Engine (library, M1) | A pure function: `decide(&Workflow, &Observation) -> Decision`. An observation holds facts and the merge state that was read after them. A `Decision` holds the next workflow value with its typed effect intents. It performs no IO. |
+| Store (library, M1) | Commit a fact, the next workflow value and its effect intents in one transaction. |
 | Verification module (planned) | Read the Feature Map, compare a candidate with its base, and report results per scenario for one subject. It decides no phase. See [Verification](#verification-planned). |
 | Incident engine (optional, M6) | A second pure function with its own lifecycle. It shares the Store, the Policy Engine and the Feature Map. It cannot change a development workflow. See the [incident extension](incident-extension.md). |
 | Effect executor and adapters (planned) | Claim one eligible effect, apply it through the authority's own guard, and record the receipt. |
@@ -81,7 +83,7 @@ From M1 the grant is derived from the channel, the authenticated principal and t
 
 An external client can never reach the effect executor. Real intake starts when the owner admits a request through the native path. See the [MCP contract](gemini-mcp.md) and the [HTTPS bridge assessment](https-bridge-design.md).
 
-### Project policy (planned)
+### Project policy
 
 Each project has one owner-controlled policy file. It lives outside the repositories that workers edit, so a branch cannot change its own rules. Admission stores a snapshot and its digest.
 
@@ -108,6 +110,7 @@ Each project has one owner-controlled policy file. It lives outside the reposito
   "contract_check": "contract",
   "max_attempts": 4,
   "check_timeout_minutes": 60,
+  "request_checks": true,
   "allow_paid_api": false
 }
 ```
@@ -116,8 +119,10 @@ Each project has one owner-controlled policy file. It lives outside the reposito
 - There is no downgrade, substitution or paid fallback. Only the owner changes a pin, and the new policy digest invalidates earlier evidence.
 - A reviewer must be a different agent session from every implementation attempt in the workflow. The policy can also require a different model family.
 - `lead` is used only when two or more owned workstreams must be ordered. `research` is used only when a material unknown blocks the brief. Both are `null` by default.
-- `reviewers` lists the available slots in order. The [review decision](#review-decision-planned) says how many of them a candidate needs. It can be none.
+- `reviewers` lists the available slots in order. The [review decision](#review-decision) says how many of them a candidate needs. It can be none.
 - `review_paths` maps changed paths to review signals. It can add a signal. It cannot remove a signal or lower the level of one. `routine` means only that the path itself adds no signal. The owner uses it only for code that cannot touch stored data, personal data, permissions, concurrency or recovery. It says nothing about the public contract.
+- A path pattern is an exact path, or a directory followed by `/**`. Any other form makes the policy invalid.
+- `request_checks` permits the engine to request a required check that has no run. Without the field it is not permitted.
 - `family` is the model family that the owner assigned to the pinned model. The same family from two providers is still one family. The engine never takes the family from a reviewer.
 - `contract_check` names the required check of the verification module. It compares the public contract with the base and judges edits of existing tests. See [Verification](#verification-planned).
 - Production sources are not part of this file. The incident extension has its own [policy](incident-extension.md#incident-policy), grant and digest.
@@ -165,10 +170,10 @@ For every candidate, the verification module compares each **open** finding, whi
 - `fixed` from every slot of a completed round also stores the named change as an accepted fix of the source finding. `still blocking` is a blocking finding for rules 13 and 14. It adds the change of this candidate to the source finding, so a copy of it is `carried` too.
 - A finding is **resolved for a candidate** when it is `absent` or withdrawn, or when every slot of a completed round answered `fixed` or `does not apply` for exactly this head or artifact. Only this candidate can then go on. A copy of the original change on any later PR is `carried` again.
 - A new head is a new candidate: its report is computed again, and old answers do not count. After a moved base or a CI rerun, every slot repeats its answer in the recheck (rule 9).
-- The reports are part of the evidence digest. If a source finding is added, extended or withdrawn, the report of every open candidate is computed again. A changed report counts as a newer check result (X7).
+- Each report except `absent` is part of the evidence digest. An `absent` finding has no effect on the candidate, so it voids nothing. If a source finding is added, extended or withdrawn, the report of every open candidate is computed again. A changed report counts as a newer check result (X7).
 - The transaction that closes a round stores the answers and the change of the source finding. A restart reads both records and gives the same report.
 
-### Review decision (planned)
+### Review decision
 
 Local checks run for every candidate. A reviewer is a model call, so it runs only when the review decision requires it. The decision is a pure function of the six inputs below. No model and no caller makes it.
 
@@ -213,7 +218,7 @@ With `independent`, the engine decides from the follow-up's own inputs. With `no
 
 The open risks stay linked in both cases. The review brief and the owner Gate show them. Independence does not close them, and the earlier PR keeps its floor.
 
-## Workflow (planned)
+## Workflow
 
 ### Model
 
@@ -351,7 +356,7 @@ A merge is judged by the approval and evidence that were valid when GitHub merge
 1. **Read the merge state first.** Before sync applies X2, X3 or X7, and before it claims a repair, supplement, recheck, check request or Gate request for code, it reads the merge state of the PR. This read starts after the read that returned the new fact. A merge that came before a rerun is therefore visible. If the merge state cannot be read, the new fact stays `pending`, X6 opens hold `prerequisite`, and no effect starts.
 2. **Split at the merge.** If the PR is merged, sync also reads the Gate and the required checks. It applies the facts dated before the merge in source order, then the merge, then the later facts. For the facts before the merge, only X2, X3, X7 and the owner decision rules 17 and 19 run. Rules 6–16 do not run, so this step plans no repair, review or Gate and uses no attempt.
 3. **Judge.** Rule 21 accepts the merge if the workflow is in `AwaitingMerge` at that point, with the bound PR, base and head. Otherwise X1 applies. Accepting stores the approval, binding and evidence as of the merge in the delivery receipt.
-4. **Uncertain order.** If the source cannot order a fact and the merge, the fact is placed where it does not help acceptance. A check attempt, revocation or binding change counts as earlier. An approval counts as later. The merge is then not accepted, and the owner decides.
+4. **Uncertain order.** If the source cannot order a fact and the merge, the fact is placed where it does not help acceptance. A check attempt, revocation or binding change counts as earlier. An approval counts as later. The merge is then not accepted, and the owner decides. The same applies while hold `conflict` is open.
 
 Later facts cannot undo an accepted delivery. A rerun that starts after the merge and fails is recorded and shown in the status. It causes no X7, no repair and no change to the delivery.
 
@@ -366,7 +371,7 @@ In every case the merge itself stays recorded as a fact. A merged PR produces a 
 
 ### Holds
 
-A hold stops effects. It does not stop facts, and it does not hide the phase. Only `unaccepted_merge` also stops the rules, as described above. Reads continue. When the last hold is cleared, the engine applies the phase rules to the stored evidence and plans the effects that the phase still needs. One effect ignores holds: a native stop that the owner requested. It still respects conflict locks.
+A hold stops effects. It does not stop facts, and it does not hide the phase. Only `unaccepted_merge` also stops the rules, as described above. Reads continue. When the last hold is cleared, the engine applies the phase rules to the stored evidence and plans the effects that the phase still needs. A rule that uses an attempt, a round or a Gate (2, 7, 7a, 8a, 9, 10, 11, 13, 14 and 16) also waits until then. One effect ignores holds: a native stop that the owner requested. It still respects conflict locks.
 
 | Hold | Cleared by |
 | --- | --- |
@@ -418,7 +423,7 @@ The engine stores the delivery receipt before it plans any ticket write. For cod
 
 ### Acceptance cases
 
-M1 must test at least these cases. "Same result" means an equal phase, binding, evidence, counters, holds and delivery, and the same effects that are not dropped. The journal order can differ. All cases are planned, and M1 uses simulated reports and effects. In A1–A21 the review decision is `required`, and no supplement is possible. The [development workflow](development-workflow.md#worked-examples) shows how to write a case as a scenario.
+M1 must test at least these cases. "Same result" means an equal phase, binding, evidence, counters, holds and delivery, and the same effects that are not dropped. The journal order can differ. M1 uses simulated reports and effects. The [test map](m1-workflow-engine.md#acceptance-cases) names the test of each case. In A1–A21 the review decision is `required`, and no supplement is possible. The [development workflow](development-workflow.md#worked-examples) shows how to write a case as a scenario.
 
 | # | Given | Order of facts | Expected |
 | --- | --- | --- | --- |
@@ -480,7 +485,7 @@ M1 must test at least these cases. "Same result" means an equal phase, binding, 
 | A43 | A required check fails with 3 failures and a log of 5 MB | Rule 7 plans the repair | The brief has the failed scenarios, short output, the total of 3 and a reference to the log. All required checks run on the new candidate. |
 | A44 | A finding has the same class as a finding of an earlier full round | The round closes with the finding open | The finding needs a `prevention`, in the repair brief or as a linked follow-up. A prevention does not resolve it. |
 
-## Ownership, storage and recovery (planned)
+## Ownership, storage and recovery
 
 ### Ownership
 
@@ -497,12 +502,12 @@ A timeout, an expired local lease or a missing observation does not prove that a
 | `workflows` | `workflow_id`. Phase, `version`, binding digest, evidence digest, policy digest, `attempts_used`, `rounds_used <= 3`, and the serialized workflow value |
 | `facts` | Unique `(workflow_id, fact_key)`. Payload digest, source receipt, outcome (`applied`, `pending`, `late` or `not_applicable`), resulting version |
 | `commands` | Unique `(principal, project_id, operation, idempotency_key)`. Argument digest and stored outcome |
-| `effects` | `effect_id`, unique `(workflow_id, sequence)`, global queue order. Expected identity and version, state (`planned`, `in_flight`, `unknown`, `applied`, `not_applied`), receipt |
+| `effects` | `effect_id`, unique `(workflow_id, sequence)`, global queue order. Expected identity and version, state (`planned`, `in_flight`, `unknown`, `applied`, `not_applied`, `dropped`), receipt |
 | `effect_locks` | Unique active lock per conflict scope: a worktree, a PR or a ticket |
 | `ownership` | Unique active row per `(runtime_id, worktree_id)` across projects |
 | `pr_reviews` | Unique `(repository, pull_request)`. Reviewer floor (0, 1 or 2) that never falls, the workflow and round that set it, the earlier PR with the follow-up report and open risks, and at most one nonterminal workflow. It outlives the workflow. |
 | `findings` | Unique `finding_id`, found by repository. The source finding: PR, round, reviewer and class, each change on which it blocks, paths and Feature Map entries, accepted fixes, withdrawal. It outlives its PR. An answer for another candidate never deletes or ends it. |
-| `finding_answers` | Unique `(finding_id, repository, pull_request, head SHA, round, slot)`, or the artifact digest instead of PR and head. Answer, reason, binding and evidence digest. |
+| `finding_answers` | Unique `(finding_id, repository, pull_request, head SHA, round, slot, binding digest, evidence digest)`, or the artifact digest instead of PR and head. Answer and reason. A recheck repeats an answer for new digests. |
 | `evidence` | Unique `(project_id, subject, check, run ID, attempt, job ID)`. Reports of the verification module, scenario and assertion references, command, tool versions, log reference. No log text. |
 | `deliveries` | `workflow_id`, and unique `(repository, pull_request)` or artifact digest |
 

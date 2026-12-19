@@ -15,9 +15,12 @@ target/debug/agentctl mcp --stdio --fixture < examples/mcp-session.jsonl
 
 All three commands use synthetic data. The preview is stateless. The optional MCP server exposes two read-only tools over local stdio and ends when its input closes. It has no runtime, ticket, filesystem, model, or GitHub integration. The CLI and the MCP server share one typed router and one grant check, and both refuse anything that is not listed.
 
+The M1 workflow engine and its SQLite store are a library in the same crate. They run only in tests with simulated sources and effects. No command uses them yet.
+
 ## Documentation
 
 - [M0 architecture and phased backlog](docs/m0-architecture.md)
+- [M1 workflow engine: status, test map and limits](docs/m1-workflow-engine.md)
 - [Reuse audit and migration plan](docs/reuse-and-migration.md)
 - [Gemini-facing MCP contract and compatibility](docs/gemini-mcp.md)
 - [Personal HTTPS MCP bridge assessment (design only)](docs/https-bridge-design.md)

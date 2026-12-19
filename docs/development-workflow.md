@@ -61,17 +61,17 @@ Evidence:    <full head SHA>, the command above, "1 passed; 0 failed"
 
 Check the number of tests in the result. A name that matches no test also exits zero, with `0 passed`.
 
-The acceptance cases in the [M0 architecture](m0-architecture.md#acceptance-cases) are **planned** for M1. The engine does not exist, so they have no command and no evidence today. For example, case A22 in the template:
+The acceptance cases in the [M0 architecture](m0-architecture.md#acceptance-cases) have tests since M1, with simulated sources, reports and effects. The [M1 test map](m1-workflow-engine.md#scenario-and-test-map) names the test of each case, rule and hold. No entry point reaches the engine yet, so these tests call the Store. For example, case A22 in the template:
 
 ```text
 ID and kind: A22, happy
-Status:      planned (M1)
+Status:      current (library with simulated input)
 Given:       a routine change, every scenario covered, attempt settled, PR open
 When:        the last required check passes
 Then:        phase AwaitingOwner, review decision not_required, rounds_used 0, no reviewer dispatch
-Assertion:   none yet
-Command:     none yet
-Evidence:    none yet
+Assertion:   tests/workflow/cases.rs, a22_a_routine_change_with_complete_evidence_needs_no_review
+Command:     cargo +stable test --locked --test workflow cases::a22_a_routine_change_with_complete_evidence_needs_no_review -- --exact
+Evidence:    <full head SHA>, the command above, "1 passed; 0 failed"
 ```
 
 ### Smoke and assertions
@@ -161,6 +161,7 @@ The Feature Map connects what a user can do with the code, the scenarios and the
 | F10. Opt-in boundary | Incomplete MCP flags, paths and unsupported CLI verbs produce nonzero exit with structured error | `cli_requires_explicit_fixture_scope_and_rejects_untrusted_arguments` |
 | F11. Reproducible example | Send the checked-in synthetic request file to executable and verify response IDs, list, status, preview and denied calls | `documented_session_is_reproducible` |
 | F12. Local CI | `scripts/ci.sh` runs every check and fails if one fails. The hook tests the exact pushed commit, skips deletions and refuses the push on failure. The installer preserves existing hooks and configuration. These checks run the scripts with a stub `cargo` or a stub check in temporary repositories. | `tests/local_ci.rs`: all tests |
+| F13. Workflow engine and storage (library, no entry point) | `Store` calls with simulated facts and receipts. One transaction per call, one rule per step, no repeated effect after a restart. | `tests/workflow/`: all tests, listed in the [M1 test map](m1-workflow-engine.md#scenario-and-test-map). Unit tests in `src/workflow/`, `src/store.rs` and `src/access.rs` |
 
 ### Worked entry
 
@@ -210,7 +211,7 @@ Give the agent that repairs a failure only what it needs: the failed check, the 
 
 ## Review decision
 
-Local checks always run. A model review runs only when this decision requires it. Today the author applies the table by hand and records the result in the PR. The automatic decision is [planned](m0-architecture.md#review-decision-planned).
+Local checks always run. A model review runs only when this decision requires it. Today the author applies the table by hand and records the result in the PR. The engine can compute the [automatic decision](m0-architecture.md#review-decision) from simulated input only. It needs the reports of M2 before it can replace the table.
 
 Decide once, for the **final candidate**: the implementation is finished, the PR is open, `scripts/ci.sh` passed on the clean exact head, and no known fix is pending. Do not call a reviewer for a single commit, a design or work in progress.
 
