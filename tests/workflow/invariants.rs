@@ -1391,6 +1391,8 @@ fn i03_a_finding_corrected_while_another_slot_is_open_stays() {
         );
         let w = world.wf(W);
         assert_eq!(classes(&w), ["bug"]);
+        let round = w.rounds.last().unwrap();
+        assert_eq!(round.outcome, Some(RoundOutcome::Blocked));
         if reruns == 0 {
             assert_eq!((w.phase, &w.gate), (Phase::Implementing, &None));
         } else {
@@ -2030,4 +2032,63 @@ fn i06_a_change_that_comes_back_through_another_pr_is_stored_once() {
         }
         assert_eq!(classes(&world.wf(W)), ["bug"]);
     }
+}
+
+#[test]
+fn i01_each_finding_of_one_read_has_the_date_of_its_own_fact() {
+    // An older fact that is new changes nothing for a later finding. With the merge of w2 in the
+    // same read, both facts are applied as one step.
+    for merged in [false, true] {
+        let mut world = two_prs(Some(1200), AUTHORITY);
+        let merge = world.merge_at(W, MERGED);
+        let state = if merged {
+            world.merge_at("w2", 2800)
+        } else {
+            MergeRead::Open
+        };
+        let blocking = world.verdict("w2", "review-a", vec![finding("bug", ROUTINE)], None);
+        let ticket = Body::Ticket {
+            ticket_id: "DEMO-w2".into(),
+            version: 7,
+            column: "Doing".into(),
+        };
+        let read = vec![fact(1500, ticket), fact(2500, blocking)];
+        world.see("w2", read, state);
+        assert_eq!(classes(&world.wf("w2")), ["bug"], "merged: {merged}");
+        world.see(W, Vec::new(), merge);
+        assert_accepted(&mut world);
+    }
+
+    // With two findings, the first one decides.
+    for dates in [[1500, 2500], [2500, 1500]] {
+        let mut world = two_prs(Some(1200), MIGRATION);
+        let merge = world.merge_at(W, MERGED);
+        let mut read = Vec::new();
+        for (slot, at) in ["review-a", "review-b"].into_iter().zip(dates) {
+            let raised = vec![finding(slot, ROUTINE)];
+            read.push(fact(at, world.verdict("w2", slot, raised, None)));
+        }
+        world.see("w2", read, MergeRead::Open);
+        world.see(W, Vec::new(), merge);
+        assert_unaccepted(&mut world);
+    }
+}
+
+#[test]
+fn i02_a_finding_from_a_correction_names_the_change_that_was_reviewed() {
+    let mut world = reviewing(AUTHORITY);
+    let passed = world.verdict(W, "review-a", Vec::new(), None);
+    let blocking = world.verdict(W, "review-a", vec![finding("bug", AUTHORITY)], None);
+    world.tell(W, [passed]);
+    world.tell(W, [Body::Source(pr(1, &change("head-2", &[AUTHORITY])))]);
+    world.tell(W, [blocking.clone(), corrected(1060, blocking)]);
+    let w = world.wf(W);
+    assert_eq!(w.candidate.as_ref().unwrap().change.head, "head-2");
+    let finding = w.ledger.findings.values().next().unwrap();
+    let heads: Vec<_> = finding
+        .changes
+        .iter()
+        .map(|(_, c)| c.head.as_str())
+        .collect();
+    assert_eq!(heads, ["head-1"]);
 }

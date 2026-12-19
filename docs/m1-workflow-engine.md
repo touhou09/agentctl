@@ -116,14 +116,14 @@ Round 1 had two independent reviewers. F1–F15 and P1-1 to P3-2 are their findi
 
 ### Findings of review round 2
 
-N1–N9 are the findings of the first reviewer, and C1–C7 are those of the second one. Commits with tests only come before the fixes. Every test of the rows N1–C7 except the ones marked as a guard failed on the reviewed revision.
+N1–N9 are the findings of the first reviewer, and C1–C7 are those of the second one. Commits with tests only come before the fixes. Every test of the rows N1–C7 failed on the reviewed revision, except the ones marked as a guard or as added later. The tests that were added later came after the fixes, because injected faults showed that no test covered these cases.
 
 | Finding | Cause | Tests |
 | --- | --- | --- |
 | N1 | A correction did not reach a value that waits for a receipt | `i02_a_correction_before_the_receipt_reaches_the_waiting_verdict`, `i02_a_correction_of_an_early_check_replaces_the_waiting_value`, guard `i02_a_correction_before_the_gate_receipt_gives_no_approval` |
-| N2 | A finding was stored at the end of the round and not with its verdict | `i03_a_finding_corrected_while_another_slot_is_open_stays`, `i03_the_reviewer_can_still_withdraw_a_finding_of_an_open_round` |
+| N2 | A finding was stored at the end of the round and not with its verdict | `i03_a_finding_corrected_while_another_slot_is_open_stays`, `i03_the_reviewer_can_still_withdraw_a_finding_of_an_open_round`, added later `i02_a_finding_from_a_correction_names_the_change_that_was_reviewed` |
 | N3 | Same cause: the finding got the date of the end of the round | `i01_a_finding_counts_from_its_own_verdict_and_not_from_the_end_of_the_round`, `i01_a_verdict_that_waits_for_its_receipt_keeps_its_date` |
-| N4 | All facts of one read gave one date to the other PRs | `i01_an_older_fact_in_the_same_read_does_not_move_a_later_finding` |
+| N4 | All facts of one read gave one date to the other PRs | `i01_an_older_fact_in_the_same_read_does_not_move_a_later_finding`, added later `i01_each_finding_of_one_read_has_the_date_of_its_own_fact` |
 | N5 | The approval of a Gate that is void was dropped | `i01_an_approval_that_is_read_late_counts_with_its_own_date` |
 | N6 | The second date of a stored fact was ignored | `i01_the_least_favorable_date_counts_if_one_fact_has_two_dates`, `i01_a_second_date_of_a_verdict_also_counts_for_the_other_prs`, `i01_a_confirmed_verdict_with_an_earlier_date_counts_from_this_date`, guard `i01_an_earlier_date_moves_only_what_the_same_verdict_said` |
 | N7 | A planned attempt was not judged again | `i07_a_repair_that_did_not_start_ends_with_the_head_that_it_was_for`, `i07_an_attempt_that_did_not_start_ends_with_its_reason`, guard `i12_a_supplement_that_never_started_can_be_planned_again` |

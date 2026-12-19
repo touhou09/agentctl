@@ -1235,14 +1235,13 @@ impl Engine {
 
     /// Ends the open round. A finding from a verdict that counted stays.
     fn supersede_round(&mut self) {
-        if let Some(active) = self.w.active.take().filter(|active| !active.closed) {
-            self.record_round(&active, None, false);
-            if let Some(round) = self.round_mut(active.number) {
-                round.outcome.get_or_insert(RoundOutcome::Superseded);
-                let used = |slot: &SlotState| slot.result.is_some() || !slot.former.is_empty();
-                if active.slots.iter().any(used) {
-                    round.history.push(active);
-                }
+        if let Some(active) = self.w.active.take().filter(|active| !active.closed)
+            && let Some(round) = self.round_mut(active.number)
+        {
+            round.outcome.get_or_insert(RoundOutcome::Superseded);
+            let used = |slot: &SlotState| slot.result.is_some() || !slot.former.is_empty();
+            if active.slots.iter().any(used) {
+                round.history.push(active);
             }
         }
         self.clear_where(|hold| matches!(hold, Hold::ReviewInconclusive { .. }));
