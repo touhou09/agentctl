@@ -469,6 +469,28 @@ fn x1_a_merge_before_the_approval_or_of_another_head_is_not_accepted() {
 }
 
 #[test]
+fn x1_a_merge_is_not_accepted_while_evidence_is_in_conflict() {
+    let mut world = approved();
+    let failed = world.result_of(W, 10, JobStatus::Failed, failing(ROUTINE));
+    let conflict = world.tell(W, [failed]);
+    assert_eq!(conflict.outcomes[0].1, Outcome::Conflict);
+    let w = world.wf(W);
+    assert_eq!(w.phase, Phase::AwaitingMerge);
+    assert!(
+        w.approvals[0].void.is_none(),
+        "only the conflict is in the way"
+    );
+    let at = world.now();
+    let merge = world.merge_at(W, at);
+    assert_eq!(world.see(W, Vec::new(), merge).rules, [Rule::X1]);
+    let w = world.wf(W);
+    assert_eq!(w.delivery, None);
+    let commit = "merge-of-1".to_owned();
+    assert!(holds(&w).contains(&Hold::UnacceptedMerge { commit }));
+    assert!(world.planned(W).is_empty());
+}
+
+#[test]
 fn a_merge_found_late_is_judged_by_the_record_as_of_the_merge() {
     let mut world = approved();
     let merged = world.now();
