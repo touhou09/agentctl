@@ -582,6 +582,29 @@ fn every_recheck_keeps_its_own_answer_row() {
 }
 
 #[test]
+fn a_corrected_verdict_leaves_no_answer_that_it_does_not_give() {
+    let files = Files::new("corrected-answers");
+    let mut world = files.world();
+    let raised = finding("class", AUTHORITY);
+    world.earlier_pr("w0", 1, &change("head-0", &[AUTHORITY]), raised);
+    world.start(W, policy());
+    world.candidate(W, 2, &change("head-2", &[AUTHORITY]));
+    world.pass(W, 10);
+    world.run(W);
+    let given = Answer::DoesNotApply("other code".into());
+    let answered = world.verdict(W, "review-a", Vec::new(), Some(given));
+    let silent = world.verdict(W, "review-a", Vec::new(), None);
+    world.tell(W, [answered]);
+    let rows = "SELECT count(*) FROM finding_answers WHERE workflow_id = 'w1'";
+    assert_eq!(count(&files.database(), rows), 1);
+    let confirmed = Body::Reconciled(Box::new(fact(1080, silent.clone())));
+    world.tell(W, [silent, confirmed]);
+    assert_eq!(count(&files.database(), rows), 0);
+    let other = "SELECT count(*) FROM finding_answers";
+    assert_eq!(count(&files.database(), other), 0, "w0 had no open finding");
+}
+
+#[test]
 fn the_database_keeps_references_and_no_complete_output() {
     let files = Files::new("content");
     let mut world = files.world();

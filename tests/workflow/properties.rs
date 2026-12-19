@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const W: &str = "w1";
 
@@ -561,6 +562,675 @@ fn the_last_value_of_each_source_wins_whatever_the_merge_state_was() {
     });
 }
 
+/// A database on disk, so that a property can also read the stored rows.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("agentctl-{name}-{}-{number}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        Self(directory)
+    }
+
+    fn world(&self) -> World {
+        World::with(Store::open(&path_of(&self.0)).unwrap())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn corrected(at: u64, inner: Fact) -> Fact {
+    fact(at, Body::Reconciled(Box::new(inner)))
+}
+
+/// One step of another workflow or of the approved one, in a generated order.
+enum Step {
+    Facts(&'static str, Vec<Fact>),
+    Receipt(&'static str, Box<Effect>),
+}
+
+/// I1, I2, I3 and I9 over three workflows. w1 has the merge, w2 reviews a change that shares its
+/// path, and w1 follows the PR of w3. The model: the merge counts exactly if the latest date of
+/// the approval is before it, and the earliest date of each voiding fact is after it. A finding
+/// counts from the verdict that raised it, whatever the other slots and the receipts do.
+#[test]
+fn a_merge_is_judged_by_the_dates_of_every_workflow() {
+    const MERGED: u64 = 2000;
+    let mut judged = [0, 0];
+    let results = std::cell::RefCell::new(&mut judged);
+    check_seeds("merge-others", 400, |random, steps| {
+        let mut world = World::new();
+        let follows = random.one_in(3);
+        let mut accepted_brief = brief(1);
+        if follows {
+            world.start("w3", policy());
+            world.candidate("w3", 3, &change("head-3", &["src/other/b.rs"]));
+            world.pass("w3", 10);
+            accepted_brief.follows = Some(Follows {
+                line: Line::Pr(3),
+                risks: BTreeMap::new(),
+            });
+        }
+        world.start_with(W, policy(), accepted_brief);
+        world.candidate(W, 1, &change("head-1", &[ROUTINE]));
+        world.pass(W, 10);
+        let gate = world.gate(W);
+        let merge = world.merge_at(W, MERGED);
+
+        // Most dates are after the merge. Otherwise almost no sequence is accepted.
+        let date = |random: &mut Random| match random.below(14) {
+            0 => None,
+            1 => Some(MERGED),
+            2..=3 => Some(1300 + random.below(600)),
+            _ => Some(2100 + random.below(800)),
+        };
+        // `None` is the earliest date of a voiding fact and the latest one of an approval.
+        let mut void: Vec<Option<u64>> = Vec::new();
+        let mut approved: Vec<Option<u64>> = vec![Some(1200)];
+
+        let mut slots: Vec<Vec<Step>> = Vec::new();
+        world.start("w2", policy());
+        let path = *random.pick(&[MIGRATION, AUTHORITY]);
+        world.candidate("w2", 2, &change("head-2", &[path, ROUTINE]));
+        let checked = world.result_of("w2", 10, JobStatus::Passed, good());
+        world.see("w2", vec![fact(1100, checked.clone())], MergeRead::Open);
+        while let Some(effect) = world.claim("w2") {
+            let active = world.wf("w2").active.unwrap();
+            let verdict = |blocks: bool| Body::ReviewerSettled {
+                dispatch: format!("native-w2-{}", effect.sequence),
+                verdict: Some(Verdict {
+                    binding: active.binding.clone(),
+                    evidence: active.evidence.clone(),
+                    findings: if blocks {
+                        vec![finding(&format!("class-{}", effect.sequence), ROUTINE)]
+                    } else {
+                        Vec::new()
+                    },
+                    answers: BTreeMap::new(),
+                }),
+            };
+            let blocks = random.one_in(3);
+            let at = date(random);
+            let mut own = vec![Step::Facts(
+                "w2",
+                vec![Fact {
+                    at,
+                    body: verdict(blocks),
+                }],
+            )];
+            if blocks {
+                void.push(at);
+            }
+            if random.one_in(3) {
+                // The source gave the other value for the same event. The finding that one of
+                // them raised stays until its reviewer withdraws it.
+                let inner = Fact {
+                    at,
+                    body: verdict(!blocks),
+                };
+                own.push(Step::Facts("w2", vec![inner.clone()]));
+                own.push(Step::Facts("w2", vec![corrected(2950, inner)]));
+                void.push(at);
+            } else if random.one_in(5) {
+                // The same verdict is read again with another date.
+                let again = date(random);
+                own.push(Step::Facts(
+                    "w2",
+                    vec![Fact {
+                        at: again,
+                        body: verdict(blocks),
+                    }],
+                ));
+                if blocks {
+                    void.push(again);
+                }
+            }
+            let place = random.below(own.len() as u64 + 1) as usize;
+            own.insert(place, Step::Receipt("w2", Box::new(effect)));
+            slots.push(own);
+        }
+
+        // The own facts of w1. The approval is known at the latest together with the merge.
+        let mut own = Vec::new();
+        let approve = |at| Fact {
+            at,
+            body: Body::GateDecided {
+                gate: gate.clone(),
+                choice: Choice::Approve,
+            },
+        };
+        if random.one_in(4) {
+            let at = date(random);
+            let mut revoked = vec![at];
+            if random.one_in(3) {
+                revoked.push(date(random));
+            }
+            for at in revoked {
+                let gate = gate.clone();
+                let body = Body::GateRevoked { gate };
+                own.push(Step::Facts(W, vec![Fact { at, body }]));
+                void.push(at);
+            }
+        }
+        if random.one_in(4) {
+            let at = date(random);
+            let body = world.result_of(W, 11, JobStatus::Passed, good());
+            own.push(Step::Facts(W, vec![Fact { at, body }]));
+            void.push(at);
+        }
+        slots.push(own);
+
+        // Merge the steps at random. Each group keeps its order.
+        let mut order = Vec::new();
+        while !slots.is_empty() {
+            let index = random.below(slots.len() as u64) as usize;
+            if slots[index].is_empty() {
+                slots.remove(index);
+            } else {
+                order.push(slots[index].remove(0));
+            }
+        }
+        let late = random.below(order.len() as u64 + 1) as usize;
+        let discovered = late + random.below((order.len() - late) as u64 + 1) as usize;
+        let mut merge_read = false;
+        let mut approval_read = false;
+        for (index, step) in order.into_iter().enumerate() {
+            let read_for = |id: &str, random: &mut Random, known: bool| {
+                if id != W {
+                    MergeRead::Open
+                } else if known {
+                    merge.clone()
+                } else {
+                    (*random.pick(&[MergeRead::Open, MergeRead::Unknown])).clone()
+                }
+            };
+            if index >= late && !approval_read {
+                approval_read = true;
+                let read = read_for(W, random, false);
+                steps.push(format!("approval at 1200 with {read:?}"));
+                world.see(W, vec![approve(Some(1200))], read);
+            }
+            if index >= discovered && !merge_read && random.one_in(2) {
+                merge_read = true;
+                steps.push("the merge is read".into());
+                world.see(W, Vec::new(), merge.clone());
+            }
+            match step {
+                Step::Facts(id, mut facts) => {
+                    if id == "w2" && random.one_in(4) {
+                        // An old fact comes again in the same read.
+                        facts.insert(0, fact(1100, checked.clone()));
+                    }
+                    let read = read_for(id, random, merge_read);
+                    steps.push(format!("{id} {facts:?} with {read:?}"));
+                    world.see(id, facts, read);
+                }
+                Step::Receipt(id, effect) => {
+                    steps.push(format!("{id} receipt {}", effect.key));
+                    let applied = EffectResult::Applied(receipt(id, &effect));
+                    world.settle(id, effect.sequence, &applied);
+                }
+            }
+        }
+        let mut last = Vec::new();
+        if !approval_read {
+            last.push(approve(Some(1200)));
+        } else if random.one_in(8) {
+            let at = date(random);
+            steps.push(format!("the approval is read again with {at:?}"));
+            approved.push(at);
+            last.push(approve(at));
+        }
+        world.see(W, last, merge.clone());
+        world.see(W, Vec::new(), merge);
+
+        let before = |at: &Option<u64>| at.is_some_and(|at| at < MERGED);
+        let after = |at: &Option<u64>| at.is_some_and(|at| at > MERGED);
+        let accepted = approved.iter().all(before) && void.iter().all(after);
+        steps.push(format!("approved {approved:?} void {void:?}"));
+        results.borrow_mut()[usize::from(accepted)] += 1;
+        for lost in [false, true] {
+            if lost && follows {
+                // agentctl loses an effect now, so this cannot be earlier than the merge.
+                let Some(effect) = world.claim("w3") else {
+                    break;
+                };
+                steps.push("w3 loses the result of its effect".into());
+                if random.one_in(2) {
+                    world.store.recover(&owner(), "w3").unwrap();
+                } else {
+                    world.settle("w3", effect.sequence, &EffectResult::Unknown);
+                }
+            }
+            let w = world.wf(W);
+            assert_eq!(!unaccepted(&w), accepted, "{:?} {:?}", w.phase, w.holds);
+            let keys: Vec<_> = open_effects(&w).iter().map(|e| e.key.clone()).collect();
+            if accepted {
+                assert_eq!((w.phase, holds(&w)), (Phase::Reconciling, Vec::new()));
+                assert_eq!(keys, ["ticket"]);
+            } else {
+                assert!(keys.is_empty(), "{keys:?}");
+            }
+        }
+    });
+    let one_seed = number("AGENTCTL_SEED").is_some();
+    assert!(
+        one_seed || judged.iter().all(|count| *count > 50),
+        "{judged:?}"
+    );
+}
+
+/// What the model knows about the reviewer of one slot.
+struct Given {
+    slot: String,
+    /// The answer to the earlier finding in the last value of the source.
+    answer: Option<Answer>,
+}
+
+/// I2, I3, I9, I13 and I15. Each slot gives a verdict, sometimes a corrected one, before or after
+/// its receipt and before or after the other slot. A silent reviewer is replaced, and its source
+/// can correct the silence later. The model: every finding of a given value is stored, the
+/// answers are exactly those of the last values, and a stored finding never leads to a pass.
+#[test]
+fn a_verdict_counts_the_same_in_every_order_of_receipts_and_corrections() {
+    let mut ends = [0, 0, 0];
+    let counted = std::cell::RefCell::new(&mut ends);
+    check_seeds("verdict-order", 250, |random, steps| {
+        let scratch = Scratch::new("verdicts");
+        let mut world = scratch.world();
+        let path = *random.pick(&[MIGRATION, AUTHORITY]);
+        world.earlier_pr(
+            "w0",
+            2,
+            &change("head-0", &[path]),
+            finding("earlier", path),
+        );
+        let earlier = world.raised_by("w0");
+        world.start(W, policy());
+        world.candidate(W, 1, &change("head-1", &[path]));
+        let used = random.below(3);
+        for run in 0..=used {
+            // Each new result supersedes the open round.
+            world.pass(W, 10 + run);
+        }
+        let round = used + 1;
+        let active = world.wf(W).active.unwrap();
+        let mut raised = BTreeSet::from(["earlier".to_owned()]);
+        let mut given: Vec<Given> = Vec::new();
+        let mut groups: Vec<Vec<Step>> = Vec::new();
+        let mut silent: Vec<(String, Effect, usize)> = Vec::new();
+        let mut changed = false;
+
+        let verdict = |effect: &Effect, class: Option<&str>, answer: &Option<Answer>| {
+            let answers = answer.iter().map(|given| (earlier.clone(), given.clone()));
+            Body::ReviewerSettled {
+                dispatch: format!("native-{W}-{}", effect.sequence),
+                verdict: Some(Verdict {
+                    binding: active.binding.clone(),
+                    evidence: active.evidence.clone(),
+                    findings: class.iter().map(|class| finding(class, path)).collect(),
+                    answers: answers.collect(),
+                }),
+            }
+        };
+        let resolves = Some(Answer::DoesNotApply("other lines".into()));
+        let other = Some(Answer::DoesNotApply("another reason".into()));
+        while let Some(effect) = world.claim(W) {
+            let Intent::DispatchReviewer { slot, .. } = effect.intent.clone() else {
+                unreachable!()
+            };
+            let mut own = Vec::new();
+            if random.one_in(4) {
+                // The reviewer ends without a verdict. It is replaced below.
+                let silence = Body::ReviewerSettled {
+                    dispatch: format!("native-{W}-{}", effect.sequence),
+                    verdict: None,
+                };
+                own.push(Step::Facts(W, vec![fact(1500, silence)]));
+                silent.push((slot, effect.clone(), groups.len()));
+            } else {
+                let class = format!("class-{slot}");
+                let blocks = random.one_in(4);
+                let first = blocks.then_some(class.as_str());
+                let mut answer = resolves.clone();
+                own.push(Step::Facts(
+                    W,
+                    vec![fact(1500, verdict(&effect, first, &answer))],
+                ));
+                if blocks {
+                    raised.insert(class.clone());
+                }
+                if random.one_in(2) {
+                    changed = true;
+                    let blocks = !blocks && random.one_in(2);
+                    let second = blocks.then_some(class.as_str());
+                    answer = (*random.pick(&[&other, &other, &None])).clone();
+                    let inner = fact(1500, verdict(&effect, second, &answer));
+                    own.push(Step::Facts(W, vec![inner.clone()]));
+                    own.push(Step::Facts(W, vec![corrected(1600, inner)]));
+                    if blocks {
+                        raised.insert(class);
+                    }
+                }
+                given.push(Given { slot, answer });
+            }
+            let place = random.below(own.len() as u64 + 1) as usize;
+            own.insert(place, Step::Receipt(W, Box::new(effect)));
+            groups.push(own);
+        }
+        let mut order = Vec::new();
+        while !groups.iter().all(Vec::is_empty) {
+            let index = random.below(groups.len() as u64) as usize;
+            if !groups[index].is_empty() {
+                order.push(groups[index].remove(0));
+            }
+        }
+        let play = |world: &mut World, steps: &mut Vec<String>, step: Step| match step {
+            Step::Facts(id, facts) => {
+                steps.push(format!("{facts:?}"));
+                world.see(id, facts, MergeRead::Open);
+            }
+            Step::Receipt(id, effect) => {
+                steps.push(format!("receipt {}", effect.key));
+                let applied = EffectResult::Applied(receipt(id, &effect));
+                world.settle(id, effect.sequence, &applied);
+            }
+        };
+        for step in order {
+            play(&mut world, steps, step);
+        }
+        let mut complete = true;
+        for (slot, effect, _) in silent {
+            let names = ["critic", "reader"];
+            let family = |name| {
+                if name == "critic" {
+                    "family-3"
+                } else {
+                    "family-2"
+                }
+            };
+            for name in names {
+                let pin = pin(name, Some(family(name)));
+                let slot = slot.clone();
+                world.tell(W, [Body::ReplaceReviewer { slot, pin }]);
+            }
+            let claimed = world.claim(W);
+            complete &= claimed.is_some();
+            let mut late = Vec::new();
+            if random.one_in(2) {
+                let class = format!("late-{slot}");
+                let inner = fact(1500, verdict(&effect, Some(&class), &resolves));
+                late.push(Step::Facts(W, vec![inner.clone()]));
+                late.push(Step::Facts(W, vec![corrected(1600, inner)]));
+                raised.insert(class);
+                changed = true;
+            }
+            if let Some(next) = claimed {
+                let passed = fact(1700, verdict(&next, None, &resolves));
+                let place = random.below(2) as usize * late.len();
+                late.insert(place, Step::Facts(W, vec![passed]));
+                let place = random.below(late.len() as u64 + 1) as usize;
+                late.insert(place, Step::Receipt(W, Box::new(next)));
+                let answer = resolves.clone();
+                given.push(Given { slot, answer });
+            }
+            for step in late {
+                play(&mut world, steps, step);
+            }
+        }
+        world.see(W, Vec::new(), MergeRead::Open);
+
+        let w = world.wf(W);
+        let stored = w.ledger.findings.values().map(|f| f.class.clone());
+        assert_eq!(stored.collect::<BTreeSet<_>>(), raised);
+        let own = raised.len() > 1;
+        let unanswered = given.iter().any(|given| given.answer.is_none());
+        match &w.gate {
+            Some(gate) if gate.purpose == Purpose::Accept => {
+                counted.borrow_mut()[0] += 1;
+                assert_eq!(gate.outcome, ReviewOutcome::Passed);
+                assert!(!own && !unanswered && complete, "{raised:?}");
+            }
+            Some(gate) => {
+                counted.borrow_mut()[1] += 1;
+                assert_eq!((w.rounds_used, gate.outcome), (3, ReviewOutcome::Blocked));
+                assert!(own);
+            }
+            None if own && round < 3 => {
+                counted.borrow_mut()[2] += 1;
+                let waits = w.active.as_ref().is_some_and(|round| !round.closed);
+                assert!(w.phase == Phase::Implementing || waits, "{:?}", w.phase);
+            }
+            None => assert!(own || unanswered || changed || !complete),
+        }
+
+        // The rows of the round are the last values, and nothing else.
+        let history = w.rounds[round as usize - 1].history.len();
+        if history > 0 && complete {
+            let expected: BTreeSet<_> = given
+                .iter()
+                .filter_map(|given| {
+                    let answer = serde_json::to_string(given.answer.as_ref()?).unwrap();
+                    Some((given.slot.clone(), answer))
+                })
+                .collect();
+            let connection = rusqlite::Connection::open(path_of(&scratch.0)).unwrap();
+            let mut rows = connection
+                .prepare(
+                    "SELECT slot, answer FROM finding_answers
+                     WHERE workflow_id = 'w1' AND round = ?1 AND recheck = 0",
+                )
+                .unwrap();
+            let rows = rows
+                .query_map([round], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap();
+            let rows: BTreeSet<(String, String)> = rows.map(Result::unwrap).collect();
+            assert_eq!(rows, expected);
+        }
+    });
+    let one_seed = number("AGENTCTL_SEED").is_some();
+    assert!(one_seed || ends.iter().all(|count| *count > 10), "{ends:?}");
+}
+
+/// I7, I12 and I16. A repair or a supplement is planned, and the sources change before it starts.
+/// The model keeps the last head and the last result of it. An attempt can start only if this
+/// result still asks for it and no change of another party is open.
+#[test]
+fn a_planned_attempt_starts_only_for_the_current_head_and_its_last_result() {
+    let mut starts = [0, 0, 0];
+    let counted = std::cell::RefCell::new(&mut starts);
+    check_seeds("stale-attempt", 300, |random, steps| {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Last {
+            Nothing,
+            Failed(u64),
+            Incomplete,
+            Passed,
+        }
+        let mut world = World::new();
+        world.start(W, policy());
+        let version = |head: u64, base: u64| {
+            let mut next = change(&format!("head-{head}"), &[ROUTINE]);
+            next.base = format!("base-{base}");
+            pr(1, &next)
+        };
+        let settled = world.succeeded(W, "head-1", &[]);
+        let only_after = random.one_in(2);
+        let read = if only_after {
+            let dispatch = world.attempt(W);
+            let found = Some(version(1, 1));
+            Body::SourceAfterSettlement { dispatch, found }
+        } else {
+            Body::Source(version(1, 1))
+        };
+        world.tell(W, [settled, read]);
+        steps.push(format!("head-1, only after the settlement: {only_after}"));
+
+        let (mut head, mut base) = (1, 1);
+        let mut results: BTreeMap<(u64, u64), Last> = BTreeMap::new();
+        let mut run = 10;
+        for step in 0..1 + random.below(6) {
+            let kind = if step == 0 {
+                random.below(2)
+            } else {
+                random.below(7)
+            };
+            run += 1;
+            let body = match kind {
+                0 => {
+                    results.insert((head, base), Last::Failed(run));
+                    world_check(&version(head, base), run, JobStatus::Failed, false)
+                }
+                1 => {
+                    results.insert((head, base), Last::Incomplete);
+                    world_check(&version(head, base), run, JobStatus::Passed, true)
+                }
+                2 => {
+                    results.insert((head, base), Last::Passed);
+                    world_check(&version(head, base), run, JobStatus::Passed, false)
+                }
+                3 => {
+                    base = 3 - base;
+                    Body::Source(version(head, base))
+                }
+                4 | 5 => {
+                    head = 1 + random.below(3);
+                    Body::Source(version(head, base))
+                }
+                _ => {
+                    let open = holds(&world.wf(W)).into_iter();
+                    let mut open = open.filter_map(|hold| match hold {
+                        Hold::ForeignChange { change } => Some(change),
+                        _ => None,
+                    });
+                    let Some(change) = open.next() else {
+                        continue;
+                    };
+                    Body::ForeignChangeAccepted { change }
+                }
+            };
+            steps.push(format!("{body:?}"));
+            let read = (*random.pick(&[MergeRead::Open, MergeRead::Unknown])).clone();
+            let at = world.now();
+            world.see(W, vec![fact(at, body)], read);
+        }
+
+        let claimed = world.claim(W);
+        let w = world.wf(W);
+        let current = w.candidate.as_ref().unwrap();
+        let now = version(head, base);
+        assert_eq!(
+            current.subject(),
+            now.subject(),
+            "the work has the last head"
+        );
+        let foreign = holds(&w)
+            .iter()
+            .any(|hold| matches!(hold, Hold::ForeignChange { .. }));
+        let last = *results.get(&(head, base)).unwrap_or(&Last::Nothing);
+        steps.push(format!(
+            "last {last:?} foreign {foreign} claimed {claimed:?}"
+        ));
+        if foreign {
+            assert_eq!(claimed, None);
+            return;
+        }
+        let Some(effect) = claimed else {
+            assert!(matches!(last, Last::Nothing), "{last:?} {:?}", w.holds);
+            return;
+        };
+        match (&effect.intent, last) {
+            (
+                Intent::DispatchAttempt {
+                    number,
+                    kind,
+                    brief,
+                    ..
+                },
+                Last::Failed(_) | Last::Incomplete,
+            ) => {
+                counted.borrow_mut()[0] += 1;
+                let failed = matches!(last, Last::Failed(_));
+                let wanted = if failed {
+                    AttemptKind::Repair
+                } else {
+                    AttemptKind::Supplement
+                };
+                // Nothing started since the first attempt, so the next one is the second.
+                assert_eq!((*kind, *number, w.attempts_used), (wanted, 2, 2));
+                let logs = brief
+                    .failures
+                    .iter()
+                    .map(|check| check.log.clone().unwrap());
+                let expected = match last {
+                    Last::Failed(run) => vec![format!("log-of-{run}")],
+                    _ => Vec::new(),
+                };
+                assert_eq!(logs.collect::<Vec<_>>(), expected);
+                if failed {
+                    return;
+                }
+                // The supplement ends in every way, and the source is read in either form.
+                let sequence = effect.sequence;
+                let applied = EffectResult::Applied(receipt(W, &effect));
+                world.settle(W, sequence, &applied);
+                let dispatch = world.attempt(W);
+                let left = 1 + random.below(4);
+                let result = if random.one_in(2) {
+                    world.succeeded(W, &format!("head-{}", 1 + random.below(4)), &[])
+                } else {
+                    let (dispatch, result) = (dispatch.clone(), Settlement::Failed);
+                    Body::Settled { dispatch, result }
+                };
+                let read = if random.one_in(2) {
+                    let dispatch = dispatch.clone();
+                    let found = Some(version(left, base));
+                    Body::SourceAfterSettlement { dispatch, found }
+                } else {
+                    Body::Source(version(left, base))
+                };
+                steps.push(format!("{result:?} {read:?} closed"));
+                world.tell(W, [result, read, Body::AttemptClosed { dispatch }]);
+                let w = world.wf(W);
+                if w.phase == Phase::Verifying {
+                    counted.borrow_mut()[1] += 1;
+                    assert_eq!(w.candidate.unwrap().change.head, format!("head-{left}"));
+                }
+                assert!(w.supplements_used == 1);
+            }
+            (Intent::RequestGate(_), Last::Passed) => counted.borrow_mut()[2] += 1,
+            (Intent::DispatchReviewer { .. }, Last::Incomplete) => {}
+            other => panic!("{other:?}"),
+        }
+    });
+    let one_seed = number("AGENTCTL_SEED").is_some();
+    assert!(
+        one_seed || starts.iter().all(|count| *count > 10),
+        "{starts:?}"
+    );
+}
+
+fn world_check(candidate: &Candidate, run: u64, status: JobStatus, incomplete: bool) -> Body {
+    let mut report = match status {
+        JobStatus::Failed => failing(ROUTINE),
+        _ => good(),
+    };
+    report.log = Some(format!("log-of-{run}"));
+    if incomplete {
+        report.contract = Some(Contract::Incomplete {
+            missing: vec!["exit codes".into()],
+        });
+    }
+    check(&candidate.subject(), run, status, Some(report))
+}
+
 fn in_scope(patterns: &[String], path: &str) -> bool {
     patterns
         .iter()
@@ -750,6 +1420,7 @@ fn competing_workflows_keep_every_stored_invariant() {
                     assert_eq!(before, Vec::from(ids.map(|id| world.wf(id))));
                 }
                 assert_invariants(&mut world, &ids);
+                assert_holds_stop_claims(&directory, &mut world, &ids);
             }
         }));
         let _ = std::fs::remove_dir_all(&directory);
@@ -761,6 +1432,32 @@ fn competing_workflows_keep_every_stored_invariant() {
 
 fn path_of(directory: &std::path::Path) -> PathBuf {
     directory.join("state.db")
+}
+
+/// Asks the Store itself, on a copy, because a claim can change the workflow.
+fn assert_holds_stop_claims(directory: &std::path::Path, world: &mut World, ids: &[&str]) {
+    let held: Vec<_> = ids
+        .iter()
+        .filter(|id| !world.wf(id).holds.is_empty())
+        .collect();
+    if held.is_empty() {
+        return;
+    }
+    let copy = directory.join("copy.db");
+    let source = rusqlite::Connection::open(path_of(directory)).unwrap();
+    let _ = std::fs::remove_file(&copy);
+    let path = copy.to_str().unwrap();
+    source.execute("VACUUM INTO ?1", [path]).unwrap();
+    let mut copy = Store::open(&copy).unwrap();
+    for id in held {
+        let nothing_new = Observation {
+            facts: Vec::new(),
+            merge: MergeRead::Unknown,
+        };
+        let claimed = copy.claim(&owner(), id, &nothing_new).unwrap();
+        let stops = |effect: &Effect| matches!(effect.intent, Intent::Stop { .. });
+        assert!(claimed.as_ref().is_none_or(stops), "{id} {claimed:?}");
+    }
 }
 
 fn assert_invariants(world: &mut World, ids: &[&str]) {

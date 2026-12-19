@@ -55,22 +55,22 @@ These statements come from the [architecture](m0-architecture.md). They hold for
 
 | ID | Invariant | Generated test |
 | --- | --- | --- |
-| I1 | A merge is accepted only if an approval came before it and no fact that voids this approval has a date up to the merge. The order in which the facts arrive does not matter, also after the delivery. A fact without a provable date counts as earlier. | `a_merge_is_judged_by_the_dates_of_the_facts_and_not_by_their_arrival` |
-| I2 | When a source corrects a fact, every conclusion from the old value loses its effect: the round, the Gate, the approval and the accepted delivery. A correction never creates an approval and never ends a finding. | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding` |
-| I3 | A blocking finding from a verdict that counted is stored, also if the round never completes | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding` |
+| I1 | A merge is accepted only if an approval came before it and no fact that voids this approval has a date up to the merge. The order in which the facts arrive does not matter, also after the delivery. A fact without a provable date counts as earlier. A finding has the date of the verdict that raised it, also for the other PRs and also after a correction. If one fact is read with two dates, the less favorable one counts. An approval must be read at the latest together with the merge. A lost receipt is an event of now, so it is later than a merge that is already accepted. | `a_merge_is_judged_by_the_dates_of_the_facts_and_not_by_their_arrival`, `a_merge_is_judged_by_the_dates_of_every_workflow` |
+| I2 | When a source corrects a fact, every conclusion from the old value loses its effect: the round, the Gate, the approval and the accepted delivery. A correction never creates an approval and never ends a finding. This also holds while the old value waits for a receipt, while another slot is open, and for a reviewer that was replaced. | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding`, `a_verdict_counts_the_same_in_every_order_of_receipts_and_corrections` |
+| I3 | A blocking finding from a verdict that counted is stored with this verdict. It does not wait for the other slots, and it stays if the round never completes. | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding`, `a_verdict_counts_the_same_in_every_order_of_receipts_and_corrections` |
 | I4 | Only the authenticated reviewer who raised a finding can withdraw it. Knowing the name of the reviewer is not enough. | None |
 | I5 | If several jobs report for one check, the worst report counts | `the_review_level_follows_every_reported_input` |
 | I6 | Every input of the review decision is part of the binding or of the evidence digest. A changed input therefore voids the Gate and the approval. | `the_review_level_follows_every_reported_input`, `competing_workflows_keep_every_stored_invariant` |
-| I7 | An effect that can be claimed belongs to the current binding, and it is inside the current scope and limits | `competing_workflows_keep_every_stored_invariant` |
+| I7 | An effect that can be claimed belongs to the current binding, and it is inside the current scope and limits. An attempt that did not start ends when its head or its reason changes. | `competing_workflows_keep_every_stored_invariant`, `a_planned_attempt_starts_only_for_the_current_head_and_its_last_result` |
 | I8 | A PR has at most one workflow that has not ended, however the workflow got the PR | `competing_workflows_keep_every_stored_invariant` |
-| I9 | The same key with another payload is a conflict, also for a merge. A Gate choice that the Gate does not offer is not its decision. | None |
+| I9 | The same key with another payload is a conflict, also for a merge. A Gate choice that the Gate does not offer is not its decision. A corrected merge replaces the false one. | `a_merge_is_judged_by_the_dates_of_every_workflow` |
 | I10 | Facts that wait for the merge state are applied in the order in which their source gave them | `the_last_value_of_each_source_wins_whatever_the_merge_state_was`, `a_merge_is_judged_by_the_dates_of_the_facts_and_not_by_their_arrival` |
 | I11 | A ticket write needs its own authority | None |
-| I12 | A workflow starts at most one supplement, also if that attempt fails | `competing_workflows_keep_every_stored_invariant` |
-| I13 | Each answer is stored exactly once for its workflow, round, recheck and slot | `competing_workflows_keep_every_stored_invariant` |
+| I12 | A workflow starts at most one supplement, also if that attempt fails. Another head that it left opens hold `foreign_change`, whichever read found it. | `competing_workflows_keep_every_stored_invariant`, `a_planned_attempt_starts_only_for_the_current_head_and_its_last_result` |
+| I13 | Each answer is stored exactly once for its workflow, round, recheck and slot. An answer that a correction removed is not stored. | `competing_workflows_keep_every_stored_invariant`, `a_verdict_counts_the_same_in_every_order_of_receipts_and_corrections` |
 | I14 | The Gate contains the verdict of every slot and the digest of the review outcome | None |
 | I15 | A receipt or a verdict counts only for the request that it answers | `a_passed_gate_needs_the_current_verdict_of_every_slot_and_no_finding` |
-| I16 | A value without a version that changes back is a new fact | `the_last_value_of_each_source_wins_whatever_the_merge_state_was` |
+| I16 | A value without a version that changes back is a new fact, whichever read gave the value in between | `the_last_value_of_each_source_wins_whatever_the_merge_state_was`, `a_planned_attempt_starts_only_for_the_current_head_and_its_last_result` |
 
 
 The tests of an invariant have its number as a prefix, for example `i01_`, and they are in `tests/workflow/invariants.rs`. The generated tests are in `tests/workflow/properties.rs`. Each of them has its own small model of the contract and compares the stored state with it.

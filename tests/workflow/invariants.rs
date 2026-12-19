@@ -1277,3 +1277,642 @@ fn i16_a_worker_that_changes_its_model_back_is_seen_every_time() {
         assert_eq!(world.wf(W).holds.len(), expected, "{model}");
     }
 }
+
+// ------------------------------------------------------------------------------ review round 2
+//
+// The tests of one cause stay together here. The prefix names the invariant.
+
+fn corrected(at: u64, body: Body) -> Body {
+    Body::Reconciled(Box::new(fact(at, body)))
+}
+
+/// The verdict of the reviewer that the effect starts, also before its receipt.
+fn early_verdict(world: &mut World, request: &Effect, findings: Vec<RaisedFinding>) -> Body {
+    let active = world.wf(W).active.unwrap();
+    Body::ReviewerSettled {
+        dispatch: format!("native-{W}-{}", request.sequence),
+        verdict: Some(Verdict {
+            binding: active.binding,
+            evidence: active.evidence,
+            findings,
+            answers: BTreeMap::new(),
+        }),
+    }
+}
+
+fn classes(w: &Workflow) -> Vec<String> {
+    let findings = w.ledger.findings.values();
+    findings.map(|finding| finding.class.clone()).collect()
+}
+
+#[test]
+fn i02_a_correction_before_the_receipt_reaches_the_waiting_verdict() {
+    // In both directions the reviewer raised the finding once, so it stays.
+    for blocks_first in [false, true] {
+        let mut world = candidate(AUTHORITY);
+        world.pass(W, 10);
+        let request = world.claim(W).unwrap();
+        let blocking = early_verdict(&mut world, &request, vec![finding("bug", AUTHORITY)]);
+        let passed = early_verdict(&mut world, &request, Vec::new());
+        let (old, new) = if blocks_first {
+            (blocking, passed)
+        } else {
+            (passed, blocking)
+        };
+        world.tell(W, [old, new.clone(), corrected(1050, new)]);
+        assert!(world.wf(W).holds.is_empty(), "the conflict is answered");
+        let applied = EffectResult::Applied(receipt(W, &request));
+        world.settle(W, request.sequence, &applied);
+        world.see(W, Vec::new(), MergeRead::Open);
+        let w = world.wf(W);
+        assert_eq!(classes(&w), ["bug"], "blocks first: {blocks_first}");
+        assert_eq!((w.phase, &w.gate), (Phase::Implementing, &None));
+    }
+}
+
+#[test]
+fn i02_a_correction_of_an_early_check_replaces_the_waiting_value() {
+    let mut world = World::new();
+    world.start(W, policy());
+    let change = change("head-1", &[ROUTINE]);
+    let subject = pr(1, &change).subject();
+    let passed = check(&subject, 10, JobStatus::Passed, Some(good()));
+    let failed = check(&subject, 10, JobStatus::Failed, Some(failing(ROUTINE)));
+    world.tell(W, [passed, failed.clone(), corrected(1050, failed)]);
+    assert!(world.wf(W).holds.is_empty(), "the conflict is answered");
+    let decision = world.candidate(W, 1, &change);
+    assert_eq!(decision.rules, [Rule::R4, Rule::R7]);
+    assert_eq!(world.planned(W), ["attempt:2"]);
+}
+
+#[test]
+fn i02_a_correction_before_the_gate_receipt_gives_no_approval() {
+    for approved_first in [true, false] {
+        let mut world = gated();
+        let request = world.claim(W).unwrap();
+        let gate = format!("native-{W}-{}", request.sequence);
+        let decided = |choice| Body::GateDecided {
+            gate: gate.clone(),
+            choice,
+        };
+        let mut values = [decided(Choice::Approve), decided(Choice::Decline)];
+        if !approved_first {
+            values.reverse();
+        }
+        let [old, new] = values;
+        world.tell(W, [old, new.clone(), corrected(1050, new)]);
+        world.settle(
+            W,
+            request.sequence,
+            &EffectResult::Applied(receipt(W, &request)),
+        );
+        world.see(W, Vec::new(), MergeRead::Open);
+        let w = world.wf(W);
+        assert!(w.approvals.iter().all(|approval| approval.void.is_some()));
+        assert_ne!(w.phase, Phase::AwaitingMerge);
+        assert_eq!(holds(&w), [Hold::OwnerDirection], "the owner decides again");
+    }
+}
+
+#[test]
+fn i03_a_finding_corrected_while_another_slot_is_open_stays() {
+    for reruns in [0, 2] {
+        let mut world = reviewing(MIGRATION);
+        for run in 0..reruns {
+            world.pass(W, 11 + run);
+            world.run(W);
+        }
+        let blocking = world.verdict(W, "review-a", vec![finding("bug", MIGRATION)], None);
+        let passed = world.verdict(W, "review-a", Vec::new(), None);
+        let other = world.verdict(W, "review-b", Vec::new(), None);
+        world.tell(
+            W,
+            [blocking, passed.clone(), corrected(1050, passed), other],
+        );
+        let w = world.wf(W);
+        assert_eq!(classes(&w), ["bug"]);
+        if reruns == 0 {
+            assert_eq!((w.phase, &w.gate), (Phase::Implementing, &None));
+        } else {
+            let gate = w.gate.expect("the rounds are used up");
+            let expected = (Purpose::Disposition, ReviewOutcome::Blocked);
+            assert_eq!((gate.purpose, gate.outcome), expected);
+        }
+    }
+}
+
+#[test]
+fn i03_the_reviewer_can_still_withdraw_a_finding_of_an_open_round() {
+    let mut world = reviewing(MIGRATION);
+    let blocking = world.verdict(W, "review-a", vec![finding("bug", MIGRATION)], None);
+    let passed = world.verdict(W, "review-a", Vec::new(), None);
+    world.tell(W, [blocking, passed.clone(), corrected(1050, passed)]);
+    let w = world.wf(W);
+    let source = w.ledger.findings.values().next().expect("a stored finding");
+    let (id, session) = (source.id.clone(), source.reviewer.clone());
+    assert!(world.withdraw_as(&reviewer_session(&session), &id));
+    world.see(W, Vec::new(), MergeRead::Open);
+    world.review_passes(W, None);
+    let gate = world.wf(W).gate.expect("nothing is open any more");
+    assert_eq!(gate.outcome, ReviewOutcome::Passed);
+}
+
+/// w1 works on `ROUTINE`. w2 is in review with a change that shares this path. `MIGRATION`
+/// needs two reviewers, and `AUTHORITY` needs one.
+fn two_prs(approval: Option<u64>, path: &str) -> World {
+    let mut world = gated();
+    let gate = world.gate(W);
+    if let Some(at) = approval {
+        let choice = Choice::Approve;
+        let approved = fact(at, Body::GateDecided { gate, choice });
+        world.see(W, vec![approved], MergeRead::Open);
+    }
+    world.start("w2", policy());
+    world.candidate("w2", 2, &change("head-9", &[path, ROUTINE]));
+    world.pass("w2", 10);
+    world.run("w2");
+    world
+}
+
+fn assert_accepted(world: &mut World) {
+    let w = world.wf(W);
+    assert_eq!((w.phase, holds(&w)), (Phase::Reconciling, Vec::new()));
+    assert_eq!(world.planned(W), ["ticket"]);
+}
+
+/// w2 blocks at `at`. The other slot passes at 3000.
+fn slot_blocks(world: &mut World, at: u64) {
+    let blocking = world.verdict("w2", "review-a", vec![finding("bug", ROUTINE)], None);
+    let other = world.verdict("w2", "review-b", Vec::new(), None);
+    world.see("w2", vec![fact(at, blocking)], MergeRead::Open);
+    world.see("w2", vec![fact(3000, other)], MergeRead::Open);
+}
+
+#[test]
+fn i01_a_finding_counts_from_its_own_verdict_and_not_from_the_end_of_the_round() {
+    for (at, accepted) in [(1500, false), (2500, true)] {
+        let mut world = two_prs(Some(1200), MIGRATION);
+        let merge = world.merge_at(W, MERGED);
+        slot_blocks(&mut world, at);
+        world.see(W, Vec::new(), merge);
+        if accepted {
+            assert_accepted(&mut world);
+        } else {
+            assert_unaccepted(&mut world);
+        }
+    }
+}
+
+#[test]
+fn i01_a_verdict_that_waits_for_its_receipt_keeps_its_date() {
+    for (at, accepted) in [(1500, false), (2500, true)] {
+        let mut world = approved();
+        world.start("w2", policy());
+        world.candidate("w2", 2, &change("head-9", &[AUTHORITY, ROUTINE]));
+        world.pass("w2", 10);
+        let request = world.claim("w2").unwrap();
+        let active = world.wf("w2").active.unwrap();
+        let verdict = Body::ReviewerSettled {
+            dispatch: format!("native-w2-{}", request.sequence),
+            verdict: Some(Verdict {
+                binding: active.binding,
+                evidence: active.evidence,
+                findings: vec![finding("bug", ROUTINE)],
+                answers: BTreeMap::new(),
+            }),
+        };
+        world.see("w2", vec![fact(at, verdict)], MergeRead::Open);
+        let merge = world.merge_at(W, MERGED);
+        world.see(W, Vec::new(), merge);
+        world.settle(
+            "w2",
+            request.sequence,
+            &EffectResult::Applied(receipt("w2", &request)),
+        );
+        if accepted {
+            assert_accepted(&mut world);
+        } else {
+            assert_unaccepted(&mut world);
+        }
+    }
+}
+
+#[test]
+fn i01_an_older_fact_in_the_same_read_does_not_move_a_later_finding() {
+    for (repeated, delivered) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut world = two_prs(Some(1200), AUTHORITY);
+        let merge = world.merge_at(W, MERGED);
+        if delivered {
+            world.see(W, Vec::new(), merge.clone());
+        }
+        // The old fact changes nothing in the ledger, whether it is known or new.
+        let old = if repeated {
+            world.result_of("w2", 10, JobStatus::Passed, good())
+        } else {
+            let column = "Doing".to_owned();
+            let ticket_id = "DEMO-w2".to_owned();
+            Body::Ticket {
+                ticket_id,
+                version: 1,
+                column,
+            }
+        };
+        let blocking = world.verdict("w2", "review-a", vec![finding("bug", ROUTINE)], None);
+        let facts = vec![fact(1100, old), fact(3000, blocking)];
+        world.see("w2", facts, MergeRead::Open);
+        world.see(W, Vec::new(), merge);
+        assert_accepted(&mut world);
+    }
+}
+
+#[test]
+fn i01_an_approval_that_is_read_late_counts_with_its_own_date() {
+    // The finding and the revocation are known before the approval is read.
+    for read in [MergeRead::Unknown, MergeRead::Open] {
+        for (finding_at, revoked, accepted) in [
+            (3000, None, true),
+            (1500, None, false),
+            (3000, Some(1500), false),
+            (3000, Some(2500), true),
+        ] {
+            for together in [true, false] {
+                let mut world = two_prs(None, MIGRATION);
+                let gate = world.gate(W);
+                let merge = world.merge_at(W, MERGED);
+                slot_blocks(&mut world, finding_at);
+                if let Some(at) = revoked {
+                    let gate = gate.clone();
+                    world.see(W, Vec::new(), read.clone());
+                    world.see(W, vec![fact(at, Body::GateRevoked { gate })], read.clone());
+                }
+                let choice = Choice::Approve;
+                let approval = fact(1200, Body::GateDecided { gate, choice });
+                if together {
+                    world.see(W, vec![approval], merge);
+                } else {
+                    world.see(W, vec![approval], read.clone());
+                    world.see(W, Vec::new(), merge);
+                }
+                let w = world.wf(W);
+                let case = (read.clone(), finding_at, revoked, together);
+                assert_eq!(w.delivery.is_some(), accepted, "{case:?} {:?}", w.holds);
+                if accepted {
+                    assert_accepted(&mut world);
+                } else {
+                    assert_unaccepted(&mut world);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn i01_the_least_favorable_date_counts_if_one_fact_has_two_dates() {
+    let orders = [[3000, 1500], [1500, 3000]];
+    // A revocation. The second reading comes before, with or after the merge.
+    for dates in orders {
+        for delivered in [false, true] {
+            let mut world = approved();
+            let gate = world.gate(W);
+            let merge = world.merge_at(W, MERGED);
+            let revoked = |at| vec![fact(at, Body::GateRevoked { gate: gate.clone() })];
+            world.see(W, revoked(dates[0]), MergeRead::Open);
+            if delivered {
+                world.see(W, Vec::new(), merge.clone());
+            }
+            world.see(W, revoked(dates[1]), merge);
+            assert_unaccepted(&mut world);
+        }
+    }
+    // A failed run, first read while the merge state is unknown.
+    for dates in orders {
+        let mut world = approved();
+        let merge = world.merge_at(W, MERGED);
+        let failed = world.result_of(W, 11, JobStatus::Failed, failing(ROUTINE));
+        for at in dates {
+            world.see(W, vec![fact(at, failed.clone())], MergeRead::Unknown);
+        }
+        world.see(W, Vec::new(), merge);
+        assert_unaccepted(&mut world);
+    }
+    // For an approval the later date is the least favorable one.
+    for dates in [[1200, 2500], [2500, 1200]] {
+        let mut world = gated();
+        let gate = world.gate(W);
+        let merge = world.merge_at(W, MERGED);
+        for at in dates {
+            let (gate, choice) = (gate.clone(), Choice::Approve);
+            let approved = fact(at, Body::GateDecided { gate, choice });
+            world.see(W, vec![approved], MergeRead::Open);
+        }
+        world.see(W, Vec::new(), merge);
+        assert_unaccepted(&mut world);
+    }
+}
+
+#[test]
+fn i01_a_second_date_of_a_verdict_also_counts_for_the_other_prs() {
+    let mut world = two_prs(Some(1200), AUTHORITY);
+    let merge = world.merge_at(W, MERGED);
+    let blocking = world.verdict("w2", "review-a", vec![finding("bug", ROUTINE)], None);
+    world.see("w2", vec![fact(3000, blocking.clone())], MergeRead::Open);
+    world.see(W, Vec::new(), merge);
+    assert_accepted(&mut world);
+    world.see("w2", vec![fact(1500, blocking)], MergeRead::Open);
+    assert_unaccepted(&mut world);
+}
+
+#[test]
+fn i01_a_corrected_finding_of_another_pr_keeps_its_original_date() {
+    for (dates, accepted) in [([1500, 3000], false), ([2500, 3000], true)] {
+        let mut world = two_prs(Some(1200), AUTHORITY);
+        let merge = world.merge_at(W, MERGED);
+        let blocking = world.verdict("w2", "review-a", vec![finding("bug", ROUTINE)], None);
+        let passed = world.verdict("w2", "review-a", Vec::new(), None);
+        let [given, confirmed] = dates;
+        world.see("w2", vec![fact(given, passed)], MergeRead::Open);
+        world.see("w2", vec![fact(given, blocking.clone())], MergeRead::Open);
+        let answer = fact(confirmed, corrected(given, blocking));
+        world.see("w2", vec![answer], MergeRead::Open);
+        world.see(W, Vec::new(), merge);
+        if accepted {
+            assert_accepted(&mut world);
+        } else {
+            assert_unaccepted(&mut world);
+        }
+    }
+}
+
+#[test]
+fn i01_a_lost_effect_of_another_workflow_does_not_undo_a_delivery() {
+    for crash in [true, false] {
+        let mut world = World::new();
+        world.start("w3", policy());
+        world.candidate("w3", 3, &change("head-3", &[ROUTINE]));
+        world.pass("w3", 10);
+        let follows = Some(Follows {
+            line: Line::Pr(3),
+            risks: BTreeMap::new(),
+        });
+        let follow_up = Brief {
+            follows,
+            ..brief(1)
+        };
+        world.start_with(W, policy(), follow_up);
+        world.candidate(W, 1, &change("head-1", &["src/other/b.rs"]));
+        world.pass(W, 10);
+        world.decide(W, Choice::Approve);
+        let merge = world.merge_at(W, MERGED);
+        world.see(W, Vec::new(), merge);
+        assert_accepted(&mut world);
+
+        let lost = world.claim("w3").unwrap();
+        if crash {
+            let owner = owner();
+            world.store.recover(&owner, "w3").unwrap();
+        } else {
+            world.settle("w3", lost.sequence, &EffectResult::Unknown);
+        }
+        assert_accepted(&mut world);
+        let applied = EffectResult::Applied(receipt("w3", &lost));
+        world.settle("w3", lost.sequence, &applied);
+        assert_accepted(&mut world);
+    }
+}
+
+#[test]
+fn i02_a_corrected_verdict_of_a_replaced_reviewer_counts() {
+    // The correction comes while the round is open, or after its Gate.
+    for closed in [false, true] {
+        let mut world = reviewing(AUTHORITY);
+        let blocking = world.verdict(W, "review-a", vec![finding("bug", AUTHORITY)], None);
+        let Body::ReviewerSettled { dispatch, .. } = blocking.clone() else {
+            unreachable!()
+        };
+        let silent = Body::ReviewerSettled {
+            dispatch: dispatch.clone(),
+            verdict: None,
+        };
+        let replace = Body::ReplaceReviewer {
+            slot: "review-a".into(),
+            pin: pin("critic", Some("family-3")),
+        };
+        world.tell(W, [silent, replace]);
+        world.run(W);
+        let passed = world.verdict(W, "review-a", Vec::new(), None);
+        let correction = [blocking.clone(), corrected(1060, blocking)];
+        if closed {
+            world.tell(W, [passed]);
+            world.tell(W, correction);
+        } else {
+            world.tell(W, correction);
+            world.tell(W, [passed]);
+        }
+        let w = world.wf(W);
+        assert_eq!(classes(&w), ["bug"], "closed: {closed}");
+        let source = w.ledger.findings.values().next().unwrap();
+        assert_eq!(source.reviewer, dispatch, "only this reviewer can withdraw");
+        assert_eq!((w.phase, &w.gate), (Phase::Implementing, &None));
+    }
+}
+
+#[test]
+fn i02_a_false_check_behind_an_approval_voids_it_whatever_its_date_is() {
+    for merged_first in [true, false] {
+        let mut world = approved();
+        let merge = world.merge_at(W, MERGED);
+        let failed = world.result_of(W, 10, JobStatus::Failed, failing(ROUTINE));
+        if merged_first {
+            world.see(W, Vec::new(), merge.clone());
+        }
+        let read = if merged_first {
+            merge.clone()
+        } else {
+            MergeRead::Open
+        };
+        world.see(W, vec![fact(3000, failed.clone())], read.clone());
+        world.see(W, vec![fact(3010, corrected(3000, failed))], read);
+        world.see(W, Vec::new(), merge);
+        assert_unaccepted(&mut world);
+    }
+}
+
+#[test]
+fn i02_a_corrected_check_after_the_merge_does_not_undo_the_delivery() {
+    let mut world = delivered();
+    let failed = world.result_of(W, 11, JobStatus::Failed, failing(ROUTINE));
+    let passed = world.result_of(W, 11, JobStatus::Passed, good());
+    world.see(W, vec![fact(3000, passed)], MergeRead::Open);
+    world.see(W, vec![fact(3000, failed.clone())], MergeRead::Open);
+    world.see(
+        W,
+        vec![fact(3010, corrected(3000, failed))],
+        MergeRead::Open,
+    );
+    assert_accepted(&mut world);
+}
+
+#[test]
+fn i02_an_answer_corrected_after_the_round_resolves_nothing() {
+    let (mut world, id) = fixed();
+    let blocking = world.verdict(W, "review-a", Vec::new(), Some(Answer::StillBlocking));
+    let accepted = world.verdict(W, "review-a", Vec::new(), Some(Answer::Fixed));
+    world.tell(W, [blocking, accepted.clone(), corrected(1080, accepted)]);
+    let w = world.wf(W);
+    assert_eq!(w.unresolved_findings(), BTreeSet::from([id]));
+    assert_eq!(w.gate, None);
+}
+
+#[test]
+fn i09_a_corrected_merge_leaves_one_open_decision() {
+    let mut world = gated();
+    let MergeRead::Merged(first) = world.merge_at(W, MERGED) else {
+        unreachable!()
+    };
+    let second = Merge {
+        commit: "other".into(),
+        ..first.clone()
+    };
+    world.see(W, Vec::new(), MergeRead::Merged(first));
+    let read = MergeRead::Merged(second.clone());
+    world.see(W, Vec::new(), read.clone());
+    let answer = fact(3000, corrected(MERGED, Body::Merged(second)));
+    world.see(W, vec![answer], read);
+    let commit = "other".to_owned();
+    let hold = Hold::UnacceptedMerge {
+        commit: commit.clone(),
+    };
+    assert_eq!(holds(&world.wf(W)), [hold]);
+    let choice = MergeChoice::Deliver;
+    world.instruct(W, Instruction::ResolveMerge { commit, choice });
+    assert_accepted(&mut world);
+}
+
+/// Claims with one more fact from the read just before the claim.
+fn claim_with(world: &mut World, body: Body) -> Option<Effect> {
+    let observation = Observation {
+        facts: vec![fact(1500, body)],
+        merge: MergeRead::Open,
+    };
+    world.store.claim(&owner(), W, &observation).unwrap()
+}
+
+#[test]
+fn i07_a_repair_that_did_not_start_ends_with_the_head_that_it_was_for() {
+    let foreign = |w: &Workflow| {
+        let mut open = w.holds.iter();
+        open.any(|open| matches!(open.hold, Hold::ForeignChange { .. }))
+    };
+    let mut based = change("head-1", &[ROUTINE]);
+    based.base = "base-2".into();
+    for (next, changed) in [(change("head-2", &[MIGRATION]), true), (based, false)] {
+        let mut world = candidate(ROUTINE);
+        world.fail(W, 10);
+        assert_eq!(world.planned(W), ["attempt:2"]);
+        let moved = Body::Source(pr(1, &next));
+        assert_eq!(claim_with(&mut world, moved), None);
+        let w = world.wf(W);
+        assert_eq!((w.phase, foreign(&w)), (Phase::Verifying, changed));
+        assert_eq!(w.candidate.unwrap().change, next);
+        assert!(world.planned(W).is_empty());
+    }
+}
+
+#[test]
+fn i07_an_attempt_that_did_not_start_ends_with_its_reason() {
+    let incomplete = Report {
+        contract: Some(Contract::Incomplete {
+            missing: vec!["exit codes".into()],
+        }),
+        ..good()
+    };
+    for supplement in [false, true] {
+        let mut world = candidate(ROUTINE);
+        if supplement {
+            world.pass_with(W, 10, incomplete.clone());
+        } else {
+            world.fail(W, 10);
+        }
+        assert_eq!(world.planned(W), ["attempt:2"]);
+        let passed = world.result_of(W, 11, JobStatus::Passed, good());
+        let effect = claim_with(&mut world, passed).expect("the next work");
+        assert!(
+            matches!(effect.intent, Intent::RequestGate(_)),
+            "{effect:?}"
+        );
+        assert_eq!(world.wf(W).phase, Phase::AwaitingOwner);
+    }
+    // A failure replaces a supplement by a repair. The number was never used.
+    let mut world = candidate(ROUTINE);
+    world.pass_with(W, 10, incomplete);
+    let failed = world.result_of(W, 11, JobStatus::Failed, failing(ROUTINE));
+    let effect = claim_with(&mut world, failed).expect("a repair");
+    let Intent::DispatchAttempt { number, kind, .. } = effect.intent else {
+        panic!("no attempt");
+    };
+    assert_eq!((number, kind), (2, AttemptKind::Repair));
+    assert_eq!(world.wf(W).attempts_used, 2);
+}
+
+/// The source is only read after a settlement, and the contract report is not complete.
+fn supplemented() -> (World, String) {
+    let mut world = World::new();
+    world.start(W, policy());
+    let dispatch = world.attempt(W);
+    let settled = world.succeeded(W, "head-1", &[]);
+    let found = Some(pr(1, &change("head-1", &[ROUTINE])));
+    world.tell(
+        W,
+        [settled, Body::SourceAfterSettlement { dispatch, found }],
+    );
+    let missing = vec!["exit codes".into()];
+    let report = Report {
+        contract: Some(Contract::Incomplete { missing }),
+        ..good()
+    };
+    world.pass_with(W, 10, report);
+    assert_eq!(world.run(W), ["attempt:2"]);
+    let dispatch = world.attempt(W);
+    (world, dispatch)
+}
+
+#[test]
+fn i12_a_supplement_that_left_another_head_ends_without_a_crash() {
+    for succeeded in [true, false] {
+        let (mut world, dispatch) = supplemented();
+        let settled = if succeeded {
+            world.succeeded(W, "head-2", &[])
+        } else {
+            let (dispatch, result) = (dispatch.clone(), Settlement::Failed);
+            Body::Settled { dispatch, result }
+        };
+        let found = Some(pr(1, &change("head-3", &[ROUTINE])));
+        let read = Body::SourceAfterSettlement {
+            dispatch: dispatch.clone(),
+            found,
+        };
+        world.tell(W, [settled, read, Body::AttemptClosed { dispatch }]);
+        let w = world.wf(W);
+        assert_eq!(w.phase, Phase::Verifying);
+        assert!(matches!(holds(&w)[..], [Hold::ForeignChange { .. }]));
+        assert_eq!(w.candidate.unwrap().change.head, "head-3");
+    }
+}
+
+#[test]
+fn i16_a_head_that_returns_after_a_read_after_settlement_is_a_new_fact() {
+    let mut world = candidate(ROUTINE);
+    world.fail(W, 10);
+    world.run(W);
+    let dispatch = world.attempt(W);
+    let settled = world.succeeded(W, "head-2", &[]);
+    let found = Some(pr(1, &change("head-2", &[ROUTINE])));
+    world.tell(
+        W,
+        [settled, Body::SourceAfterSettlement { dispatch, found }],
+    );
+    let back = Body::Source(pr(1, &change("head-1", &[ROUTINE])));
+    let decision = world.tell(W, [back]);
+    assert_eq!(decision.rules, [Rule::X2]);
+    assert_eq!(world.wf(W).candidate.unwrap().change.head, "head-1");
+}
