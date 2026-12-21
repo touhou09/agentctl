@@ -931,6 +931,23 @@ fn create_skips_a_name_in_use_and_ends_when_none_is_free() {
         "The highest ticket number of this project has no next number. Rename that file."
     );
 
+    // A project name has at most 64 characters, so each file name of a write fits a file system.
+    let long = "a".repeat(65);
+    let too_long = [
+        "create",
+        long.as_str(),
+        "--title",
+        "New",
+        "--body-file",
+        "-",
+    ];
+    store.refused(&too_long, "invalid_usage");
+    assert!(!store.root.join(&long).exists());
+    let longest = ["create", &long[..64], "--title", "New", "--body-file", "-"];
+    let id = format!("{}-1", "A".repeat(64));
+    assert_eq!(store.ok_with(&longest, "Body\n")["id"], id.as_str());
+    assert_eq!(store.ok(&["move", &id, "started"])["unchanged"], false);
+
     // An entry that is not a regular file has no number. Its name is skipped like each name in use.
     store.seed(
         "link",
@@ -1213,6 +1230,21 @@ fn a_result_over_the_limit_is_refused() {
             "message": "The result is larger than 1 MiB. Ask for fewer tickets, or for less of each ticket."
         })
     );
+
+    // The limit counts each byte of the output, with the line end.
+    let with_note = |length: usize| {
+        let note = format!("labels: []\nnote: \"{}\"", "a".repeat(length));
+        let ticket = seeded(30, "backlog", "[]").replace("labels: []", &note);
+        store.seed("demo", "DEMO-30", &ticket);
+        store.run(&["get", "DEMO-30", "--meta"], "")
+    };
+    let other_bytes = with_note(10).stdout.len() - 10;
+    let fits = with_note(1024 * 1024 - other_bytes);
+    assert!(fits.status.success());
+    assert_eq!(fits.stdout.len(), 1024 * 1024);
+    let over = with_note(1024 * 1024 - other_bytes + 1);
+    assert_eq!(over.status.code(), Some(2));
+    assert!(over.stdout.is_empty());
 }
 
 // T26, boundary: a `## Comments` line inside fenced code is an example, not the heading.
@@ -1253,6 +1285,17 @@ fn a_heading_inside_fenced_code_stays_in_the_description() {
     let read = store.ok(&["get", "DEMO-1", "--comments"]);
     assert_eq!(read["comments"], 2);
     assert!(read["thread"].as_str().unwrap().ends_with("Second"));
+
+    // Fenced code without an end would hold a new comment, so the command does not write it.
+    let open = seeded(2, "backlog", "[]").replace("Body 2\n", "Example:\n\n~~~\ncode\n");
+    store.seed("demo", "DEMO-2", &open);
+    let before = store.snapshot();
+    let output = store.run(&["comment", "DEMO-2", "--body-file", "-"], "Approved\n");
+    let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+    assert_eq!(error["code"], "invalid_ticket", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("fenced code"));
+    assert!(output.stdout.is_empty());
+    assert_eq!(store.snapshot(), before);
 }
 
 // T27, regression: a write looks for the ticket again after its wait for the lock.

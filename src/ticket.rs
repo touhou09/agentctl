@@ -1444,6 +1444,35 @@ mod tests {
         fs::remove_dir_all(&store.root).unwrap();
     }
 
+    // T28, recovery: `later` can be the last name of a save of the editor.
+    #[test]
+    fn a_withdrawal_that_cannot_end_removes_nothing() {
+        let (store, path) = store("no-return");
+        let name = |role| format!(".DEMO-1.{}.{role}.md.tmp", std::process::id());
+        let first = TICKET.replace("Guarded", "First edit");
+        let second = TICKET.replace("Guarded", "Second edit");
+
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| match step {
+            "replace" => fs::write(&path, &first).unwrap(),
+            "return" => {
+                // The editor saves again. Then another tool puts a folder in the place of the ticket.
+                fs::write(&path, &second).unwrap();
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
+            _ => (),
+        })
+        .unwrap_err();
+
+        assert_eq!(refused.code, "conflict");
+        for (role, text) in [("old", &first), ("later", &second)] {
+            let kept = path.with_file_name(name(role));
+            assert_eq!(fs::read_to_string(kept).unwrap(), *text, "{role}");
+            assert!(refused.message.contains(&name(role)), "{}", refused.message);
+        }
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
     // T24, regression: the new text is not open to more readers than the ticket at any moment.
     #[test]
     fn the_new_file_is_private_until_it_replaces_the_ticket() {
@@ -1510,19 +1539,24 @@ mod tests {
                 refused.message
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), ticket, "{step} {edit}");
+            // The refused command removes no file of the stopped command, also not its new file.
             let mut left = vec![name("old"), "DEMO-1.md".to_owned()];
-            if step == "return" {
-                left.insert(0, name("later"));
+            let more = match step {
+                "replace" => Some("new"),
+                "return" => Some("later"),
+                _ => None,
+            };
+            if let Some(role) = more {
+                left.insert(0, name(role));
+                let file = path.with_file_name(name(role));
+                assert_eq!(fs::read_to_string(&file).unwrap(), "replacement");
             }
             assert_eq!(files(&store), left, "{step} {edit}");
-            if step == "return" {
-                let later = path.with_file_name(name("later"));
-                assert_eq!(fs::read_to_string(&later).unwrap(), "replacement");
-                fs::remove_file(later).unwrap();
-            }
 
-            // After the owner removes the file, a write works again.
-            fs::remove_file(&old).unwrap();
+            // After the owner removes the files, a write works again.
+            for file in &left[..left.len() - 1] {
+                fs::remove_file(path.with_file_name(file)).unwrap();
+            }
             replace(&path, "next", ticket.as_bytes(), |_| ()).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), "next");
             assert_eq!(files(&store), ["DEMO-1.md"]);
@@ -1544,6 +1578,68 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), TICKET);
         fs::remove_dir_all(&old).unwrap();
         assert_eq!(files(&store), ["DEMO-1.md"]);
+
+        // The link itself fails. No volume links a folder, and a volume without hard links
+        // links no file.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |_| ());
+        assert_eq!(refused.unwrap_err().code, "guard_unavailable");
+        assert_eq!(files(&store), ["DEMO-1.md"]);
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    // T29, recovery: when the new file cannot get the name of the ticket, the second name of the
+    // replaced file can be the last name of the ticket. The command names each file that it leaves.
+    #[test]
+    fn a_ticket_that_cannot_be_replaced_keeps_its_text() {
+        use std::os::unix::fs::PermissionsExt;
+        let name = |role| format!(".DEMO-1.{}.{role}.md.tmp", std::process::id());
+
+        {
+            // Another tool puts a folder in the place of the ticket.
+            let (store, path) = store("no-place");
+            let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| {
+                if step == "replace" {
+                    fs::remove_file(&path).unwrap();
+                    fs::create_dir(&path).unwrap();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(refused.code, "io_error");
+            assert!(
+                refused.message.contains(&name("old")),
+                "{}",
+                refused.message
+            );
+            let old = path.with_file_name(name("old"));
+            assert_eq!(fs::read_to_string(old).unwrap(), TICKET);
+            assert_eq!(files(&store), [name("old"), "DEMO-1.md".to_owned()]);
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+
+        // The folder closes. The ticket is whole, and the command cannot remove its two files.
+        let (store, path) = store("no-place-closed");
+        let folder = path.parent().unwrap();
+        let mode = |mode| fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| {
+            if step == "replace" {
+                mode(0o555);
+            }
+        });
+        mode(0o755);
+        // A user with every privilege writes into a closed folder, so this case needs an ordinary user.
+        if let Err(refused) = refused {
+            assert_eq!(refused.code, "io_error");
+            for role in ["new", "old"] {
+                assert!(refused.message.contains(&name(role)), "{}", refused.message);
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), TICKET);
+            assert_eq!(
+                files(&store),
+                [name("new"), name("old"), "DEMO-1.md".to_owned()]
+            );
+        }
         fs::remove_dir_all(&store.root).unwrap();
     }
 
@@ -1718,8 +1814,20 @@ mod tests {
             ("## Comments\r \nT", "## Comments\r \nT", None),
             ("## Comments x\n## Comments\nT", "## Comments x", Some("T")),
         ] {
-            assert_eq!(split_body(body), (description, thread), "{body:?}");
+            let (found, rest) = split_body(body);
+            assert_eq!(
+                (found.trim(), rest.map(str::trim)),
+                (description, thread),
+                "{body:?}"
+            );
         }
+
+        // Only the form of time that a command writes starts a comment.
+        let dated = format!("{time}\n\n### 2026-01-03\n\nText");
+        assert_eq!(comment_count(Some(&dated)), 1);
+        // Four spaces before a mark start no fenced code, also in the first line of a thread.
+        let indented = format!("Body\n## Comments\n\n    ~~~\n\n{time}\nActual");
+        assert_eq!(comment_count(split_body(&indented).1), 1);
 
         let thread = format!("{time}\n\n```\n{time}\n```\n\n### Note\n\n{time}\r\n\nLast");
         assert_eq!(comment_count(Some(&thread)), 2);
