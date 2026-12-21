@@ -4,9 +4,11 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
+use std::time::{Duration, Instant};
 
 struct Store {
     root: PathBuf,
@@ -49,6 +51,27 @@ impl Store {
             .unwrap();
         // The process may exit before it reads its input, so a closed pipe is not a failure.
         let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        child.wait_with_output().unwrap()
+    }
+
+    /// Like `run`, for a command that an earlier version never ended. The output must be small.
+    fn run_bounded(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self
+            .command(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+        let end = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > end {
+                child.kill().unwrap();
+                panic!("{args:?} did not end");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         child.wait_with_output().unwrap()
     }
 
@@ -186,6 +209,8 @@ fn a_ticket_goes_through_its_whole_life_in_the_documented_file_format() {
          created_at: \"<T>\"\nupdated_at: \"<T>\"\n---\n## Done when\n- [ ] an expired token gets 401\n"
     );
 
+    let body_file = store.root.parent().unwrap().join("body.md");
+    fs::write(&body_file, "Child body\n").unwrap();
     let child = [
         "create",
         "demo",
@@ -196,9 +221,9 @@ fn a_ticket_goes_through_its_whole_life_in_the_documented_file_format() {
         "--related",
         "DEMO-1",
         "--body-file",
-        "-",
+        body_file.to_str().unwrap(),
     ];
-    assert_eq!(store.ok_with(&child, "Child body\n")["id"], "DEMO-2");
+    assert_eq!(store.ok(&child)["id"], "DEMO-2");
     assert_eq!(
         store.ok(&[
             "label", "DEMO-2", "--add", "api", "--add", "auth", "--add", "api"
@@ -218,11 +243,17 @@ fn a_ticket_goes_through_its_whole_life_in_the_documented_file_format() {
             json!({"type": "ticket_moved", "id": "DEMO-2", "state": state, "unchanged": false})
         );
     }
-    // A closed ticket stays closed.
+    // A closed ticket stays closed, and the command does not write the file again.
+    let file = || {
+        let file = fs::metadata(store.path("demo", "DEMO-2")).unwrap();
+        (file.ino(), file.modified().unwrap())
+    };
+    let before = file();
     assert_eq!(
         store.ok(&["move", "DEMO-2", "started"]),
         json!({"type": "ticket_moved", "id": "DEMO-2", "state": "completed", "unchanged": true})
     );
+    assert_eq!(file(), before);
     assert_eq!(
         store.text("demo", "DEMO-2"),
         "---\nid: \"DEMO-2\"\ntitle: \"Reject an expired token\"\nstate: \"completed\"\nlabels: [\"api\", \"auth\"]\n\
@@ -297,6 +328,12 @@ fn writes_need_the_owner_grant_and_leave_the_store_unchanged() {
         vec!["label", "DEMO-1", "--add", "api"],
         vec!["comment", "DEMO-1", "--body-file", "-"],
         vec!["move", "DEMO-1", "started"],
+        // The grant is checked first, so arguments outside the documented form get the same answer.
+        vec!["move"],
+        vec!["move", "DEMO-1", "backlog"],
+        vec!["create", "../example", "--title"],
+        vec!["label", "DEMO-9", "--force", "yes"],
+        vec!["comment", "OTHER", "--body-file", "/missing/example"],
     ] {
         store.refused(&args, "not_permitted");
     }
@@ -328,6 +365,11 @@ fn arguments_outside_the_documented_shape_are_refused() {
         vec!["list", "demo", "--exec", "echo example"],
         vec!["list", "demo", "--limit"],
         vec!["list", "demo", "extra"],
+        vec!["list", "demo", "--since", "example"],
+        vec!["list", "demo", "--since", ""],
+        vec!["list", "demo", "--since", "2026-13-01"],
+        vec!["list", "demo", "--since", "2026-01-01T24:00:00Z"],
+        vec!["list", "demo", "--since", "2026-01-01T09:00:59+09:00"],
         vec!["get"],
         vec!["get", "DEMO"],
         vec!["get", "../example/DEMO-1"],
@@ -354,9 +396,24 @@ fn arguments_outside_the_documented_shape_are_refused() {
         vec!["move", "DEMO-1", "started", "--force", "yes"],
     ] {
         let message = store.refused(&args, "invalid_usage");
-        assert!(
-            !message.contains("example"),
-            "{args:?} leaked into {message}"
+        assert_eq!(
+            message, "Use agentctl --help for ticket commands.",
+            "{args:?}"
+        );
+    }
+    assert_eq!(store.snapshot(), before);
+
+    // A body that is missing, a folder, too long or not text is refused.
+    let folder = store.root.parent().unwrap();
+    let (long, binary) = (folder.join("long.md"), folder.join("binary.md"));
+    fs::write(&long, vec![b'a'; 1024 * 1024 + 1]).unwrap();
+    fs::write(&binary, [0xff, 0xfe]).unwrap();
+    for body in [&folder.join("missing.md"), folder, &long, &binary] {
+        let comment = ["comment", "DEMO-1", "--body-file", body.to_str().unwrap()];
+        let message = store.refused(&comment, "invalid_usage");
+        assert_eq!(
+            message,
+            "The body must be readable UTF-8 text of at most 1 MiB."
         );
     }
     assert_eq!(store.snapshot(), before);
@@ -368,6 +425,11 @@ fn arguments_outside_the_documented_shape_are_refused() {
     // An empty comment is not written.
     store.refused(&["comment", "DEMO-1", "--body-file", "-"], "invalid_usage");
     assert_eq!(store.snapshot(), before);
+
+    // A body of 1 MiB is written.
+    fs::write(&long, vec![b'a'; 1024 * 1024]).unwrap();
+    store.ok(&["comment", "DEMO-1", "--body-file", long.to_str().unwrap()]);
+    assert!(fs::metadata(store.path("demo", "DEMO-1")).unwrap().len() > 1024 * 1024);
 }
 
 // T4, negative.
@@ -483,9 +545,29 @@ fn a_list_is_bounded_and_filtered() {
         ["DEMO-59", "DEMO-60"]
     );
     assert_eq!(
+        store.ok(&["list", "demo", "--since", "2026-01-01"])["matched"],
+        60
+    );
+    assert_eq!(
+        store.ok(&["list", "demo", "--since", "2026-01-02"])["matched"],
+        0
+    );
+    assert_eq!(
         store.ok(&["list", "demo", "--state", "review"])["rows"],
         json!([])
     );
+
+    // Tickets with one creation time are in the order of their numbers, not of their names.
+    let same_time = seeded(9, "backlog", "[]").replace("DEMO-9", "DEMO-100");
+    store.seed("demo", "DEMO-100", &same_time);
+    let all = rows(&store.ok(&["list", "demo", "--limit", "500"]));
+    assert_eq!(all[8..11], ["DEMO-9", "DEMO-100", "DEMO-10"]);
+
+    // A row stays short when a title is long.
+    let long = seeded(70, "review", "[]").replace("Ticket 70", &"가".repeat(500));
+    store.seed("demo", "DEMO-70", &long);
+    let row = store.ok(&["list", "demo", "--state", "review"])["rows"][0].clone();
+    assert_eq!(row[2], json!(format!("{}…", "가".repeat(200))));
 }
 
 // T6, boundary.
@@ -588,7 +670,34 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
     store.refused(&["label", "DEMO-2", "--add", "api"], "invalid_ticket");
     assert_eq!(store.snapshot(), before);
 
+    // A file that cannot be opened is named in the same way.
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[]"));
+    let closed = store.path("demo", "DEMO-2");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    for args in [vec!["list", "demo"], vec!["get", "DEMO-2"]] {
+        let message = store.refused(&args, "invalid_ticket");
+        assert!(message.contains("DEMO-2.md"), "{message}");
+        assert!(message.contains("permission denied"), "{message}");
+    }
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // A folder that cannot be written gives `io_error`, and its tickets stay.
+    let folder = store.root.join("demo");
+    let before = store.snapshot();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    let create = ["create", "demo", "--title", "New", "--body-file", "-"];
+    let outputs = [
+        store.run(&["move", "DEMO-1", "started"], ""),
+        store.run(&create, "Body\n"),
+    ];
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    for output in outputs {
+        let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+        assert_eq!(error["code"], "io_error", "{error}");
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(store.snapshot(), before);
+
     assert_eq!(store.ok(&["list", "demo"])["matched"], 2);
     assert_eq!(store.ok(&["move", "DEMO-2", "started"])["unchanged"], false);
 }
@@ -659,12 +768,298 @@ fn concurrent_writers_lose_nothing() {
     assert_eq!(leftovers, Vec::<String>::new(), "no temporary file stays");
 }
 
+// T13, negative: a link is not followed, and a name in another case is another name.
+#[test]
+fn links_and_names_in_another_case_are_outside_the_store() {
+    let store = Store::new("links", true);
+    store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    let outside = store.root.parent().unwrap().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let child = |number| {
+        seeded(number, "backlog", "[]").replace("created_at", "parent: \"[[DEMO-1]]\"\ncreated_at")
+    };
+    fs::write(
+        outside.join("OUT-1.md"),
+        child(1).replace("id: \"DEMO", "id: \"OUT"),
+    )
+    .unwrap();
+    fs::write(outside.join("DEMO-2.md"), child(2)).unwrap();
+    symlink(&outside, store.root.join("out")).unwrap();
+    symlink(outside.join("DEMO-2.md"), store.path("demo", "DEMO-2")).unwrap();
+    // On a volume that ignores case, this file also answers to the name DEMO-3.md.
+    store.seed("demo", "demo-3", &child(3));
+    // The snapshot follows the links, so it also holds the files outside the root.
+    let before = store.snapshot();
+
+    assert_eq!(store.ok(&["projects"])["projects"], json!(["demo"]));
+    assert_eq!(rows(&store.ok(&["list", "demo"])), ["DEMO-1"]);
+    assert_eq!(store.ok(&["children", "DEMO-1"])["matched"], 0);
+    for args in [
+        vec!["list", "out"],
+        vec!["list", "DEMO"],
+        vec!["get", "OUT-1"],
+        vec!["get", "DEMO-2"],
+        vec!["get", "DEMO-3"],
+        vec!["move", "OUT-1", "started"],
+        vec!["move", "DEMO-2", "started"],
+        vec!["move", "DEMO-3", "started"],
+        vec!["label", "DEMO-2", "--add", "api"],
+        vec!["label", "OUT-1", "--add", "api"],
+    ] {
+        store.refused(&args, "not_found");
+    }
+    for project in ["out", "DEMO"] {
+        let create = ["create", project, "--title", "New", "--body-file", "-"];
+        store.refused(&create, "conflict");
+    }
+    assert_eq!(store.snapshot(), before);
+
+    // Only a volume that keeps case can hold two folders with one key. Each command for the key refuses them.
+    if fs::create_dir(store.root.join("DEMO")).is_ok() {
+        assert_eq!(store.ok(&["projects"])["projects"], json!(["DEMO", "demo"]));
+        for args in [
+            vec!["list", "demo"],
+            vec!["list", "DEMO"],
+            vec!["get", "DEMO-1"],
+            vec!["move", "DEMO-1", "started"],
+            vec!["create", "demo", "--title", "New", "--body-file", "-"],
+        ] {
+            store.refused(&args, "conflict");
+        }
+        fs::remove_dir(store.root.join("DEMO")).unwrap();
+        assert_eq!(store.snapshot(), before);
+    }
+}
+
+// T14, recovery: a name that is in use is skipped, and the command ends when no name is free.
+#[test]
+fn create_skips_a_name_in_use_and_ends_when_none_is_free() {
+    let store = Store::new("names", true);
+    store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    store.seed("demo", "demo-2", "not a ticket");
+    // Only a volume that ignores case has a name in use that is not the name of a ticket.
+    let ignores_case = store.path("demo", "DEMO-2").exists();
+    let create = ["create", "demo", "--title", "New", "--body-file", "-"];
+
+    let output = store.run_bounded(&create, "Body\n");
+    let created: Value = serde_json::from_slice(&output.stdout).expect("one JSON line");
+    let expected = if ignores_case { "DEMO-3" } else { "DEMO-2" };
+    assert_eq!(created["id"], expected);
+    assert_eq!(
+        fs::read_to_string(store.path("demo", "demo-2")).unwrap(),
+        "not a ticket"
+    );
+
+    // The highest number that a name can hold has no next number.
+    store.seed("max", "MAX-18446744073709551615", "not read");
+    let last = ["create", "max", "--title", "New", "--body-file", "-"];
+    let output = store.run_bounded(&last, "Body\n");
+    let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+    assert_eq!(error["code"], "conflict");
+
+    if ignores_case {
+        for number in 4..104 {
+            store.seed("demo", &format!("demo-{number}"), "not a ticket");
+        }
+        let before = store.snapshot();
+        let output = store.run_bounded(&create, "Body\n");
+        let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+        assert_eq!(error["code"], "conflict");
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(store.snapshot(), before);
+    }
+}
+
+// T15, regression: a write does not open a ticket to more readers.
+#[test]
+fn a_write_keeps_the_access_mode_of_the_ticket() {
+    let store = Store::new("mode", true);
+    store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    let path = store.path("demo", "DEMO-1");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    store.ok_with(&["comment", "DEMO-1", "--body-file", "-"], "Kept\n");
+    store.ok(&["move", "DEMO-1", "started"]);
+
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o640);
+    assert!(store.text("demo", "DEMO-1").contains("Kept"));
+}
+
+// T16, boundary: one result stays small when a ticket holds a long text.
+#[test]
+fn a_long_text_is_cut_and_marked() {
+    const LIMIT: usize = 64 * 1024;
+    let store = Store::new("long", false);
+    // Three bytes for each character, so a cut inside a character would not be text.
+    let long = "가".repeat(30_000);
+    let body = format!(
+        "{long}\n\n## Comments\n\n### 2026-01-02T00:00:00Z\n\nFirst {long}\n\n### 2026-01-03T00:00:00Z\n\nLast\n"
+    );
+    store.seed(
+        "demo",
+        "DEMO-1",
+        &seeded(1, "backlog", "[]").replace("Body 1\n", &body),
+    );
+    store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[]"));
+
+    let ticket = store.ok(&["get", "DEMO-1", "--comments"]);
+    let description = ticket["description"].as_str().unwrap();
+    let thread = ticket["thread"].as_str().unwrap();
+    assert!(description.len() <= LIMIT && description.len() > LIMIT - 4);
+    assert!(description.starts_with("가가"));
+    assert!(thread.len() <= LIMIT && thread.len() > LIMIT - 4);
+    assert!(
+        thread.ends_with("### 2026-01-03T00:00:00Z\n\nLast"),
+        "the newest comment stays"
+    );
+    assert_eq!(ticket["cut"], json!(["description", "thread"]));
+    assert_eq!(ticket["file"], json!(store.path("demo", "DEMO-1")));
+    assert_eq!(ticket["comments"], 2, "the count covers the whole thread");
+
+    let short = store.ok(&["get", "DEMO-2", "--comments"]);
+    assert_eq!(short["description"], "Body 2");
+    assert_eq!(short.get("thread"), Some(&Value::Null));
+    assert!(short.get("cut").is_none() && short.get("file").is_none());
+    let meta = store.ok(&["get", "DEMO-1", "--meta"]);
+    assert!(meta.get("cut").is_none(), "no text, so no cut");
+}
+
+// T17, boundary: other forms that the writers of a shared folder use.
+#[test]
+fn other_forms_of_a_shared_folder_are_read() {
+    let store = Store::new("forms", true);
+    store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    // Windows line ends, a parent as a list of one link, decimal numbers, and a subheading in a comment.
+    let ticket = "---\r\nid: DEMO-2\r\ntitle: Windows\r\nstate: todo\r\nparent:\r\n  - \"[[DEMO-1]]\"\r\n\
+                  estimate: 1.5\r\ntiny: 1e-07\r\nversion: 1.2.3\r\ncreated_at: 2026-01-01T00:00:00Z\r\n---\r\n\
+                  Body\r\n\r\n## Comments\r\n\r\n### 2026-01-02T00:00:00Z\r\n\r\nFirst\r\n\r\n### Note\r\n\r\nText\r\n";
+    store.seed("demo", "DEMO-2", ticket);
+
+    let read = store.ok(&["get", "DEMO-2", "--comments"]);
+    assert_eq!(read["meta"]["estimate"], json!(1.5));
+    assert_eq!(read["meta"]["tiny"], json!(1e-7));
+    assert_eq!(read["meta"]["version"], "1.2.3");
+    assert_eq!(read["description"], "Body");
+    assert_eq!(read["comments"], 1, "a subheading is not a comment");
+    assert_eq!(rows(&store.ok(&["children", "DEMO-1"])), ["DEMO-2"]);
+
+    // The children come from every project, and a limit keeps the most recently created.
+    let other = seeded(3, "backlog", "[]")
+        .replace("DEMO-3", "OTHER-1")
+        .replace("created_at", "parent: \"[[DEMO-1]]\"\ncreated_at");
+    store.seed("other", "OTHER-1", &other);
+    assert_eq!(
+        rows(&store.ok(&["children", "DEMO-1"])),
+        ["DEMO-2", "OTHER-1"]
+    );
+    let last = store.ok(&["children", "DEMO-1", "--limit", "1"]);
+    assert_eq!(rows(&last), ["OTHER-1"]);
+    assert_eq!(last["matched"], 2);
+
+    store.ok_with(&["comment", "DEMO-2", "--body-file", "-"], "Second\n");
+    let written = fs::read_to_string(store.path("demo", "DEMO-2")).unwrap();
+    assert_eq!(written.matches("## Comments").count(), 1, "{written}");
+    let read = store.ok(&["get", "DEMO-2", "--comments"]);
+    assert_eq!(read["comments"], 2);
+    assert!(read["thread"].as_str().unwrap().ends_with("Second"));
+}
+
+// T18, regression: the time of a write is the time of the write, not of the start of the command.
+#[test]
+fn a_writer_that_waits_for_its_input_does_not_set_an_earlier_time() {
+    let store = Store::new("clock", true);
+    store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    let updated = || store.ok(&["get", "DEMO-1", "--meta"])["meta"]["updated_at"].clone();
+
+    let mut waiting = store
+        .command(&["comment", "DEMO-1", "--body-file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(1100));
+    store.ok(&["move", "DEMO-1", "started"]);
+    let moved = updated();
+    waiting.stdin.take().unwrap().write_all(b"Late\n").unwrap();
+    assert!(waiting.wait_with_output().unwrap().status.success());
+
+    let commented = updated();
+    assert!(
+        commented.as_str() >= moved.as_str(),
+        "{commented} is before {moved}"
+    );
+}
+
+// T21, recovery: a writer that never frees the lock does not stop each later command for ever.
+#[test]
+fn a_held_lock_ends_a_write_with_busy() {
+    let store = Store::new("busy", true);
+    store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    let lock = fs::File::create(store.root.join(".tracker.lock")).unwrap();
+    lock.lock().unwrap();
+    let before = store.snapshot();
+
+    let create = ["create", "demo", "--title", "New", "--body-file", "-"];
+    let outputs = thread::scope(|scope| {
+        let moved = scope.spawn(|| store.run_bounded(&["move", "DEMO-1", "started"], ""));
+        let created = scope.spawn(|| store.run_bounded(&create, "Body\n"));
+        [moved.join().unwrap(), created.join().unwrap()]
+    });
+    for output in outputs {
+        let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+        assert_eq!(error["code"], "busy", "{error}");
+        assert_eq!(output.status.code(), Some(2));
+    }
+    assert_eq!(store.snapshot(), before);
+    // A read does not wait for the lock.
+    assert_eq!(store.ok(&["get", "DEMO-1", "--meta"])["id"], "DEMO-1");
+
+    lock.unlock().unwrap();
+    assert_eq!(store.ok(&["move", "DEMO-1", "started"])["unchanged"], false);
+}
+
 // T9, regression: the fixture commands and the MCP tool list do not gain ticket access.
 #[test]
 fn the_fixture_and_mcp_entry_points_stay_without_ticket_access() {
     let store = Store::new("separate", true);
     store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
     let before = store.snapshot();
+
+    // A fixture command with the configuration of the folder gives nothing of a ticket.
+    let agentctl = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_agentctl"))
+            .env_clear()
+            .env("AGENTCTL_CONFIG", &store.config)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    for args in [
+        ["fixture", "status", "demo", "DEMO-1"].as_slice(),
+        [
+            "fixture",
+            "preview-request",
+            "demo",
+            "DEMO-1",
+            "request-1",
+            "move",
+        ]
+        .as_slice(),
+    ] {
+        let printed = agentctl(args);
+        assert!(
+            !printed.is_empty() && !printed.contains("Ticket 1"),
+            "{printed}"
+        );
+    }
+    let help = agentctl(&["--help"]);
+    for verb in [
+        "projects", "list", "get", "children", "create", "label", "comment", "move",
+    ] {
+        assert!(help.contains(&format!("agentctl ticket {verb}")), "{verb}");
+    }
 
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_agentctl"));
     let mut child = mcp
