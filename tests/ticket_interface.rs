@@ -715,17 +715,34 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
     assert!(message.contains("not text"), "{message}");
     assert_eq!(store.snapshot(), before);
 
-    // A label that only the other writer of the folder reads as a number would get quotes, and
-    // that writer would then show another label.
-    for label in ["０１", "18446744073709551616"] {
+    // A label without quotes that the other writer of the folder reads as a number, or without
+    // the separator characters at its ends, would get quotes, and that writer would then show
+    // another label.
+    for label in [
+        "０１",
+        "18446744073709551616",
+        "\u{1c}０１\u{1f}",
+        "\u{1c}v1\u{1f}",
+    ] {
         let labels = format!("labels:\n  - {label}\n  - v2");
         let ticket = seeded(2, "backlog", "[]").replace("labels: []", &labels);
         store.seed("demo", "DEMO-2", &ticket);
         let before = store.snapshot();
         let message = store.refused(&["label", "DEMO-2", "--add", "api"], "invalid_ticket");
-        assert!(message.contains("number"), "{message}");
+        assert!(message.contains("quotes"), "{message}");
         assert_eq!(store.snapshot(), before);
     }
+
+    // A label in quotes is the same text for both writers, and the command writes such labels.
+    let quoted = "[\"０１\", \"18446744073709551616\", \"①\"]";
+    store.seed("demo", "DEMO-2", &seeded(2, "backlog", quoted));
+    let labeled = store.ok(&["label", "DEMO-2", "--add", "２０２６"]);
+    assert_eq!(
+        labeled["labels"],
+        json!(["０１", "18446744073709551616", "①", "２０２６"])
+    );
+    let labeled = store.ok(&["label", "DEMO-2", "--add", "api"]);
+    assert_eq!(labeled["labels"].as_array().unwrap().len(), 5);
 
     // A file that cannot be opened is named in the same way.
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[]"));
@@ -1025,25 +1042,27 @@ fn a_write_keeps_the_access_mode_of_the_ticket() {
     assert_eq!(mode & 0o777, 0o640);
     assert!(store.text("demo", "DEMO-1").contains("Kept"));
 
-    // On macOS, a write also keeps the access control list and the extended attributes.
+    // On macOS the owner can lock a file. A locked ticket gets no write, and the command leaves
+    // no file of its own, which would be locked too.
     #[cfg(target_os = "macos")]
     {
-        let tool = |program: &str, args: &[&str]| {
-            let output = Command::new(program)
-                .args(args)
+        let flag = |flag: &str| {
+            let done = Command::new("/usr/bin/chflags")
+                .arg(flag)
                 .arg(&path)
-                .output()
+                .status()
                 .unwrap();
-            assert!(output.status.success(), "{program}: {output:?}");
-            String::from_utf8(output.stdout).unwrap()
+            assert!(done.success(), "chflags {flag}");
         };
-        tool("/bin/chmod", &["+a", "everyone deny chown"]);
-        tool("/usr/bin/xattr", &["-w", "user.note", "kept"]);
-        store.ok_with(&["comment", "DEMO-1", "--body-file", "-"], "Listed\n");
-        store.ok(&["move", "DEMO-1", "review"]);
-        assert!(tool("/bin/ls", &["-le"]).contains("everyone deny chown"));
-        assert_eq!(tool("/usr/bin/xattr", &["-p", "user.note"]).trim(), "kept");
-        assert!(store.text("demo", "DEMO-1").contains("Listed"));
+        flag("uchg");
+        let before = store.snapshot();
+        let output = store.run(&["move", "DEMO-1", "review"], "");
+        let after = store.snapshot();
+        // The flag goes before the assertions, so the folder of the test can be removed.
+        flag("nouchg");
+        let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+        assert_eq!(error["code"], "guard_unavailable", "{error}");
+        assert_eq!(after, before);
     }
 }
 
@@ -1371,21 +1390,50 @@ fn a_heading_inside_fenced_code_stays_in_the_description() {
     assert_eq!(error["code"], "invalid_ticket", "{error}");
     assert_eq!(store.snapshot(), before);
 
-    // A body with fenced code without an end would stop each later comment, so it is refused.
-    for args in [
-        vec!["comment", "DEMO-1", "--body-file", "-"],
-        vec!["create", "demo", "--title", "New", "--body-file", "-"],
+    // A heading without a time ends no list item for `get`, so the last line of this thread
+    // starts code without an end. The comment would not be counted, so it is not written.
+    let thread = "Body 2\n\n## Comments\n\n- ~~~\n### Note\n  ~~~\n~~~\n";
+    let ticket = seeded(2, "backlog", "[]").replace("Body 2\n", thread);
+    store.seed("demo", "DEMO-2", &ticket);
+    let before = store.snapshot();
+    assert_eq!(store.ok(&["get", "DEMO-2"])["comments"], 0);
+    let output = store.run(&["comment", "DEMO-2", "--body-file", "-"], "Approved\n");
+    let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+    assert_eq!(error["code"], "invalid_ticket", "{error}");
+    assert_eq!(store.snapshot(), before);
+
+    // A body with fenced code without an end would stop each later comment, so it is refused,
+    // also when a line before the code holds only `#`.
+    for body in [
+        "Log:\n\n```\npartial output\n",
+        "#\n# usage\n#\n\n```\npartial output\n",
     ] {
-        let output = store.run(&args, "Log:\n\n```\npartial output\n");
-        let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
-        assert_eq!(error["code"], "invalid_usage", "{error}");
-        let message = error["message"].as_str().unwrap();
-        assert!(message.contains("fenced code"), "{message}");
-        assert!(output.stdout.is_empty());
-        assert_eq!(store.snapshot(), before);
+        for args in [
+            vec!["comment", "DEMO-1", "--body-file", "-"],
+            vec!["create", "demo", "--title", "New", "--body-file", "-"],
+        ] {
+            let output = store.run(&args, body);
+            let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+            assert_eq!(error["code"], "invalid_usage", "{error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("fenced code"), "{message}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(store.snapshot(), before);
+        }
     }
     store.ok_with(&comment, "Third\n");
     assert_eq!(store.ok(&["get", "DEMO-1", "--comments"])["comments"], 3);
+
+    // The first line of a comment keeps its indent. With four spaces a line of marks is code,
+    // and it starts no fenced code.
+    store.ok_with(&comment, "\n    ~~~\n    example\n");
+    let written = store.text("demo", "DEMO-1");
+    assert!(
+        written.ends_with(">\n\n    ~~~\n    example\n"),
+        "{written}"
+    );
+    store.ok_with(&comment, "Fifth\n");
+    assert_eq!(store.ok(&["get", "DEMO-1", "--comments"])["comments"], 5);
 
     // The first line of a text keeps its indent, so a reader of the result counts the comments
     // that the command counts.

@@ -1682,6 +1682,12 @@ mod tests {
             assert_eq!(fs::read_to_string(kept).unwrap(), *text, "{role}");
             assert!(refused.message.contains(&name(role)), "{}", refused.message);
         }
+        // The `later` file is the file that was in place, which is not always the write.
+        assert!(
+            !refused.message.contains("file of the write"),
+            "{}",
+            refused.message
+        );
         fs::remove_dir_all(&store.root).unwrap();
 
         // The folder comes one step earlier, so the withdrawn file gets no second name. The
@@ -1705,6 +1711,50 @@ mod tests {
         );
         let old = path.with_file_name(name("old"));
         assert_eq!(fs::read_to_string(old).unwrap(), first);
+        fs::remove_dir_all(&store.root).unwrap();
+
+        // The `later` name is in use, and the ticket cannot be read. The write can still be in
+        // place, so the message does not say that the ticket is another file.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let (store, path) = self::store("no-read");
+            let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| match step {
+                "replace" => fs::write(&path, &first).unwrap(),
+                "restore" => {
+                    fs::write(path.with_file_name(name("later")), "kept").unwrap();
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+                }
+                _ => (),
+            })
+            .unwrap_err();
+            assert_eq!(refused.code, "conflict");
+            // A user with every privilege reads each file, so this case needs an ordinary user.
+            if fs::read(&path).is_err() {
+                assert!(
+                    refused.message.contains("could not read the ticket"),
+                    "{}",
+                    refused.message
+                );
+            }
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+
+        // Another tool removes the `later` file after the first edit is back. The message names
+        // no file that is gone.
+        let (store, path) = self::store("no-later-file");
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| match step {
+            "replace" => fs::write(&path, &first).unwrap(),
+            "return" => fs::remove_file(path.with_file_name(name("later"))).unwrap(),
+            _ => (),
+        })
+        .unwrap_err();
+        assert_eq!(refused.code, "conflict");
+        assert!(
+            !refused.message.contains(&name("later")),
+            "{}",
+            refused.message
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
         fs::remove_dir_all(&store.root).unwrap();
     }
 
@@ -1862,6 +1912,35 @@ mod tests {
             fs::remove_dir_all(&store.root).unwrap();
         }
 
+        // An editor writes into the ticket, then another tool puts a folder in its place. The
+        // second name holds the edit, so the message does not call it the text that was read.
+        {
+            let (store, path) = store("no-place-edit");
+            let edit = TICKET.replace("Guarded", "Edit");
+            let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| {
+                if step == "replace" {
+                    fs::write(&path, &edit).unwrap();
+                    fs::remove_file(&path).unwrap();
+                    fs::create_dir(&path).unwrap();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(refused.code, "io_error");
+            assert!(
+                !refused.message.contains("that it read"),
+                "{}",
+                refused.message
+            );
+            let old = path.with_file_name(name("old"));
+            assert_eq!(fs::read_to_string(old).unwrap(), edit);
+            assert!(
+                refused.message.contains(&name("old")),
+                "{}",
+                refused.message
+            );
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+
         // Another tool puts another file in the place of the ticket, and the new file is gone.
         // The ticket can be read, and it is not the text that the command read.
         {
@@ -1923,6 +2002,12 @@ mod tests {
             for role in ["new", "old"] {
                 assert!(refused.message.contains(&name(role)), "{}", refused.message);
             }
+            // The `new` file can hold a text that is in no other file.
+            assert!(
+                refused.message.contains("before you remove it"),
+                "{}",
+                refused.message
+            );
             assert_eq!(fs::read_to_string(&path).unwrap(), TICKET);
             assert_eq!(
                 files(&store),
