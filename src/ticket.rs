@@ -1228,9 +1228,98 @@ mod tests {
         );
         assert!(error.message.contains(&kept), "{}", error.message);
 
-        // The kept file is not a ticket, and the next write does not remove it.
+        // The kept file is not a ticket. A write with the same process number names it and removes nothing.
+        let refused = store.update("DEMO-1", start).unwrap_err();
+        assert_eq!(refused.code, "guard_unavailable");
+        assert!(refused.message.contains(&kept), "{}", refused.message);
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
+        assert_eq!(
+            fs::read_to_string(path.with_file_name(&kept)).unwrap(),
+            second
+        );
+        fs::remove_file(path.with_file_name(&kept)).unwrap();
         store.update("DEMO-1", start).unwrap();
-        assert_eq!(files(&store), [kept.as_str(), "DEMO-1.md"]);
+        assert_eq!(files(&store), ["DEMO-1.md"]);
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    // T22, regression: a name of the guard can be in use at the moment at which the guard needs it.
+    #[test]
+    fn a_file_under_a_name_of_the_guard_is_never_removed() {
+        let (store, path) = store("kept");
+        let name = |role| format!(".DEMO-1.{}.{role}.md.tmp", std::process::id());
+        let (old, later) = (
+            path.with_file_name(name("old")),
+            path.with_file_name(name("later")),
+        );
+        let edited = TICKET.replace("Guarded", "Edited");
+
+        // Before the write: no write, and the message names the file.
+        fs::write(&later, "kept earlier").unwrap();
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |_| ()).unwrap_err();
+        assert_eq!(refused.code, "guard_unavailable");
+        assert!(
+            refused.message.contains(&name("later")),
+            "{}",
+            refused.message
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), TICKET);
+        assert_eq!(fs::read_to_string(&later).unwrap(), "kept earlier");
+        assert_eq!(files(&store), [name("later").as_str(), "DEMO-1.md"]);
+        fs::remove_file(&later).unwrap();
+
+        // After the edit of a conflict: the write cannot be withdrawn, so it stays, and the message
+        // names the file that holds the edit.
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| match step {
+            "replace" => fs::write(&path, &edited).unwrap(),
+            "restore" => fs::write(&later, "kept by another command").unwrap(),
+            _ => (),
+        })
+        .unwrap_err();
+        assert_eq!(refused.code, "conflict");
+        assert!(
+            refused.message.contains("is in place"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            refused.message.contains(&name("old")),
+            "{}",
+            refused.message
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
+        assert_eq!(fs::read_to_string(&old).unwrap(), edited);
+        assert_eq!(
+            fs::read_to_string(&later).unwrap(),
+            "kept by another command"
+        );
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    // T24, regression: the new text is not open to more readers than the ticket at any moment.
+    #[test]
+    fn the_new_file_is_private_until_it_replaces_the_ticket() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, path) = store("private");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        let new = path.with_file_name(format!(".DEMO-1.{}.new.md.tmp", std::process::id()));
+        let seen = std::cell::Cell::new(0);
+
+        replace(&path, "replacement", TICKET.as_bytes(), |step| {
+            if step == "replace" {
+                seen.set(mode(&new));
+            }
+        })
+        .unwrap();
+
+        assert_eq!(
+            seen.get(),
+            0o600,
+            "the mode before the file has the name of the ticket"
+        );
+        assert_eq!(mode(&path), 0o666, "the mode of the ticket stays");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "replacement");
         fs::remove_dir_all(&store.root).unwrap();
     }
 
@@ -1245,6 +1334,8 @@ mod tests {
             ("check", false, "replacement", TICKET),
             ("check", true, "replacement", edited.as_str()),
             ("restore", true, "replacement", edited.as_str()),
+            // Between the two actions of the withdrawal, the new file has a second name too.
+            ("return", true, "replacement", edited.as_str()),
         ] {
             let (store, path) = store(&format!("stop-{step}-{edit}"));
             let stopped = std::panic::catch_unwind(|| {
@@ -1271,7 +1362,16 @@ mod tests {
                 refused.message
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), ticket, "{step} {edit}");
-            assert_eq!(files(&store), [name("old").as_str(), "DEMO-1.md"]);
+            let mut left = vec![name("old"), "DEMO-1.md".to_owned()];
+            if step == "return" {
+                left.insert(0, name("later"));
+            }
+            assert_eq!(files(&store), left, "{step} {edit}");
+            if step == "return" {
+                let later = path.with_file_name(name("later"));
+                assert_eq!(fs::read_to_string(&later).unwrap(), "replacement");
+                fs::remove_file(later).unwrap();
+            }
 
             // After the owner removes the file, a write works again.
             fs::remove_file(&old).unwrap();
@@ -1342,7 +1442,14 @@ mod tests {
 
     #[test]
     fn a_time_bound_has_the_form_that_the_commands_write() {
-        for time in ["2026-01-31T23:59:59Z", "2026-12-01T00:00:00Z", "2026-01-31"] {
+        for time in [
+            "2026-01-31T23:59:59Z",
+            "2026-12-01T00:00:00Z",
+            "2026-01-31",
+            "2026-04-30",
+            "2024-02-29",
+            "2000-02-29T00:00:00Z",
+        ] {
             assert!(is_time(time), "{time}");
         }
         for text in [
@@ -1354,6 +1461,11 @@ mod tests {
             "2026-13-10",
             "2026-01-00",
             "2026-01-32",
+            "2026-02-29",
+            "2026-02-30",
+            "2100-02-29",
+            "2026-04-31",
+            "2026-06-31T00:00:00Z",
             "2026-01-31T24:00:00Z",
             "2026-01-31T00:60:00Z",
             "2026-01-31T00:00:60Z",
@@ -1371,5 +1483,126 @@ mod tests {
         assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(utc(1_798_761_599), "2026-12-31T23:59:59Z");
         assert_eq!(utc(4_107_542_400), "2100-03-01T00:00:00Z");
+    }
+
+    #[test]
+    fn a_heading_inside_fenced_code_is_text() {
+        let time = "### 2026-01-02T00:00:00Z";
+        // Each row: a body, its description, and its thread.
+        for (body, description, thread) in [
+            (
+                "Intro\n```\n## Comments\n```\nMore\n\n## Comments\n\nReal\n",
+                "Intro\n```\n## Comments\n```\nMore",
+                Some("Real"),
+            ),
+            (
+                "~~~\n## Comments\n~~~\n## Comments\nT",
+                "~~~\n## Comments\n~~~",
+                Some("T"),
+            ),
+            // A fence ends with at least as many marks of its kind, and nothing after them.
+            (
+                "````\n```\n## Comments\n````\n## Comments\nT",
+                "````\n```\n## Comments\n````",
+                Some("T"),
+            ),
+            (
+                "```\n``` x\n## Comments\n```\n## Comments\nT",
+                "```\n``` x\n## Comments\n```",
+                Some("T"),
+            ),
+            (
+                "```rust\n## Comments\n```  \n## Comments\nT",
+                "```rust\n## Comments\n```",
+                Some("T"),
+            ),
+            (
+                "```\n## Comments\n```\u{1c}\n## Comments\nT",
+                "```\n## Comments\n```\u{1c}",
+                Some("T"),
+            ),
+            (
+                "```\n## Comments\n~~~\n## Comments\nT",
+                "```\n## Comments\n~~~\n## Comments\nT",
+                None,
+            ),
+            ("```\n## Comments\nT", "```\n## Comments\nT", None),
+            // These lines do not start a fence.
+            ("``` a`b\n## Comments\nT", "``` a`b", Some("T")),
+            ("    ```\n## Comments\nT", "```", Some("T")),
+            ("\t```\n## Comments\nT", "```", Some("T")),
+            ("-```\n## Comments\nT", "-```", Some("T")),
+            (
+                "1234567890. ```\n## Comments\nT",
+                "1234567890. ```",
+                Some("T"),
+            ),
+            (
+                "~~~ a`b\n## Comments\n~~~\n## Comments\nT",
+                "~~~ a`b\n## Comments\n~~~",
+                Some("T"),
+            ),
+            // A fence in a list item ends with the item.
+            ("- ```\n  code\n## Comments\nT", "- ```\n  code", Some("T")),
+            ("* ```\n## Comments\nT", "* ```", Some("T")),
+            (
+                "1. ```\n   ## Comments\n   ```\n## Comments\nT",
+                "1. ```\n   ## Comments\n   ```",
+                Some("T"),
+            ),
+            (
+                "- ```\n  ## Comments\n- ```\n## Comments\nT",
+                "- ```\n  ## Comments\n- ```",
+                Some("T"),
+            ),
+            (
+                "   ```\n## Comments\n      ```\n## Comments\n```\n## Comments\nT",
+                "```\n## Comments\n      ```\n## Comments\n```",
+                Some("T"),
+            ),
+            // Line ends.
+            (
+                "```\r\n## Comments\r\n```\r\n## Comments\r\nT",
+                "```\r\n## Comments\r\n```",
+                Some("T"),
+            ),
+            ("## Comments \t\r\nT", "", Some("T")),
+            ("## Comments\r \nT", "## Comments\r \nT", None),
+            ("## Comments x\n## Comments\nT", "## Comments x", Some("T")),
+        ] {
+            assert_eq!(split_body(body), (description, thread), "{body:?}");
+        }
+
+        let thread = format!("{time}\n\n```\n{time}\n```\n\n### Note\n\n{time}\r\n\nLast");
+        assert_eq!(comment_count(Some(&thread)), 2);
+        assert_eq!(comment_count(None), 0);
+    }
+
+    #[test]
+    fn a_plain_number_has_one_of_the_documented_forms() {
+        for (text, number) in [
+            ("7", json!(7)),
+            ("-7", json!(-7)),
+            ("007", json!(7)),
+            ("-0", json!(0)),
+            (
+                "12345678901234567890",
+                json!(12_345_678_901_234_567_890_u64),
+            ),
+            ("1.5", json!(1.5)),
+            ("01.5", json!(1.5)),
+            ("-0.5", json!(-0.5)),
+            ("01e2", json!(100.0)),
+            ("1E-2", json!(0.01)),
+            ("1e-07", json!(1e-7)),
+        ] {
+            assert_eq!(scalar(text), Some(number), "{text}");
+        }
+        for text in [
+            "1.", ".5", "1.2.3", "-", "1e", "1e+", "+1", "1_000", "0x10", "inf", "nan", "1 000",
+            "1e400", "１２",
+        ] {
+            assert_eq!(scalar(text), Some(json!(text)), "{text}");
+        }
     }
 }

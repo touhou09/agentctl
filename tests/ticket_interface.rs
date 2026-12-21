@@ -2,8 +2,10 @@
 #![cfg(unix)]
 
 use serde_json::{Value, json};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -335,8 +337,20 @@ fn writes_need_the_owner_grant_and_leave_the_store_unchanged() {
         vec!["label", "DEMO-9", "--force", "yes"],
         vec!["comment", "OTHER", "--body-file", "/missing/example"],
     ] {
-        store.refused(&args, "not_permitted");
+        let message = store.refused(&args, "not_permitted");
+        assert_eq!(message, "The configuration does not allow ticket writes.");
     }
+    // Only an argument that is not Unicode text is refused before the grant is checked.
+    let output = store
+        .command(&["move", "DEMO-1"])
+        .arg(OsStr::from_bytes(&[0xff]))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+    assert_eq!(error["code"], "invalid_usage");
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.status.code(), Some(2));
     assert_eq!(store.snapshot(), before);
     assert!(!store.root.join("other").exists());
 
@@ -368,6 +382,8 @@ fn arguments_outside_the_documented_shape_are_refused() {
         vec!["list", "demo", "--since", "example"],
         vec!["list", "demo", "--since", ""],
         vec!["list", "demo", "--since", "2026-13-01"],
+        vec!["list", "demo", "--since", "2026-02-30"],
+        vec!["list", "demo", "--since", "2026-04-31T00:00:00Z"],
         vec!["list", "demo", "--since", "2026-01-01T24:00:00Z"],
         vec!["list", "demo", "--since", "2026-01-01T09:00:59+09:00"],
         vec!["get"],
@@ -418,10 +434,17 @@ fn arguments_outside_the_documented_shape_are_refused() {
     }
     assert_eq!(store.snapshot(), before);
 
-    store.refused(&["get", "DEMO-2"], "not_found");
-    store.refused(&["get", "OTHER-1"], "not_found");
-    store.refused(&["list", "other"], "not_found");
-    store.refused(&["move", "DEMO-2", "started"], "not_found");
+    for args in [
+        vec!["get", "DEMO-2"],
+        vec!["get", "OTHER-1"],
+        vec!["move", "DEMO-2", "started"],
+    ] {
+        assert_eq!(store.refused(&args, "not_found"), "No such ticket.");
+    }
+    assert_eq!(
+        store.refused(&["list", "other"], "not_found"),
+        "No such project folder."
+    );
     // An empty comment is not written.
     store.refused(&["comment", "DEMO-1", "--body-file", "-"], "invalid_usage");
     assert_eq!(store.snapshot(), before);
@@ -568,6 +591,17 @@ fn a_list_is_bounded_and_filtered() {
     store.seed("demo", "DEMO-70", &long);
     let row = store.ok(&["list", "demo", "--state", "review"])["rows"][0].clone();
     assert_eq!(row[2], json!(format!("{}…", "가".repeat(200))));
+
+    // `children` has the same default number of rows.
+    for number in 101..=151 {
+        let child = seeded(number, "backlog", "[]")
+            .replace("created_at", "parent: \"[[DEMO-1]]\"\ncreated_at");
+        store.seed("demo", &format!("DEMO-{number}"), &child);
+    }
+    let children = store.ok(&["children", "DEMO-1"]);
+    assert_eq!(children["matched"], 51);
+    assert_eq!(rows(&children).len(), 50);
+    assert_eq!(rows(&children)[0], "DEMO-102");
 }
 
 // T6, boundary.
@@ -670,14 +704,29 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
     store.refused(&["label", "DEMO-2", "--add", "api"], "invalid_ticket");
     assert_eq!(store.snapshot(), before);
 
+    // A label that is not text is readable. A write of the list would give it another text.
+    store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[1.10, \"v2\"]"));
+    let before = store.snapshot();
+    assert_eq!(
+        store.ok(&["get", "DEMO-2", "--meta"])["meta"]["labels"],
+        json!([1.1, "v2"])
+    );
+    let message = store.refused(&["label", "DEMO-2", "--add", "api"], "invalid_ticket");
+    assert!(message.contains("not text"), "{message}");
+    assert_eq!(store.snapshot(), before);
+
     // A file that cannot be opened is named in the same way.
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[]"));
     let closed = store.path("demo", "DEMO-2");
     fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // A user with every privilege opens each file, so the next two cases need an ordinary user.
+    let ordinary_user = fs::read(&closed).is_err();
     for args in [vec!["list", "demo"], vec!["get", "DEMO-2"]] {
-        let message = store.refused(&args, "invalid_ticket");
-        assert!(message.contains("DEMO-2.md"), "{message}");
-        assert!(message.contains("permission denied"), "{message}");
+        if ordinary_user {
+            let message = store.refused(&args, "invalid_ticket");
+            assert!(message.contains("DEMO-2.md"), "{message}");
+            assert!(message.contains("permission denied"), "{message}");
+        }
     }
     fs::set_permissions(&closed, fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -691,12 +740,18 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
         store.run(&create, "Body\n"),
     ];
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
-    for output in outputs {
+    for output in outputs.iter().filter(|_| ordinary_user) {
         let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
         assert_eq!(error["code"], "io_error", "{error}");
         assert!(output.stdout.is_empty());
     }
-    assert_eq!(store.snapshot(), before);
+    if ordinary_user {
+        assert_eq!(store.snapshot(), before);
+    } else {
+        // The two commands worked. The checks below need the ticket in its first state.
+        fs::remove_file(store.path("demo", "DEMO-3")).unwrap();
+        store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    }
 
     assert_eq!(store.ok(&["list", "demo"])["matched"], 2);
     assert_eq!(store.ok(&["move", "DEMO-2", "started"])["unchanged"], false);
@@ -788,6 +843,8 @@ fn links_and_names_in_another_case_are_outside_the_store() {
     symlink(outside.join("DEMO-2.md"), store.path("demo", "DEMO-2")).unwrap();
     // On a volume that ignores case, this file also answers to the name DEMO-3.md.
     store.seed("demo", "demo-3", &child(3));
+    // A folder whose name does not start with a letter or a digit is not a project.
+    store.seed("_archive", "_ARCHIVE-1", &child(4));
     // The snapshot follows the links, so it also holds the files outside the root.
     let before = store.snapshot();
 
@@ -812,6 +869,13 @@ fn links_and_names_in_another_case_are_outside_the_store() {
         let create = ["create", project, "--title", "New", "--body-file", "-"];
         store.refused(&create, "conflict");
     }
+    for args in [
+        vec!["list", "_archive"],
+        vec!["get", "_ARCHIVE-1"],
+        vec!["move", "_ARCHIVE-1", "started"],
+    ] {
+        store.refused(&args, "invalid_usage");
+    }
     assert_eq!(store.snapshot(), before);
 
     // Only a volume that keeps case can hold two folders with one key. Each command for the key refuses them.
@@ -823,8 +887,14 @@ fn links_and_names_in_another_case_are_outside_the_store() {
             vec!["get", "DEMO-1"],
             vec!["move", "DEMO-1", "started"],
             vec!["create", "demo", "--title", "New", "--body-file", "-"],
+            // `children` reads every project, so it refuses them for each parent.
+            vec!["children", "OTHER-1"],
         ] {
-            store.refused(&args, "conflict");
+            let message = store.refused(&args, "conflict");
+            assert_eq!(
+                message,
+                "Two project folders share one key. Rename one of them."
+            );
         }
         fs::remove_dir(store.root.join("DEMO")).unwrap();
         assert_eq!(store.snapshot(), before);
@@ -856,6 +926,23 @@ fn create_skips_a_name_in_use_and_ends_when_none_is_free() {
     let output = store.run_bounded(&last, "Body\n");
     let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
     assert_eq!(error["code"], "conflict");
+    assert_eq!(
+        error["message"],
+        "The highest ticket number of this project has no next number. Rename that file."
+    );
+
+    // An entry that is not a regular file has no number. Its name is skipped like each name in use.
+    store.seed(
+        "link",
+        "LINK-1",
+        &seeded(1, "backlog", "[]").replace("DEMO", "LINK"),
+    );
+    symlink("LINK-1.md", store.path("link", "LINK-18446744073709551615")).unwrap();
+    fs::create_dir(store.path("link", "LINK-2")).unwrap();
+    let linked = ["create", "link", "--title", "New", "--body-file", "-"];
+    let output = store.run_bounded(&linked, "Body\n");
+    let created: Value = serde_json::from_slice(&output.stdout).expect("one JSON line");
+    assert_eq!(created["id"], "LINK-3");
 
     if ignores_case {
         for number in 4..104 {
@@ -865,6 +952,10 @@ fn create_skips_a_name_in_use_and_ends_when_none_is_free() {
         let output = store.run_bounded(&create, "Body\n");
         let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
         assert_eq!(error["code"], "conflict");
+        assert_eq!(
+            error["message"],
+            "Other files use the next ticket names of this project. Rename or remove those files."
+        );
         assert_eq!(output.status.code(), Some(2));
         assert_eq!(store.snapshot(), before);
     }
@@ -918,7 +1009,24 @@ fn a_long_text_is_cut_and_marked() {
     assert_eq!(ticket["comments"], 2, "the count covers the whole thread");
 
     let short = store.ok(&["get", "DEMO-2", "--comments"]);
-    assert_eq!(short["description"], "Body 2");
+    assert_eq!(
+        short,
+        json!({
+            "type": "ticket",
+            "id": "DEMO-2",
+            "meta": {
+                "id": "DEMO-2",
+                "title": "Ticket 2",
+                "state": "backlog",
+                "labels": [],
+                "created_at": "2026-01-01T00:00:02Z",
+                "updated_at": "2026-01-01T00:00:00Z"
+            },
+            "comments": 0,
+            "description": "Body 2",
+            "thread": null
+        })
+    );
     assert_eq!(short.get("thread"), Some(&Value::Null));
     assert!(short.get("cut").is_none() && short.get("file").is_none());
     let meta = store.ok(&["get", "DEMO-1", "--meta"]);
@@ -1009,6 +1117,10 @@ fn a_held_lock_ends_a_write_with_busy() {
     for output in outputs {
         let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
         assert_eq!(error["code"], "busy", "{error}");
+        assert_eq!(
+            error["message"],
+            "Another writer holds the lock of the ticket folder. Nothing was written. Try again."
+        );
         assert_eq!(output.status.code(), Some(2));
     }
     assert_eq!(store.snapshot(), before);
@@ -1017,6 +1129,161 @@ fn a_held_lock_ends_a_write_with_busy() {
 
     lock.unlock().unwrap();
     assert_eq!(store.ok(&["move", "DEMO-1", "started"])["unchanged"], false);
+}
+
+// T23, negative: the lock is opened only as a regular file, so it leads to no other file and to no wait.
+#[test]
+fn a_lock_that_is_not_a_regular_file_is_refused() {
+    let store = Store::new("lock-kind", true);
+    store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    let lock = store.root.join(".tracker.lock");
+    let outside = store.root.parent().unwrap().join("outside-lock");
+    let before = store.snapshot();
+    let refused = || {
+        let create = ["create", "demo", "--title", "New", "--body-file", "-"];
+        for output in [
+            store.run_bounded(&["move", "DEMO-1", "started"], ""),
+            store.run_bounded(&create, "Body\n"),
+        ] {
+            let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+            assert_eq!(error["code"], "guard_unavailable", "{error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains(".tracker.lock"), "{message}");
+            assert!(output.stdout.is_empty());
+        }
+        assert_eq!(store.snapshot(), before);
+    };
+
+    // A link to a file that does not exist: no file appears at the other end.
+    symlink(&outside, &lock).unwrap();
+    refused();
+    assert!(fs::symlink_metadata(&outside).is_err());
+    fs::remove_file(&lock).unwrap();
+
+    // A pipe: the command does not wait for a reader.
+    assert!(
+        Command::new("mkfifo")
+            .arg(&lock)
+            .status()
+            .unwrap()
+            .success()
+    );
+    refused();
+    fs::remove_file(&lock).unwrap();
+
+    fs::create_dir(&lock).unwrap();
+    refused();
+    fs::remove_dir(&lock).unwrap();
+
+    assert_eq!(store.ok(&["move", "DEMO-1", "started"])["unchanged"], false);
+    assert!(fs::symlink_metadata(&lock).unwrap().is_file());
+}
+
+// T25, boundary: the whole result of a read has a limit, not only each text in it.
+#[test]
+fn a_result_over_the_limit_is_refused() {
+    let store = Store::new("result-size", false);
+    let long = "a".repeat(60_000);
+    let ids: Vec<String> = (1..=20).map(|number| format!("DEMO-{number}")).collect();
+    for (index, id) in ids.iter().enumerate() {
+        let ticket = seeded(index + 1, "backlog", "[]").replace("Body", &long);
+        store.seed("demo", id, &ticket);
+    }
+    let get = |count: usize, switch: Option<&'static str>| {
+        let mut args = vec!["get"];
+        args.extend(ids[..count].iter().map(String::as_str));
+        args.extend(switch);
+        store.run(&args, "")
+    };
+
+    let half = get(10, None);
+    assert!(half.status.success());
+    assert_eq!(String::from_utf8(half.stdout).unwrap().lines().count(), 10);
+    let meta = get(20, Some("--meta"));
+    assert_eq!(String::from_utf8(meta.stdout).unwrap().lines().count(), 20);
+
+    let all = get(20, None);
+    assert_eq!(all.status.code(), Some(2));
+    assert!(all.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&all.stderr).expect("one JSON error");
+    assert_eq!(
+        error,
+        json!({
+            "code": "too_large",
+            "message": "The result is larger than 1 MiB. Ask for fewer tickets, or for less of each ticket."
+        })
+    );
+}
+
+// T26, boundary: a `## Comments` line inside fenced code is an example, not the heading.
+#[test]
+fn a_heading_inside_fenced_code_stays_in_the_description() {
+    let store = Store::new("fenced", true);
+    let example = "How a ticket looks:\n\n```markdown\n## Comments\n\n### 2026-01-01T00:00:00Z\n\nAn example\n```\n";
+    store.seed(
+        "demo",
+        "DEMO-1",
+        &seeded(1, "backlog", "[]").replace("Body 1\n", example),
+    );
+    let comment = ["comment", "DEMO-1", "--body-file", "-"];
+    let headings = || {
+        let written = fs::read_to_string(store.path("demo", "DEMO-1")).unwrap();
+        written.matches("## Comments").count()
+    };
+
+    let read = store.ok(&["get", "DEMO-1", "--comments"]);
+    assert_eq!(read["description"], example.trim());
+    assert_eq!(read["thread"], Value::Null);
+    assert_eq!(read["comments"], 0);
+
+    // The first comment gets a heading of its own, after the example.
+    store.ok_with(&comment, "See:\n\n```\n### 2026-01-01T00:00:00Z\n```\n");
+    assert_eq!(headings(), 2);
+    let read = store.ok(&["get", "DEMO-1", "--comments"]);
+    assert_eq!(read["description"], example.trim());
+    assert_eq!(
+        read["comments"], 1,
+        "a time inside fenced code is not a comment"
+    );
+    assert!(read["thread"].as_str().unwrap().ends_with("```"));
+
+    // The second comment goes into that section.
+    store.ok_with(&comment, "Second\n");
+    assert_eq!(headings(), 2);
+    let read = store.ok(&["get", "DEMO-1", "--comments"]);
+    assert_eq!(read["comments"], 2);
+    assert!(read["thread"].as_str().unwrap().ends_with("Second"));
+}
+
+// T27, regression: a write looks for the ticket again after its wait for the lock.
+#[test]
+fn a_ticket_that_becomes_a_link_during_the_wait_for_the_lock_is_not_followed() {
+    let store = Store::new("late-link", true);
+    store.seed("demo", "DEMO-1", &seeded(1, "backlog", "[]"));
+    let path = store.path("demo", "DEMO-1");
+    let outside = store.root.parent().unwrap().join("outside.md");
+    fs::write(&outside, seeded(1, "backlog", "[]")).unwrap();
+    let lock = fs::File::create(store.root.join(".tracker.lock")).unwrap();
+    lock.lock().unwrap();
+
+    let output = thread::scope(|scope| {
+        let moved = scope.spawn(|| store.run_bounded(&["move", "DEMO-1", "started"], ""));
+        // The command has found the ticket, and it waits for the lock.
+        thread::sleep(Duration::from_millis(500));
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        lock.unlock().unwrap();
+        moved.join().unwrap()
+    });
+
+    let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+    assert_eq!(error["code"], "not_found", "{error}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        fs::read_to_string(&outside).unwrap(),
+        seeded(1, "backlog", "[]")
+    );
+    assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
 }
 
 // T9, regression: the fixture commands and the MCP tool list do not gain ticket access.
