@@ -983,6 +983,12 @@ mod tests {
                 "1. ```\n   ## Comments\n   ```",
                 Some("T"),
             ),
+            // A line of marks with less indent ends the item, and it starts new fenced code.
+            (
+                "- ~~~\n  code\n~~~\n## Comments\nT",
+                "- ~~~\n  code\n~~~\n## Comments\nT",
+                None,
+            ),
             // `+` is a list marker, and `)` ends the number of one.
             (
                 "+ ```\n  ## Comments\n  ```\n## Comments\nT",
@@ -1108,6 +1114,22 @@ mod tests {
                 "{\"1e400\": [2e400], \"text\": \"3e400 \\\" 4e400\"}",
                 json!({"1e400": ["2e400"], "text": "3e400 \" 4e400"}),
             ),
+            // A number follows the rule of a plain number, also near the limit of a decimal
+            // number, and `-0` is the whole number 0.
+            (
+                "[1797693134862315708e290, 0.1234567890123456789]",
+                json!([1.797_693_134_862_315_7e308, 0.123_456_789_012_345_68]),
+            ),
+            ("[-0, 0e5, -0.0, 1E2]", json!([0, 0.0, -0.0, 100.0])),
+            // The other parts are JSON: the white space, the three words, and a field twice.
+            ("[ ]", json!([])),
+            ("{ }", json!({})),
+            ("[\t1 ,\t\"x\" ]", json!([1, "x"])),
+            (
+                "{\"a\": 1, \"a\": [true, false, null]}",
+                json!({"a": [true, false, null]}),
+            ),
+            ("\"\\u00e9\\n\\/\"", json!("é\n/")),
         ] {
             assert_eq!(scalar(text), Some(value), "{text}");
         }
@@ -1121,6 +1143,25 @@ mod tests {
             "[00018446744073709551616]",
             "[1e400",
             "[NaN]",
+            // The name of a field is a text, and a list has no comma at its start or end.
+            "{1e400: 1}",
+            "{1: 1}",
+            "{\"a\" 1}",
+            "{\"a\": 1,}",
+            "{\"a\": }",
+            "[1,]",
+            "[,1]",
+            "[1 2]",
+            "[1] x",
+            "\"a\" \"b\"",
+            "[tru]",
+            "[True]",
+            "[01]",
+            "[-01.5]",
+            "[1.e5]",
+            "[+1]",
+            "[\"\\x\"]",
+            "[\"a\tb\"]",
             "\"\\ud800\"",
         ] {
             assert_eq!(scalar(text), None, "{text}");

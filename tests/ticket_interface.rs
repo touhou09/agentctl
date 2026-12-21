@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 struct Store {
     root: PathBuf,
@@ -507,6 +507,43 @@ fn a_missing_or_incomplete_configuration_is_refused() {
     assert!(output.status.success(), "{output:?}");
     let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(listed["matched"], 1);
+    // An empty or relative HOME names no folder: the file under the working folder is not read.
+    for relative in ["", "."] {
+        list(&|command| {
+            command
+                .env_remove("AGENTCTL_CONFIG")
+                .env("HOME", relative)
+                .current_dir(&home);
+        });
+    }
+    // Only a regular file is read. A pipe without a writer would hold the command at its open.
+    let pipe = store.root.parent().unwrap().join("pipe.json");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut waiting = store
+        .command(&["projects"])
+        .env("AGENTCTL_CONFIG", &pipe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while waiting.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(5) {
+            waiting.kill().unwrap();
+            panic!("the command waits at a pipe");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = waiting.wait_with_output().unwrap();
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["code"], "not_configured", "{output:?}");
 
     // With both, the file that AGENTCTL_CONFIG names counts: its folder has no project.
     let empty = store.root.parent().unwrap().join("empty");
@@ -585,10 +622,12 @@ fn a_list_is_bounded_and_filtered() {
         60
     );
     // A flag can come before the project.
-    assert_eq!(
-        store.ok(&["list", "--limit", "2", "--state", "backlog", "demo"]),
-        store.ok(&["list", "demo", "--state", "backlog", "--limit", "2"])
-    );
+    for args in [
+        ["list", "--limit", "2", "--state", "backlog", "demo"],
+        ["list", "demo", "--state", "backlog", "--limit", "2"],
+    ] {
+        assert_eq!(rows(&store.ok(&args)), ["DEMO-58", "DEMO-59"], "{args:?}");
+    }
     let started = store.ok(&["list", "demo", "--state", "started"]);
     assert_eq!(started["matched"], 3);
     assert_eq!(
@@ -701,6 +740,17 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
             "line 4",
         ),
         (seeded(2, "backlog", "[\"open"), "line 5"),
+        // A number is not the name of a field of an object.
+        (seeded(2, "backlog", "{1e400: 1}"), "line 5"),
+        // An indented `---` line does not end the frontmatter, so no field after it is lost.
+        (
+            seeded(2, "backlog", "[]").replace("title: \"Ticket 2\"", "title: |\n  ---"),
+            "line 4",
+        ),
+        (
+            seeded(2, "backlog", "[]").replace("title:", "note: >\n  ---\ntitle:"),
+            "line 4",
+        ),
         // A byte order mark before the first line.
         (
             format!("\u{feff}{}", seeded(2, "backlog", "[]")),
@@ -757,6 +807,13 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
     // A filter compares a label as text, so it does not select a label that is a number.
     assert_eq!(store.ok(&["list", "demo", "--label", "v2"])["matched"], 1);
     assert_eq!(store.ok(&["list", "demo", "--label", "1.1"])["matched"], 0);
+    // A number that the commands keep as text is text for a filter too.
+    let large = seeded(2, "backlog", "[18446744073709551617, 7]");
+    store.seed("demo", "DEMO-2", &large);
+    for (label, matched) in [("18446744073709551617", 1), ("7", 0)] {
+        let list = store.ok(&["list", "demo", "--label", label]);
+        assert_eq!(list["matched"], matched, "{label}");
+    }
 
     // A file that cannot be opened is named in the same way.
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[]"));
@@ -807,6 +864,13 @@ fn the_fixture_and_mcp_entry_points_stay_without_ticket_access() {
         .as_slice(),
     ] {
         let printed = agentctl(args);
+        // The configuration of a ticket folder changes no byte of a fixture result.
+        let alone = Command::new(env!("CARGO_BIN_EXE_agentctl"))
+            .env_clear()
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(printed.as_bytes(), [alone.stdout, alone.stderr].concat());
         assert!(
             printed.contains("\"source\":\"fixture\"") && !printed.contains("Ticket 1"),
             "{printed}"
@@ -820,6 +884,9 @@ fn the_fixture_and_mcp_entry_points_stay_without_ticket_access() {
     for verb in ["create", "label", "comment", "move"] {
         assert!(!help.contains(&format!("agentctl ticket {verb}")), "{verb}");
     }
+    assert!(
+        help.contains("A flag of a ticket command can come before or after its other arguments.")
+    );
 
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_agentctl"));
     let mut child = mcp
@@ -864,7 +931,9 @@ fn the_fixture_and_mcp_entry_points_stay_without_ticket_access() {
         .collect();
     assert_eq!(tools, ["get_workflow_status", "preview_request"]);
     assert_eq!(replies.len(), 5);
-    for reply in &replies[2..] {
+    for (reply, id) in replies[2..].iter().zip(3..) {
+        assert_eq!(reply["id"], id, "{reply}");
+        assert!(reply.get("result").is_none(), "{reply}");
         assert_eq!(reply["error"]["code"], -32602, "{reply}");
         assert!(!reply.to_string().contains("Ticket 1"), "{reply}");
     }
@@ -1013,8 +1082,12 @@ fn a_long_text_is_cut_and_marked() {
         );
         store.seed("demo", &format!("DEMO-{number}"), &text);
         let ticket = store.ok(&["get", &format!("DEMO-{number}")]);
-        assert_eq!(ticket["description"].as_str().unwrap().len(), LIMIT);
-        assert_eq!(ticket.get("cut").is_some(), more == 1);
+        assert!(
+            ticket["description"] == "x".repeat(LIMIT),
+            "the description is not the first 64 KiB"
+        );
+        let cut = (more == 1).then(|| json!(["description"]));
+        assert_eq!(ticket.get("cut"), cut.as_ref());
     }
 }
 
@@ -1066,9 +1139,13 @@ fn other_forms_of_a_shared_folder_are_read() {
         rows(&store.ok(&["children", "DEMO-1"])),
         ["DEMO-2", "OTHER-1", "ALPHA-1"]
     );
+    // The projects are in the order of the bytes of their names.
+    for name in ["2nd", "Zulu"] {
+        fs::create_dir(store.root.join(name)).unwrap();
+    }
     assert_eq!(
         store.ok(&["projects"])["projects"],
-        json!(["alpha", "demo", "other"])
+        json!(["2nd", "Zulu", "alpha", "demo", "other"])
     );
     let last = store.ok(&["children", "DEMO-1", "--limit", "1"]);
     assert_eq!(
@@ -1105,9 +1182,12 @@ fn other_forms_of_a_shared_folder_are_read() {
 
     // In a value in JSON form, a number that a JSON number of 64 bits cannot hold is text with
     // each of its characters. The file stays readable for each command.
+    // A number that a decimal number of 64 bits can hold stays a number, also near its limit.
     let large = seeded(7, "backlog", "[]").replace(
         "created_at",
-        "big: [18446744073709551617, 7]\nhuge: {\"n\": -1e400, \"text\": \"1e400 \\\" 2e400\"}\ncreated_at",
+        "parent: \"[[DEMO-1]]\"\nbig: [18446744073709551617, 7]\n\
+         huge: {\"n\": -1e400, \"text\": \"1e400 \\\" 2e400\"}\n\
+         edge: [1797693134862315708e290, -0, 0e5]\ncreated_at",
     );
     store.seed("demo", "DEMO-7", &large);
     let meta = store.ok(&["get", "DEMO-7", "--meta"])["meta"].clone();
@@ -1116,8 +1196,12 @@ fn other_forms_of_a_shared_folder_are_read() {
         meta["huge"],
         json!({"n": "-1e400", "text": "1e400 \" 2e400"})
     );
+    assert_eq!(meta["edge"], json!([1.797_693_134_862_315_7e308, 0, 0.0]));
     assert!(rows(&store.ok(&["list", "demo"])).contains(&"DEMO-7".to_owned()));
-    assert_eq!(store.ok(&["children", "DEMO-1"])["matched"], 3);
+    // `children` reads the file too: the ticket is one of the children.
+    let children = store.ok(&["children", "DEMO-1"]);
+    assert_eq!(children["matched"], 4);
+    assert!(rows(&children).contains(&"DEMO-7".to_owned()));
 }
 
 // T12, boundary: the whole result of a read has a limit, not only each text in it.
