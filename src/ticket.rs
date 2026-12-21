@@ -64,6 +64,7 @@ fn io_error(error: io::Error) -> TicketError {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Config {
     tickets: Option<TicketConfig>,
 }
@@ -149,7 +150,7 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 .filter(|ticket| {
                     labels
                         .iter()
-                        .all(|label| ticket.labels.contains(&json!(label)))
+                        .all(|label| ticket.labels.iter().any(|own| own == label))
                 })
                 .filter(|ticket| ticket.created_at.as_str() >= since)
                 .collect();
@@ -189,9 +190,10 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 return usage();
             }
             let store = store()?;
+            let projects = store.projects()?;
             let (mut lines, mut size) = (Vec::new(), 0);
             for id in ids {
-                let path = store.path(id)?;
+                let path = store.path(&projects, id)?;
                 let ticket = store.read(&path)?;
                 let (description, thread) = split_body(&ticket.body);
                 let mut output = Map::new();
@@ -327,11 +329,13 @@ fn is_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-/// `ABC-12` gives the key `ABC` and the number 12.
+/// `ABC-12` gives the key `ABC` and the number 12. A key is the name of a folder in capitals, so
+/// it has no small letter.
 fn ticket_key(id: &str) -> Option<(&str, u64)> {
     let (key, number) = id.rsplit_once('-')?;
     let digits = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
-    (is_name(key) && digits)
+    let capitals = is_name(key) && !key.bytes().any(|byte| byte.is_ascii_lowercase());
+    (capitals && digits)
         .then(|| number.parse().ok())
         .flatten()
         .map(|number| (key, number))
@@ -398,7 +402,7 @@ fn bounded(text: &str, end: bool) -> &str {
 fn scalar(text: &str) -> Option<Value> {
     let text = text.trim();
     if text.starts_with(['"', '[', '{']) {
-        return serde_json::from_str(text).ok();
+        return serde_json::from_str(&exact_numbers(text)).ok();
     }
     if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
         return Some(json!(text[1..text.len() - 1].replace("''", "'")));
@@ -409,6 +413,43 @@ fn scalar(text: &str) -> Option<Value> {
         "false" => json!(false),
         _ => number(text).unwrap_or_else(|| json!(text)),
     })
+}
+
+/// A value in JSON form with quotes around each number that `number` cannot hold: a whole number
+/// of more than 64 bits, or a number that is too large. Such a number is then text with each of
+/// its characters, as it is for a plain value, and the file stays readable.
+fn exact_numbers(text: &str) -> String {
+    let mut exact = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(first) = rest.chars().next() {
+        let len = if first == '"' {
+            // A text: to its end quote, and a number in it stays as it is.
+            let mut escaped = false;
+            let end = rest[1..].find(|next| {
+                let end = next == '"' && !escaped;
+                escaped = next == '\\' && !escaped;
+                end
+            });
+            end.map_or(rest.len(), |end| end + 2)
+        } else {
+            let word = |next: char| next.is_ascii_alphanumeric() || "+-.".contains(next);
+            let len = rest.find(|next| !word(next)).unwrap_or(rest.len());
+            let digits = rest[..len].trim_start_matches('-');
+            // JSON has no number with a zero before another digit, so that text stays no JSON.
+            let zero = digits.len() > 1 && digits.starts_with('0') && digits.as_bytes()[1] != b'.';
+            if number_form(&rest[..len]) && !zero && number(&rest[..len]).is_none() {
+                exact.push('"');
+                exact.push_str(&rest[..len]);
+                exact.push('"');
+                rest = &rest[len..];
+                continue;
+            }
+            len.max(first.len_utf8())
+        };
+        exact.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    exact
 }
 
 /// A plain number: an optional `-` and digits, then for a decimal number a fraction, an exponent
@@ -645,7 +686,7 @@ struct Summary {
     number: u64,
     state: String,
     title: String,
-    labels: Vec<Value>,
+    labels: Vec<String>,
     parent: Option<String>,
     created_at: String,
 }
@@ -710,11 +751,11 @@ impl Store {
         Ok(projects)
     }
 
-    fn path(&self, id: &str) -> Outcome<PathBuf> {
+    fn path(&self, projects: &[String], id: &str) -> Outcome<PathBuf> {
         let Some((key, _)) = ticket_key(id) else {
             return usage();
         };
-        if let Some(folder) = key_folder(&self.projects()?, key)? {
+        if let Some(folder) = key_folder(projects, key)? {
             let (folder, file) = (self.root.join(folder), format!("{id}.md"));
             // The folder must hold this name as it is written here. A volume that ignores case
             // would also open a file with a name in another case, and that file is not a ticket.
@@ -770,11 +811,15 @@ impl Store {
                 number,
                 state: ticket.state(),
                 title: ticket.text("title"),
-                // One value in the place of a list is one label.
+                // One word in the place of a list is one label. A filter compares text, so a
+                // list keeps no label of another kind.
                 labels: match ticket.value("labels") {
-                    Some(Value::Array(labels)) => labels.clone(),
-                    Some(Value::Null) | None => Vec::new(),
-                    Some(label) => vec![label.clone()],
+                    Some(Value::Array(labels)) => {
+                        let labels = labels.iter().filter_map(Value::as_str);
+                        labels.map(str::to_owned).collect()
+                    }
+                    Some(Value::String(label)) => vec![label.clone()],
+                    _ => Vec::new(),
                 },
                 parent: parent.and_then(Value::as_str).map(|parent| {
                     let link = parent
@@ -808,6 +853,9 @@ mod tests {
             root: PathBuf::from("/nonexistent"),
         };
         let refused = store.tickets(&folders, "abc").err();
+        assert_eq!(refused.map(|error| error.code), Some("conflict"));
+        // So does a `get` of a ticket of that project.
+        let refused = store.path(&folders, "ABC-1").err();
         assert_eq!(refused.map(|error| error.code), Some("conflict"));
     }
 

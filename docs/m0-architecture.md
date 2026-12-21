@@ -49,7 +49,7 @@ Solid lines exist in M0. Dotted lines are planned or design only.
 
 | Component | Contract |
 | --- | --- |
-| Entry points (`main.rs`, `mcp.rs`) | Decode a bounded request. Choose the `Grant` before reading any request content. Return typed JSON. |
+| Entry points (`main.rs`, `mcp.rs`) | For a fixture operation: decode a bounded request, choose the `Grant` before reading any request content, and return typed JSON. The ticket commands have their own row in this table, and they have no grant. |
 | Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`. Check the grant, then call one handler. Handlers for status and preview have no write access. |
 | Ticket commands (`ticket.rs`) | Read the Markdown ticket folder for a local operator. The configuration file of the owner names the folder. The module opens no file for a write. `main.rs` calls it directly, without the router and without a grant, and no other entry point reaches it. |
 | Policy Engine (`policy.rs`) | Answer whether a grant permits an operation and covers a project. Refuse everything that is not listed. |
