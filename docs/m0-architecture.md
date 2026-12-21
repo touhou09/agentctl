@@ -8,6 +8,8 @@ M0 ships a fixture CLI, an opt-in local stdio MCP server, the typed Command Rout
 
 M0.5 adds only design: the verification module, the comparison of a candidate with its base, the scope of a follow-up and the optional [incident extension](incident-extension.md) for a running service. It adds no command, adapter or live capability.
 
+The local [ticket commands](tickets.md) are the first commands that read and write real data: the Markdown ticket folder of the owner. They are operator commands. They are not effects of the Workflow Engine, they store nothing in `agentctl`, and the MCP server does not expose them.
+
 ### Authorities
 
 `agentctl` stores references and receipts. It never becomes a second source for the facts below.
@@ -48,6 +50,7 @@ Solid lines exist in M0. Dotted lines are planned or design only.
 | Entry points (`main.rs`, `mcp.rs`) | Decode a bounded request. Choose the `Grant` before reading any request content. Return typed JSON. |
 | Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`. Check the grant, then call one handler. Handlers for status and preview have no write access. |
 | Policy Engine (`policy.rs`) | Answer whether a grant permits an operation and covers a project. Refuse everything that is not listed. |
+| Ticket commands (`ticket.rs`) | Read and write the Markdown ticket folder for a local operator. The configuration file of the owner names the folder and allows writes, and the command checks that before it reads its arguments. A write has its own [guard](tickets.md#write-guard). No other entry point reaches this module. |
 | Workflow Engine (planned) | A pure function: `decide(&Workflow, &Fact) -> Decision`. A `Decision` holds the next workflow value and a list of typed effect intents. It performs no IO. |
 | Store (planned) | Commit a fact, the next workflow value and its effect intents in one transaction. |
 | Verification module (planned) | Read the Feature Map, compare a candidate with its base, and report results per scenario for one subject. It decides no phase. See [Verification](#verification-planned). |
@@ -531,7 +534,7 @@ An adapter stays read-only until a test proves its guard. The M0 review read com
 | Orca deduplicates a repeated mutation | Mutations accept a retry ID, and a read-only query reports `completed`, `pending` or `absent`. `absent` is documented as not being proof that nothing happened. | `absent` keeps the hold. It never permits a retry by itself. |
 | Orca rejects a mutation after another owner took the worktree | No expected-owner or generation option is documented for worker start | Dispatch stays disabled until M3 proves an atomic guard |
 | A native Gate proves that the owner decided | Gate resolution takes free text and a terminal handle. No owner authentication or revision binding is documented. | M3 needs an owner-only decision path. Agents that run as the same OS user must not be able to use it. |
-| A Kanban write fails if someone edited the ticket | The audited adapter compares the state under its own lock. Obsidian does not share that lock. | Automated writes stay disabled. The owner moves the card, and rule 23 observes it. |
+| A ticket write fails if someone edited the ticket | The audited adapter compares the state under its own lock. Obsidian does not share that lock. The [ticket commands](tickets.md#write-guard) take the same lock, keep the replaced file under a second name and put it back if it changed. Tests T10–T12 prove this for an edit before the last step, for an edit that is written into the file in the last step, and for a folder without the guard. A writer that puts another file in place in the last step is not seen. | An operator can write with `agentctl ticket` when the configuration of the owner allows it. Effects of the engine stay disabled until M4 accepts this guard or proves a stronger one. Until then the owner or the operator moves the card, and rule 23 observes it. |
 
 ## Context lifecycle
 

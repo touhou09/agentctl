@@ -1,6 +1,7 @@
 mod mcp;
 mod policy;
 mod router;
+mod ticket;
 
 use router::{CommandError, CommandRouter, ErrorCode, Operation};
 use serde::Serialize;
@@ -10,7 +11,15 @@ use std::process::ExitCode;
 
 const USAGE: &str = "agentctl fixture status <project_id> <workflow_id>\n\
 agentctl fixture preview-request <project_id> <ticket_id> <request_id> <kind>\n\
-agentctl mcp --stdio --fixture\n";
+agentctl mcp --stdio --fixture\n\
+agentctl ticket projects\n\
+agentctl ticket list <project> [--state <state>]... [--label <label>]... [--since <time>] [--limit <1-500>]\n\
+agentctl ticket get <id>... [--meta] [--comments]\n\
+agentctl ticket children <id>\n\
+agentctl ticket create <project> --title <title> --body-file <path|-> [--label <label>]... [--parent <id>] [--related <id>]\n\
+agentctl ticket label <id> --add <label>...\n\
+agentctl ticket comment <id> --body-file <path|->\n\
+agentctl ticket move <id> <started|review|completed|canceled>\n";
 
 fn main() -> ExitCode {
     let args = std::env::args_os()
@@ -52,6 +61,22 @@ fn main() -> ExitCode {
                 Err(_) => transport_error(),
             }
         }
+        ["ticket", rest @ ..] => match ticket::run(rest, &mut io::stdin().lock()) {
+            Ok(lines) => {
+                let mut stdout = io::stdout().lock();
+                match lines
+                    .iter()
+                    .try_for_each(|line| write_json_line(&mut stdout, line))
+                {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => transport_error(),
+                }
+            }
+            Err(error) => {
+                let _ = write_json_line(io::stderr().lock(), &error);
+                ExitCode::from(2)
+            }
+        },
         _ => usage_error(),
     }
 }

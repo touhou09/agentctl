@@ -15,7 +15,7 @@ struct Store {
 
 impl Store {
     fn new(name: &str, write: bool) -> Self {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ticket-{name}"));
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tickets-{name}"));
         let _ = fs::remove_dir_all(&dir);
         let root = dir.join("tickets");
         fs::create_dir_all(&root).unwrap();
@@ -577,6 +577,16 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
         // A readable ticket is still available by its ID.
         assert_eq!(store.ok(&["get", "DEMO-1", "--meta"])["id"], "DEMO-1");
     }
+
+    // A single label is readable, and a write does not replace it with a list.
+    store.seed("demo", "DEMO-2", &seeded(2, "backlog", "auth"));
+    let before = store.snapshot();
+    assert_eq!(
+        store.ok(&["get", "DEMO-2", "--meta"])["meta"]["labels"],
+        "auth"
+    );
+    store.refused(&["label", "DEMO-2", "--add", "api"], "invalid_ticket");
+    assert_eq!(store.snapshot(), before);
 
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[]"));
     assert_eq!(store.ok(&["list", "demo"])["matched"], 2);
