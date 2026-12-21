@@ -715,6 +715,18 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
     assert!(message.contains("not text"), "{message}");
     assert_eq!(store.snapshot(), before);
 
+    // A label that only the other writer of the folder reads as a number would get quotes, and
+    // that writer would then show another label.
+    for label in ["０１", "18446744073709551616"] {
+        let labels = format!("labels:\n  - {label}\n  - v2");
+        let ticket = seeded(2, "backlog", "[]").replace("labels: []", &labels);
+        store.seed("demo", "DEMO-2", &ticket);
+        let before = store.snapshot();
+        let message = store.refused(&["label", "DEMO-2", "--add", "api"], "invalid_ticket");
+        assert!(message.contains("number"), "{message}");
+        assert_eq!(store.snapshot(), before);
+    }
+
     // A file that cannot be opened is named in the same way.
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[]"));
     let closed = store.path("demo", "DEMO-2");
@@ -948,6 +960,26 @@ fn create_skips_a_name_in_use_and_ends_when_none_is_free() {
     assert_eq!(store.ok_with(&longest, "Body\n")["id"], id.as_str());
     assert_eq!(store.ok(&["move", &id, "started"])["unchanged"], false);
 
+    // The limit is for a new ticket. A longer project that exists is found, and its tickets are
+    // read and changed.
+    let key = "B".repeat(65);
+    let project = key.to_lowercase();
+    let id = format!("{key}-1");
+    let ticket = seeded(1, "backlog", "[]").replace("DEMO-1", &id);
+    store.seed(&project, &id, &ticket);
+    let projects = store.ok(&["projects"])["projects"].clone();
+    assert!(projects.as_array().unwrap().contains(&json!(project)));
+    assert_eq!(store.ok(&["move", &id, "started"])["unchanged"], false);
+    let in_long = [
+        "create",
+        project.as_str(),
+        "--title",
+        "New",
+        "--body-file",
+        "-",
+    ];
+    store.refused(&in_long, "invalid_usage");
+
     // An entry that is not a regular file has no number. Its name is skipped like each name in use.
     store.seed(
         "link",
@@ -992,6 +1024,27 @@ fn a_write_keeps_the_access_mode_of_the_ticket() {
     let mode = fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o640);
     assert!(store.text("demo", "DEMO-1").contains("Kept"));
+
+    // On macOS, a write also keeps the access control list and the extended attributes.
+    #[cfg(target_os = "macos")]
+    {
+        let tool = |program: &str, args: &[&str]| {
+            let output = Command::new(program)
+                .args(args)
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{program}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        tool("/bin/chmod", &["+a", "everyone deny chown"]);
+        tool("/usr/bin/xattr", &["-w", "user.note", "kept"]);
+        store.ok_with(&["comment", "DEMO-1", "--body-file", "-"], "Listed\n");
+        store.ok(&["move", "DEMO-1", "review"]);
+        assert!(tool("/bin/ls", &["-le"]).contains("everyone deny chown"));
+        assert_eq!(tool("/usr/bin/xattr", &["-p", "user.note"]).trim(), "kept");
+        assert!(store.text("demo", "DEMO-1").contains("Listed"));
+    }
 }
 
 // T16, boundary: one result stays small when a ticket holds a long text.
@@ -1245,6 +1298,14 @@ fn a_result_over_the_limit_is_refused() {
     let over = with_note(1024 * 1024 - other_bytes + 1);
     assert_eq!(over.status.code(), Some(2));
     assert!(over.stdout.is_empty());
+    let error: Value = serde_json::from_slice(&over.stderr).expect("one JSON error");
+    assert_eq!(error["code"], "too_large");
+
+    // `get` stops at the first ticket that does not fit. It does not look for the tickets after it.
+    let mut args = vec!["get"];
+    args.extend(ids.iter().map(String::as_str));
+    args.push("DEMO-999");
+    store.refused(&args, "too_large");
 }
 
 // T26, boundary: a `## Comments` line inside fenced code is an example, not the heading.
@@ -1296,6 +1357,48 @@ fn a_heading_inside_fenced_code_stays_in_the_description() {
     assert!(error["message"].as_str().unwrap().contains("fenced code"));
     assert!(output.stdout.is_empty());
     assert_eq!(store.snapshot(), before);
+
+    // A comment that ends the code and brings a heading of its own does not make the ticket
+    // right: the heading that the command writes would still be inside the code. The body
+    // alone has no open code, so only the place of the written heading tells.
+    let thread = "Body 2\n\n## Comments\n\n### 2026-01-01T00:00:00Z\n\n~~~\nexample\n";
+    let ticket = seeded(2, "backlog", "[]").replace("Body 2\n", thread);
+    store.seed("demo", "DEMO-2", &ticket);
+    let before = store.snapshot();
+    let pasted = "~~~\n### 2026-01-03T00:00:00Z\n~~~\nPasted note\n";
+    let output = store.run(&["comment", "DEMO-2", "--body-file", "-"], pasted);
+    let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+    assert_eq!(error["code"], "invalid_ticket", "{error}");
+    assert_eq!(store.snapshot(), before);
+
+    // A body with fenced code without an end would stop each later comment, so it is refused.
+    for args in [
+        vec!["comment", "DEMO-1", "--body-file", "-"],
+        vec!["create", "demo", "--title", "New", "--body-file", "-"],
+    ] {
+        let output = store.run(&args, "Log:\n\n```\npartial output\n");
+        let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+        assert_eq!(error["code"], "invalid_usage", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("fenced code"), "{message}");
+        assert!(output.stdout.is_empty());
+        assert_eq!(store.snapshot(), before);
+    }
+    store.ok_with(&comment, "Third\n");
+    assert_eq!(store.ok(&["get", "DEMO-1", "--comments"])["comments"], 3);
+
+    // The first line of a text keeps its indent, so a reader of the result counts the comments
+    // that the command counts.
+    let indented = "    code\n\n## Comments\n\n    ~~~\n\n### 2026-01-03T00:00:00Z\n\nActual\n";
+    let ticket = seeded(3, "backlog", "[]").replace("Body 3\n", indented);
+    store.seed("demo", "DEMO-3", &ticket);
+    let read = store.ok(&["get", "DEMO-3", "--comments"]);
+    assert_eq!(read["comments"], 1);
+    assert_eq!(read["description"], "    code");
+    assert_eq!(
+        read["thread"],
+        "    ~~~\n\n### 2026-01-03T00:00:00Z\n\nActual"
+    );
 }
 
 // T27, regression: a write looks for the ticket again after its wait for the lock.

@@ -1490,6 +1490,38 @@ mod tests {
         assert_eq!(files(&store), [name("later").as_str(), "DEMO-1.md"]);
         fs::remove_file(&later).unwrap();
 
+        // The `new` name alone is in use, as after a stop while the new file was written.
+        let new = path.with_file_name(name("new"));
+        fs::write(&new, "text of a stopped command").unwrap();
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |_| ()).unwrap_err();
+        assert_eq!(refused.code, "guard_unavailable");
+        assert!(
+            refused.message.contains(&name("new")),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            fs::read_to_string(&new).unwrap(),
+            "text of a stopped command"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), TICKET);
+        fs::remove_file(&new).unwrap();
+
+        // `create` has one name of its own in the project folder.
+        let temporary = format!(".new-{}.md.tmp", std::process::id());
+        fs::write(path.with_file_name(&temporary), "text of a stopped create").unwrap();
+        let refused = store
+            .create("demo", "title: \"New\"", "Body\n")
+            .unwrap_err();
+        assert_eq!(refused.code, "guard_unavailable");
+        assert!(refused.message.contains(&temporary), "{}", refused.message);
+        assert_eq!(
+            fs::read_to_string(path.with_file_name(&temporary)).unwrap(),
+            "text of a stopped create"
+        );
+        assert_eq!(files(&store), [temporary.as_str(), "DEMO-1.md"]);
+        fs::remove_file(path.with_file_name(&temporary)).unwrap();
+
         // After the edit of a conflict: the write cannot be withdrawn, so it stays, and the message
         // names the file that holds the edit.
         let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| match step {
@@ -1544,6 +1576,29 @@ mod tests {
             assert_eq!(fs::read_to_string(kept).unwrap(), *text, "{role}");
             assert!(refused.message.contains(&name(role)), "{}", refused.message);
         }
+        fs::remove_dir_all(&store.root).unwrap();
+
+        // The folder comes one step earlier, so the withdrawn file gets no second name. The
+        // message does not say that the write is in place.
+        let (store, path) = self::store("no-later");
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| match step {
+            "replace" => fs::write(&path, &first).unwrap(),
+            "restore" => {
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
+            _ => (),
+        })
+        .unwrap_err();
+        assert_eq!(refused.code, "conflict");
+        assert!(!refused.message.contains("in place"), "{}", refused.message);
+        assert!(
+            refused.message.contains(&name("old")),
+            "{}",
+            refused.message
+        );
+        let old = path.with_file_name(name("old"));
+        assert_eq!(fs::read_to_string(old).unwrap(), first);
         fs::remove_dir_all(&store.root).unwrap();
     }
 
@@ -1686,9 +1741,60 @@ mod tests {
                 "{}",
                 refused.message
             );
+            // The `old` file is the last copy of the ticket, so the message does not tell to remove it.
+            assert!(
+                !refused.message.contains("remove it"),
+                "{}",
+                refused.message
+            );
             let old = path.with_file_name(name("old"));
             assert_eq!(fs::read_to_string(old).unwrap(), TICKET);
             assert_eq!(files(&store), [name("old"), "DEMO-1.md".to_owned()]);
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+
+        // Another tool puts another file in the place of the ticket, and the new file is gone.
+        // The ticket can be read, and it is not the text that the command read.
+        {
+            let (store, path) = store("no-place-other");
+            let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| {
+                if step == "replace" {
+                    fs::remove_file(&path).unwrap();
+                    fs::write(&path, "another file").unwrap();
+                    fs::remove_file(path.with_file_name(name("new"))).unwrap();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(refused.code, "io_error");
+            assert!(
+                refused.message.contains(&name("old")),
+                "{}",
+                refused.message
+            );
+            assert!(
+                !refused.message.contains("remove it"),
+                "{}",
+                refused.message
+            );
+            let old = path.with_file_name(name("old"));
+            assert_eq!(fs::read_to_string(old).unwrap(), TICKET);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "another file");
+            assert_eq!(files(&store), [name("old"), "DEMO-1.md".to_owned()]);
+            fs::remove_dir_all(&store.root).unwrap();
+        }
+
+        // Only the new file is gone. The ticket is the same file, so its second name goes.
+        {
+            let (store, path) = store("no-place-same");
+            let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| {
+                if step == "replace" {
+                    fs::remove_file(path.with_file_name(name("new"))).unwrap();
+                }
+            })
+            .unwrap_err();
+            assert_eq!(refused.code, "io_error");
+            assert_eq!(fs::read_to_string(&path).unwrap(), TICKET);
+            assert_eq!(files(&store), ["DEMO-1.md"]);
             fs::remove_dir_all(&store.root).unwrap();
         }
 
