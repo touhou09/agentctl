@@ -27,7 +27,7 @@ target/debug/agentctl ticket move DEMO-1 review
 echo "PR opened: example/app#12" | target/debug/agentctl ticket comment DEMO-1 --body-file -
 ```
 
-A result is JSON, one line for each ticket of a `get` and one line for each other command. A read has a limit on its rows, its texts and its whole size. A write that finds an edit of an editor in the file fails with `conflict` and keeps the edit. The [limits](docs/tickets.md#write-guard) of this guard tell which edits it cannot find. A link in the folder is not a project, a ticket or a lock. The MCP server does not expose these commands. See [ticket commands](docs/tickets.md).
+A result is JSON, one line for each ticket of a `get` and one line for each other command. A list has a limit on its rows, and a read has a limit on its texts and its whole size. A write that finds an edit of an editor in the file fails with `conflict`. The edit stays in the ticket or in a file that the message names. The [limits](docs/tickets.md#write-guard) of this guard tell which edits it cannot find. A link in the folder is not a project, a ticket or a lock. The MCP server does not expose these commands. See [ticket commands](docs/tickets.md).
 
 ## Documentation
 
