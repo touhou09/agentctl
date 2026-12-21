@@ -28,6 +28,8 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 /// The most that one read prints. One ticket with both of its texts at their limits is smaller.
 const MAX_RESULT_BYTES: usize = 1024 * 1024;
+/// The lists and objects of a value in JSON form, one inside the other.
+const MAX_JSON_DEPTH: usize = 127;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct TicketError {
@@ -88,9 +90,16 @@ fn configuration() -> Outcome<TicketConfig> {
         std::env::var_os("HOME"),
     ) {
         (Some(path), _) => PathBuf::from(path),
-        (None, Some(home)) => Path::new(&home).join(".config/agentctl/config.json"),
-        (None, None) => return missing(),
+        // An empty or relative HOME names no folder of a user.
+        (None, Some(home)) if Path::new(&home).is_absolute() => {
+            Path::new(&home).join(".config/agentctl/config.json")
+        }
+        _ => return missing(),
     };
+    // Only a regular file is read: the open of a pipe without a writer would not return.
+    if !fs::metadata(&path).is_ok_and(|file| file.is_file()) {
+        return missing();
+    }
     let Ok(text) = fs::read_to_string(path) else {
         return missing();
     };
@@ -190,10 +199,11 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 return usage();
             }
             let store = store()?;
-            let projects = store.projects()?;
             let (mut lines, mut size) = (Vec::new(), 0);
             for id in ids {
-                let path = store.path(&projects, id)?;
+                // The projects are listed for each ID, so a project that goes away during the
+                // command gives `not_found` for its ticket.
+                let path = store.path(&store.projects()?, id)?;
                 let ticket = store.read(&path)?;
                 let (description, thread) = split_body(&ticket.body);
                 let mut output = Map::new();
@@ -402,7 +412,8 @@ fn bounded(text: &str, end: bool) -> &str {
 fn scalar(text: &str) -> Option<Value> {
     let text = text.trim();
     if text.starts_with(['"', '[', '{']) {
-        return serde_json::from_str(&exact_numbers(text)).ok();
+        let mut rest = text;
+        return json(&mut rest, 0).filter(|_| rest.is_empty());
     }
     if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
         return Some(json!(text[1..text.len() - 1].replace("''", "'")));
@@ -415,41 +426,72 @@ fn scalar(text: &str) -> Option<Value> {
     })
 }
 
-/// A value in JSON form with quotes around each number that `number` cannot hold: a whole number
-/// of more than 64 bits, or a number that is too large. Such a number is then text with each of
-/// its characters, as it is for a plain value, and the file stays readable.
-fn exact_numbers(text: &str) -> String {
-    let mut exact = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(first) = rest.chars().next() {
-        let len = if first == '"' {
-            // A text: to its end quote, and a number in it stays as it is.
-            let mut escaped = false;
-            let end = rest[1..].find(|next| {
-                let end = next == '"' && !escaped;
-                escaped = next == '\\' && !escaped;
-                end
-            });
-            end.map_or(rest.len(), |end| end + 2)
-        } else {
-            let word = |next: char| next.is_ascii_alphanumeric() || "+-.".contains(next);
-            let len = rest.find(|next| !word(next)).unwrap_or(rest.len());
-            let digits = rest[..len].trim_start_matches('-');
-            // JSON has no number with a zero before another digit, so that text stays no JSON.
-            let zero = digits.len() > 1 && digits.starts_with('0') && digits.as_bytes()[1] != b'.';
-            if number_form(&rest[..len]) && !zero && number(&rest[..len]).is_none() {
-                exact.push('"');
-                exact.push_str(&rest[..len]);
-                exact.push('"');
-                rest = &rest[len..];
-                continue;
+/// The value in JSON form at the start of `rest`: a text, a list or an object on one line.
+/// `depth` is the number of lists and objects around it. A number follows the rule of a plain
+/// number, so it is exact or it is text with each of its characters, and the file stays
+/// readable. As in JSON, it has no zero before another digit.
+fn json(rest: &mut &str, depth: usize) -> Option<Value> {
+    let blank = |rest: &mut &str| *rest = rest.trim_start_matches([' ', '\t']);
+    blank(rest);
+    Some(match rest.chars().next()? {
+        '"' => Value::String(json_text(rest)?),
+        open @ ('[' | '{') if depth < MAX_JSON_DEPTH => {
+            let close = if open == '[' { ']' } else { '}' };
+            let (mut items, mut fields) = (Vec::new(), Map::new());
+            *rest = &rest[1..];
+            blank(rest);
+            let mut more = !rest.starts_with(close);
+            while more {
+                if open == '{' {
+                    blank(rest);
+                    let name = json_text(rest)?;
+                    blank(rest);
+                    *rest = rest.strip_prefix(':')?;
+                    fields.insert(name, json(rest, depth + 1)?);
+                } else {
+                    items.push(json(rest, depth + 1)?);
+                }
+                blank(rest);
+                more = rest.starts_with(',');
+                if more {
+                    *rest = &rest[1..];
+                }
             }
-            len.max(first.len_utf8())
-        };
-        exact.push_str(&rest[..len]);
-        rest = &rest[len..];
-    }
-    exact
+            *rest = rest.strip_prefix(close)?;
+            if open == '[' {
+                Value::Array(items)
+            } else {
+                Value::Object(fields)
+            }
+        }
+        _ => {
+            let word = |next: char| next.is_ascii_alphanumeric() || "+-.".contains(next);
+            let (word, after) = rest.split_at(rest.find(|next| !word(next)).unwrap_or(rest.len()));
+            *rest = after;
+            let digits = word.strip_prefix('-').unwrap_or(word).as_bytes();
+            let zero = digits.len() > 1 && digits[0] == b'0' && digits[1].is_ascii_digit();
+            match word {
+                "true" => json!(true),
+                "false" => json!(false),
+                "null" => Value::Null,
+                _ if number_form(word) && !zero => number(word).unwrap_or_else(|| json!(word)),
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// The text in double quotes at the start of `rest`, with the escapes of JSON.
+fn json_text(rest: &mut &str) -> Option<String> {
+    let mut escaped = false;
+    let end = rest.strip_prefix('"')?.find(|next| {
+        let end = next == '"' && !escaped;
+        escaped = next == '\\' && !escaped;
+        end
+    })?;
+    let (text, after) = rest.split_at(end + 2);
+    *rest = after;
+    serde_json::from_str(text).ok()
 }
 
 /// A plain number: an optional `-` and digits, then for a decimal number a fraction, an exponent
@@ -605,7 +647,8 @@ impl Ticket {
         let mut closed = false;
         for (index, line) in lines.by_ref().enumerate() {
             let unreadable = || format!("has an unreadable frontmatter line {}", index + 2);
-            if line.trim() == "---" {
+            // An indented `---` is no end: a field after it must not go into the description.
+            if line.trim_end() == "---" {
                 closed = true;
                 break;
             }

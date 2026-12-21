@@ -15,7 +15,8 @@ agentctl mcp --stdio --fixture\n\
 agentctl ticket projects\n\
 agentctl ticket list <project> [--state <state>]... [--label <label>]... [--since <time>] [--limit <1-500>]\n\
 agentctl ticket get <id>... [--meta] [--comments]\n\
-agentctl ticket children <id> [--limit <1-500>]\n";
+agentctl ticket children <id> [--limit <1-500>]\n\
+A flag of a ticket command can come before or after its other arguments.\n";
 
 fn main() -> ExitCode {
     let args = std::env::args_os()
