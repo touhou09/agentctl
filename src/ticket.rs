@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STATES: [&str; 7] = [
     "triage",
@@ -21,25 +21,17 @@ const STATES: [&str; 7] = [
     "canceled",
 ];
 const TARGETS: [&str; 4] = ["started", "review", "completed", "canceled"];
-/// New fields go in this order. Other fields of a file stay where they are.
-const FIELD_ORDER: [&str; 12] = [
-    "id",
-    "title",
-    "state",
-    "labels",
-    "parent",
-    "related",
-    "assignee",
-    "priority",
-    "created_at",
-    "updated_at",
-    "completed_at",
-    "canceled_at",
-];
 const COMMENTS: &str = "## Comments";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
+/// The most that one result gives of a description or of a thread.
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_TITLE_CHARS: usize = 200;
+/// The numbers that `create` tries after the highest number of a project.
+const MAX_NAME_ATTEMPTS: u64 = 100;
+/// The longest wait for the lock of the folder. One write holds it for some milliseconds.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Serialize)]
 pub(crate) struct TicketError {
@@ -126,10 +118,10 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             "The configuration does not allow ticket writes.",
         );
     }
-    let store = Store { root: config.root };
-    let now = utc(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs()));
+    let store = Store {
+        root: config.root,
+        clock: now,
+    };
 
     match *verb {
         "projects" => {
@@ -148,8 +140,12 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
                 return usage();
             }
             let labels = args.all("--label");
-            let since = args.one("--since").unwrap_or("");
-            let tickets = store.tickets(project)?;
+            let since = match args.one("--since") {
+                None => "",
+                Some(time) if is_time(time) => time,
+                Some(_) => return usage(),
+            };
+            let tickets = store.tickets(&store.projects()?, project)?;
             let mut counts = Map::new();
             for ticket in &tickets {
                 let count = counts.entry(ticket.state.clone()).or_insert(json!(0));
@@ -171,7 +167,7 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             Ok(vec![Value::Object(list)])
         }
         "children" => {
-            let args = Args::parse(rest, &[], &[], &[])?;
+            let args = Args::parse(rest, &["--limit"], &[], &[])?;
             let [parent] = args.positional(1)?[..] else {
                 return usage();
             };
@@ -179,15 +175,16 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
                 return usage();
             }
             let mut tickets = Vec::new();
-            for project in store.projects()? {
-                tickets.extend(store.tickets(&project)?);
+            let projects = store.projects()?;
+            for project in &projects {
+                tickets.extend(store.tickets(&projects, project)?);
             }
             tickets.sort_by(|a, b| a.order().cmp(&b.order()));
             let matched: Vec<&Summary> = tickets
                 .iter()
                 .filter(|ticket| ticket.parent.as_deref() == Some(parent))
                 .collect();
-            let mut list = listing(&matched, DEFAULT_LIMIT);
+            let mut list = listing(&matched, args.limit()?);
             list.insert("parent".into(), json!(parent));
             Ok(vec![Value::Object(list)])
         }
@@ -199,18 +196,36 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             args.positional
                 .iter()
                 .map(|id| {
-                    let ticket = store.read(&store.path(id)?)?.1;
+                    let path = store.path(id)?;
+                    let ticket = store.read(&path)?.1;
                     let (description, thread) = split_body(&ticket.body);
                     let mut output = Map::new();
                     output.insert("type".into(), json!("ticket"));
                     output.insert("id".into(), json!(id));
                     output.insert("meta".into(), ticket.meta());
                     output.insert("comments".into(), json!(comment_count(thread)));
+                    let mut cut = Vec::new();
+                    let mut part = |name: &'static str, text: &str, end: bool| {
+                        let kept = bounded(text, end);
+                        if kept.len() < text.len() {
+                            cut.push(name);
+                        }
+                        json!(kept)
+                    };
                     if !args.has("--meta") {
-                        output.insert("description".into(), json!(description));
+                        output.insert(
+                            "description".into(),
+                            part("description", description, false),
+                        );
                     }
                     if args.has("--comments") {
-                        output.insert("thread".into(), json!(thread));
+                        let thread =
+                            thread.map_or(Value::Null, |thread| part("thread", thread, true));
+                        output.insert("thread".into(), thread);
+                    }
+                    if !cut.is_empty() {
+                        output.insert("cut".into(), json!(cut));
+                        output.insert("file".into(), json!(path));
                     }
                     Ok(Value::Object(output))
                 })
@@ -254,8 +269,6 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             if let Some(related) = links[1] {
                 head.push(format!("related: [\"[[{related}]]\"]"));
             }
-            head.push(format!("created_at: \"{now}\""));
-            head.push(format!("updated_at: \"{now}\""));
             let id = store.create(project, &head.join("\n"), body.trim_start_matches('\n'))?;
             Ok(vec![json!({"type": "ticket_created", "id": id})])
         }
@@ -268,7 +281,7 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             if added.is_empty() || added.iter().any(|label| !is_text(label)) {
                 return usage();
             }
-            let labels = store.update(id, &now, |ticket| {
+            let labels = store.update(id, |ticket, _| {
                 let mut labels = match ticket.value("labels") {
                     Some(Value::Array(labels)) => labels.clone(),
                     Some(Value::Null) | None => Vec::new(),
@@ -309,7 +322,7 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             if text.is_empty() {
                 return usage();
             }
-            store.update(id, &now, |ticket| {
+            store.update(id, |ticket, now| {
                 let heading = match split_body(&ticket.body).1 {
                     Some(_) => String::new(),
                     None => format!("\n\n{COMMENTS}"),
@@ -329,7 +342,7 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
                 return usage();
             }
             // The decision uses the state that is read under the lock, so a concurrent close is never undone.
-            let (state, moved) = store.update(id, &now, |ticket| {
+            let (state, moved) = store.update(id, |ticket, now| {
                 let current = ticket.state();
                 if already_there(&current, target) {
                     return Ok((false, (current, false)));
@@ -484,6 +497,47 @@ fn already_there(current: &str, target: &str) -> bool {
     have > want || current == target || (have == want && target != "review")
 }
 
+fn now() -> String {
+    utc(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs()))
+}
+
+/// A UTC time in the form that the commands write, `2026-01-31T00:00:00Z`, or its date alone.
+/// Text in this form has the order of the times.
+fn is_time(text: &str) -> bool {
+    const SHAPE: &[u8] = b"dddd-dd-ddTdd:dd:ddZ";
+    let bytes = text.as_bytes();
+    let shaped = [10, SHAPE.len()].contains(&bytes.len())
+        && bytes.iter().zip(SHAPE).all(|(byte, shape)| match shape {
+            b'd' => byte.is_ascii_digit(),
+            _ => byte == shape,
+        });
+    let below = |at: usize, end: u8| text[at..at + 2].parse().is_ok_and(|part: u8| part < end);
+    shaped
+        && !below(5, 1)
+        && below(5, 13)
+        && !below(8, 1)
+        && below(8, 32)
+        && (bytes.len() == 10 || (below(11, 24) && below(14, 60) && below(17, 60)))
+}
+
+/// At most `MAX_TEXT_BYTES` of a text: its start, or its end, where a thread has its newest comment.
+fn bounded(text: &str, end: bool) -> &str {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text;
+    }
+    let mut at = if end {
+        text.len() - MAX_TEXT_BYTES
+    } else {
+        MAX_TEXT_BYTES
+    };
+    while !text.is_char_boundary(at) {
+        at = if end { at + 1 } else { at - 1 };
+    }
+    if end { &text[at..] } else { &text[..at] }
+}
+
 fn utc(seconds: u64) -> String {
     let (days, rest) = (seconds / 86_400, seconds % 86_400);
     // Days since 1970-01-01 to a civil date, for the proleptic Gregorian calendar.
@@ -525,7 +579,11 @@ fn scalar(text: &str) -> Option<Value> {
         _ if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) => text
             .parse::<i64>()
             .map_or_else(|_| json!(text), Value::from),
-        _ => json!(text),
+        // A decimal number, as the earlier adapter reads it.
+        _ => serde_json::from_str(text)
+            .ok()
+            .filter(Value::is_number)
+            .unwrap_or_else(|| json!(text)),
     })
 }
 
@@ -535,11 +593,13 @@ fn flow_list(values: &[Value]) -> String {
 }
 
 /// The description, and the text under the `## Comments` heading if the heading exists.
+/// The first line that holds only the heading starts the section, also inside a code block: the
+/// other writers of the folder use this rule, and one rule keeps their comments in one section.
 fn split_body(body: &str) -> (&str, Option<&str>) {
     let mut start = 0;
     for line in body.split_inclusive('\n') {
         let text = line.strip_suffix('\n').unwrap_or(line);
-        if text.trim_end_matches([' ', '\t']) == COMMENTS {
+        if text.trim_end_matches([' ', '\t', '\r']) == COMMENTS {
             return (
                 body[..start].trim(),
                 Some(body[start + line.len()..].trim()),
@@ -550,11 +610,15 @@ fn split_body(body: &str) -> (&str, Option<&str>) {
     (body.trim(), None)
 }
 
+/// The comments that the commands wrote: each has a time as its heading. Another heading is text.
 fn comment_count(thread: Option<&str>) -> usize {
     thread.map_or(0, |thread| {
         thread
             .lines()
-            .filter(|line| line.starts_with("### "))
+            .filter(|line| {
+                line.strip_prefix("### ")
+                    .is_some_and(|time| is_time(time.trim_end()))
+            })
             .count()
     })
 }
@@ -687,7 +751,7 @@ impl Ticket {
         )
     }
 
-    /// Replaces the lines of one field, or adds the field at its place in `FIELD_ORDER`.
+    /// Replaces the lines of one field, or adds the field after the last field.
     fn set(&mut self, key: &str, value: Value) {
         let line = match &value {
             Value::Array(items) => format!("{key}: {}", flow_list(items)),
@@ -703,23 +767,11 @@ impl Ticket {
             field.value = value;
             return;
         }
-        let order = |key: &str| FIELD_ORDER.iter().position(|known| *known == key);
-        let at = match order(key) {
-            Some(wanted) => self
-                .fields
-                .iter()
-                .rposition(|field| order(&field.key).is_some_and(|known| known < wanted))
-                .map_or(0, |before| before + 1),
-            None => self.fields.len(),
-        };
-        self.fields.insert(
-            at,
-            Field {
-                key: key.to_owned(),
-                lines: vec![line],
-                value,
-            },
-        );
+        self.fields.push(Field {
+            key: key.to_owned(),
+            lines: vec![line],
+            value,
+        });
     }
 }
 
@@ -743,7 +795,13 @@ impl Summary {
 fn listing(matched: &[&Summary], limit: usize) -> Map<String, Value> {
     let rows: Vec<Value> = matched[matched.len().saturating_sub(limit)..]
         .iter()
-        .map(|ticket| json!([ticket.id, ticket.state, ticket.title]))
+        .map(|ticket| {
+            let mut title: String = ticket.title.chars().take(MAX_TITLE_CHARS).collect();
+            if title.len() < ticket.title.len() {
+                title.push('…');
+            }
+            json!([ticket.id, ticket.state, title])
+        })
         .collect();
     let mut list = Map::new();
     list.insert("type".into(), json!("ticket_list"));
@@ -755,74 +813,98 @@ fn listing(matched: &[&Summary], limit: usize) -> Map<String, Value> {
 
 struct Store {
     root: PathBuf,
+    clock: fn() -> String,
+}
+
+/// The names in a folder with their kinds. The kind of a link is "link", so a caller that asks for
+/// a folder or a file never follows a link out of the root.
+fn names(folder: &Path) -> Outcome<Vec<(String, fs::FileType)>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(folder).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push((name, entry.file_type().map_err(io_error)?));
+        }
+    }
+    Ok(names)
+}
+
+/// The number of `name` if it is a ticket file name of the project `key`.
+fn ticket_number(name: &str, key: &str) -> Option<u64> {
+    let (found, number) = ticket_key(name.strip_suffix(".md")?)?;
+    (found == key).then_some(number)
 }
 
 impl Store {
     fn projects(&self) -> Outcome<Vec<String>> {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&self.root).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            if let Ok(name) = entry.file_name().into_string()
-                && is_name(&name)
-                && entry.path().is_dir()
-            {
-                names.push(name);
-            }
-        }
-        names.sort();
-        Ok(names)
+        let mut projects: Vec<String> = names(&self.root)?
+            .into_iter()
+            .filter(|(name, kind)| is_name(name) && kind.is_dir())
+            .map(|(name, _)| name)
+            .collect();
+        projects.sort();
+        Ok(projects)
     }
 
     fn path(&self, id: &str) -> Outcome<PathBuf> {
         let Some((key, _)) = ticket_key(id) else {
             return usage();
         };
-        let folders = self.projects()?;
-        let path = key_folder(&folders, key)?
-            .map(|folder| self.root.join(folder).join(format!("{id}.md")));
-        match path {
-            Some(path) if path.is_file() => Ok(path),
-            _ => fail("not_found", "No such ticket."),
+        if let Some(folder) = key_folder(&self.projects()?, key)? {
+            let (folder, file) = (self.root.join(folder), format!("{id}.md"));
+            // The folder must hold this name as it is written here. A volume that ignores case
+            // would also open a file with a name in another case, and that file is not a ticket.
+            if names(&folder)?
+                .iter()
+                .any(|(name, kind)| *name == file && kind.is_file())
+            {
+                return Ok(folder.join(file));
+            }
         }
+        fail("not_found", "No such ticket.")
     }
 
     fn read(&self, path: &Path) -> Outcome<(Vec<u8>, Ticket)> {
-        let bytes = fs::read(path).map_err(io_error)?;
-        let ticket = std::str::from_utf8(&bytes)
-            .map_err(|_| "is not UTF-8 text".to_owned())
-            .and_then(Ticket::parse);
-        match ticket {
-            Ok(ticket) => Ok((bytes, ticket)),
-            Err(fault) => fail(
+        let ticket = fs::read(path)
+            .map_err(|error| format!("cannot be read ({})", error.kind()))
+            .and_then(|bytes| {
+                let ticket = std::str::from_utf8(&bytes)
+                    .map_err(|_| "is not UTF-8 text".to_owned())
+                    .and_then(Ticket::parse)?;
+                Ok((bytes, ticket))
+            });
+        ticket.or_else(|fault: String| {
+            fail(
                 "invalid_ticket",
                 format!("{} {fault}. Correct the file.", path.display()),
-            ),
-        }
+            )
+        })
     }
 
     /// Every ticket of one project, oldest first. One unreadable file stops the command.
-    fn tickets(&self, project: &str) -> Outcome<Vec<Summary>> {
+    fn tickets(&self, projects: &[String], project: &str) -> Outcome<Vec<Summary>> {
         if !is_name(project) {
             return usage();
         }
-        let folder = self.root.join(project);
-        if !folder.is_dir() {
+        if !projects.iter().any(|folder| folder == project) {
             return fail("not_found", "No such project folder.");
         }
         let key = project.to_ascii_uppercase();
-        key_folder(&self.projects()?, &key)?;
+        key_folder(projects, &key)?;
+        let folder = self.root.join(project);
         let mut tickets = Vec::new();
-        for entry in fs::read_dir(&folder).map_err(io_error)? {
-            let name = entry.map_err(io_error)?.file_name();
-            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".md")) else {
-                continue;
-            };
-            let Some((_, number)) = ticket_key(id).filter(|(found, _)| *found == key) else {
+        for (name, kind) in names(&folder)? {
+            let Some(number) = ticket_number(&name, &key).filter(|_| kind.is_file()) else {
                 continue;
             };
             let ticket = self.read(&folder.join(&name))?.1;
+            // A parent is one link. Some writers store it as a list of one link.
+            let parent = match ticket.value("parent") {
+                Some(Value::Array(links)) if links.len() == 1 => links.first(),
+                other => other,
+            };
             tickets.push(Summary {
-                id: id.to_owned(),
+                id: name[..name.len() - ".md".len()].to_owned(),
                 number,
                 state: ticket.state(),
                 title: ticket.text("title"),
@@ -830,15 +912,12 @@ impl Store {
                     Some(Value::Array(labels)) => labels.clone(),
                     _ => Vec::new(),
                 },
-                parent: ticket
-                    .value("parent")
-                    .and_then(Value::as_str)
-                    .map(|parent| {
-                        let link = parent
-                            .strip_prefix("[[")
-                            .and_then(|link| link.strip_suffix("]]"));
-                        link.unwrap_or(parent).to_owned()
-                    }),
+                parent: parent.and_then(Value::as_str).map(|parent| {
+                    let link = parent
+                        .strip_prefix("[[")
+                        .and_then(|link| link.strip_suffix("]]"));
+                    link.unwrap_or(parent).to_owned()
+                }),
                 created_at: ticket.text("created_at"),
             });
         }
@@ -846,32 +925,72 @@ impl Store {
         Ok(tickets)
     }
 
-    /// Writes a new ticket whole and links it into place. A link never replaces a file, so two
-    /// writers never get the same number.
-    fn create(&self, project: &str, head: &str, body: &str) -> Outcome<String> {
-        let key = project.to_ascii_uppercase();
-        let mut folders = self.projects()?;
-        if !folders.iter().any(|folder| folder == project) {
-            folders.push(project.to_owned());
-        }
-        key_folder(&folders, &key)?;
-        let folder = self.root.join(project);
-        fs::create_dir_all(&folder).map_err(io_error)?;
-        let temporary = folder.join(format!(".new-{}.md.tmp", std::process::id()));
+    /// The lock orders the writers that use it, which includes the earlier Python adapter.
+    /// A writer that never frees the lock must not stop every later command, so the wait has an end.
+    fn lock(&self) -> Outcome<File> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.root.join(".tracker.lock"))
+            .map_err(io_error)?;
+        let end = Instant::now() + LOCK_WAIT;
         loop {
-            let mut highest = 0;
-            for entry in fs::read_dir(&folder).map_err(io_error)? {
-                let name = entry.map_err(io_error)?.file_name();
-                let id = name.to_str().and_then(|name| name.strip_suffix(".md"));
-                if let Some((_, number)) =
-                    id.and_then(ticket_key).filter(|(found, _)| *found == key)
-                {
-                    highest = highest.max(number);
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(fs::TryLockError::Error(error)) => return Err(io_error(error)),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return fail(
+                        "busy",
+                        "Another writer holds the lock of the ticket folder. Nothing was written. Try again.",
+                    );
                 }
             }
-            let id = format!("{key}-{}", highest + 1);
-            let text = format!("---\nid: \"{id}\"\n{head}\n---\n{body}");
-            let linked = write_new(&temporary, &text)
+        }
+    }
+
+    /// Writes a new ticket whole and links it into place. A link never replaces a file, so a
+    /// writer without the lock never gets the same number.
+    fn create(&self, project: &str, head: &str, body: &str) -> Outcome<String> {
+        let key = project.to_ascii_uppercase();
+        let folder = self.root.join(project);
+        let _lock = self.lock()?;
+        let projects = self.projects()?;
+        if projects.iter().any(|name| name == project) {
+            key_folder(&projects, &key)?;
+        } else if projects.iter().any(|name| name.to_ascii_uppercase() == key) {
+            // On a volume that ignores case, the two names are one folder.
+            return fail(
+                "conflict",
+                "A project folder has this key under another name. Use the name of that folder.",
+            );
+        } else if let Err(error) = fs::create_dir(&folder) {
+            return match error.kind() {
+                io::ErrorKind::AlreadyExists => fail(
+                    "conflict",
+                    "The name of the project folder is in use by something that is not a project folder.",
+                ),
+                _ => Err(io_error(error)),
+            };
+        }
+        let highest = names(&folder)?
+            .iter()
+            .filter_map(|(name, _)| ticket_number(name, &key))
+            .max()
+            .unwrap_or(0);
+        let now = (self.clock)();
+        let temporary = folder.join(format!(".new-{}.md.tmp", std::process::id()));
+        // A name can be in use though no ticket has it: a file with the name in another case on a
+        // volume that ignores case, or the ticket of a writer that does not take the lock.
+        for number in (1..=MAX_NAME_ATTEMPTS).filter_map(|step| highest.checked_add(step)) {
+            let id = format!("{key}-{number}");
+            let text = format!(
+                "---\nid: \"{id}\"\n{head}\ncreated_at: \"{now}\"\nupdated_at: \"{now}\"\n---\n{body}"
+            );
+            let linked = write_new(&temporary, &text, None)
                 .and_then(|()| fs::hard_link(&temporary, folder.join(format!("{id}.md"))));
             let _ = fs::remove_file(&temporary);
             match linked {
@@ -880,30 +999,28 @@ impl Store {
                 Err(error) => return Err(io_error(error)),
             }
         }
+        fail(
+            "conflict",
+            "Other files use the next ticket names of this project. Rename or remove those files.",
+        )
     }
 
-    /// Reads, changes and replaces one ticket. `change` returns whether to write, and a result.
-    /// The lock orders the writers that use it, which includes the earlier Python adapter.
+    /// Reads, changes and replaces one ticket. `change` gets the time of the write. It returns
+    /// whether to write, and a result.
     fn update<T>(
         &self,
         id: &str,
-        now: &str,
-        change: impl FnOnce(&mut Ticket) -> Outcome<(bool, T)>,
+        change: impl FnOnce(&mut Ticket, &str) -> Outcome<(bool, T)>,
     ) -> Outcome<T> {
         let path = self.path(id)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(self.root.join(".tracker.lock"))
-            .map_err(io_error)?;
-        lock.lock().map_err(io_error)?;
-
+        let _lock = self.lock()?;
         let (read, mut ticket) = self.read(&path)?;
-        let (write, result) = change(&mut ticket)?;
+        // The time is taken under the lock, so a later write never has an earlier time.
+        let now = (self.clock)();
+        let (write, result) = change(&mut ticket, &now)?;
         if write {
             ticket.set("updated_at", json!(now));
-            replace(&path, &ticket.render(), &read, || ())?;
+            replace(&path, &ticket.render(), &read, |_| ())?;
         }
         Ok(result)
     }
@@ -913,61 +1030,89 @@ impl Store {
 ///
 /// An editor does not take the lock, so this is the guard of a write. `old` becomes a second name
 /// of the file that is in place. The new file then replaces it. If `old` does not hold `read`,
-/// an editor changed the ticket, and `old` is put back.
+/// an editor changed the ticket, and `old` is put back. The new file gets a second name first,
+/// in the same way: an editor can have written into it already, and that edit is kept too.
 ///
-/// Limit: a writer that puts another file in place between the link and the rename is not seen.
+/// Limit: a writer that puts another file in place between a link and its rename is not seen.
 /// An editor that writes into the file, as Obsidian does, is seen at every moment up to the check.
-/// `before_rename` runs at that point in a test.
-fn replace(path: &Path, text: &str, read: &[u8], before_rename: impl FnOnce()) -> Outcome<()> {
+/// A reader between the two renames of a conflict sees the text of the write that is withdrawn.
+/// `pause` runs before each step that can find another state, in a test.
+fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcome<()> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let name = |role| path.with_file_name(format!(".{stem}.{}.{role}.md.tmp", std::process::id()));
-    let (new, old) = (name("new"), name("old"));
-    let _ = fs::remove_file(&old);
-    write_new(&new, text).map_err(io_error)?;
+    let (new, old, later) = (name("new"), name("old"), name("later"));
+    write_new(&new, text, Some(path)).map_err(io_error)?;
+    // A name that is in use can hold the version that an earlier conflict kept, so it stays.
     if let Err(error) = fs::hard_link(path, &old) {
         let _ = fs::remove_file(&new);
         return fail(
             "guard_unavailable",
             format!(
-                "This folder cannot keep the replaced file ({}). Nothing was written.",
+                "This folder cannot keep the replaced file as {} ({}). Nothing was written.",
+                old.display(),
                 error.kind()
             ),
         );
     }
-    before_rename();
+    pause("replace");
     if let Err(error) = fs::rename(&new, path) {
         let _ = fs::remove_file(&new);
         let _ = fs::remove_file(&old);
         return Err(io_error(error));
     }
+    pause("check");
     if fs::read(&old).is_ok_and(|replaced| replaced == read) {
         let _ = fs::remove_file(&old);
         return Ok(());
     }
-    match fs::rename(&old, path) {
-        Ok(()) => fail(
-            "conflict",
-            "The ticket changed while it was written. Nothing was written. Read it again.",
-        ),
-        Err(_) => fail(
+    pause("restore");
+    let changed = "The ticket changed while it was written.";
+    if fs::hard_link(path, &later)
+        .and_then(|()| fs::rename(&old, path))
+        .is_err()
+    {
+        let _ = fs::remove_file(&later);
+        return fail(
             "conflict",
             format!(
-                "The ticket changed while it was written. The other version is in {}.",
+                "{changed} The write is in place, and the other version is in {}.",
                 old.display()
             ),
-        ),
+        );
     }
+    if fs::read(&later).is_ok_and(|written| written == text.as_bytes()) {
+        let _ = fs::remove_file(&later);
+        return fail(
+            "conflict",
+            format!("{changed} The write was withdrawn. Read the ticket again."),
+        );
+    }
+    fail(
+        "conflict",
+        format!(
+            "{changed} The write was withdrawn. A later edit of the withdrawn file is in {}.",
+            later.display()
+        ),
+    )
 }
 
-/// Writes a new file. A name left by a stopped process can be a link to a ticket, so the name is
-/// removed and never written through.
-fn write_new(path: &Path, text: &str) -> io::Result<()> {
+/// Writes a new file, with the access mode of `like` if a file is given. A name left by a stopped
+/// process can be a link to a ticket, so the name is removed and never written through.
+fn write_new(path: &Path, text: &str, like: Option<&Path>) -> io::Result<()> {
     let _ = fs::remove_file(path);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?
-        .write_all(text.as_bytes())
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    // The mode is set before the text is written, so the text is never open to more readers.
+    let written = like
+        .map_or(Ok(()), |like| {
+            file.set_permissions(fs::metadata(like)?.permissions())
+        })
+        .and_then(|()| file.write_all(text.as_bytes()))
+        // The text is on the disk before its file gets the name of a ticket.
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
 #[cfg(all(test, unix))]
@@ -986,7 +1131,8 @@ mod tests {
         fs::create_dir_all(root.join("demo")).unwrap();
         let path = root.join("demo/DEMO-1.md");
         fs::write(&path, TICKET).unwrap();
-        (Store { root }, path)
+        let clock = || "2026-02-02T00:00:00Z".to_owned();
+        (Store { root, clock }, path)
     }
 
     fn files(store: &Store) -> Vec<String> {
@@ -998,7 +1144,7 @@ mod tests {
         names
     }
 
-    fn start(ticket: &mut Ticket) -> Outcome<(bool, ())> {
+    fn start(ticket: &mut Ticket, _: &str) -> Outcome<(bool, ())> {
         ticket.set("state", json!("started"));
         Ok((true, ()))
     }
@@ -1021,9 +1167,9 @@ mod tests {
         for (title, edit) in edits {
             let before = fs::read_to_string(&path).unwrap();
             let edited = before.replace("title: \"", &format!("title: \"{title}. "));
-            let refused = store.update("DEMO-1", "2026-02-02T00:00:00Z", |ticket| {
+            let refused = store.update("DEMO-1", |ticket, now| {
                 edit(&path, &edited);
-                start(ticket)
+                start(ticket, now)
             });
             assert_eq!(refused.unwrap_err().code, "conflict", "{title}");
             assert_eq!(fs::read_to_string(&path).unwrap(), edited, "{title}");
@@ -1031,9 +1177,7 @@ mod tests {
         }
 
         // The same command succeeds on the next attempt and keeps both edits.
-        store
-            .update("DEMO-1", "2026-02-02T00:00:00Z", start)
-            .unwrap();
+        store.update("DEMO-1", start).unwrap();
         let written = fs::read_to_string(&path).unwrap();
         assert!(written.contains(
             "title: \"Put in place as a new file. Written into the file. Guarded\"\nstate: \"started\"\n"
@@ -1049,14 +1193,93 @@ mod tests {
         let (store, path) = store("last-step");
         let edited = TICKET.replace("Guarded", "Edited in the last step");
 
-        let refused = replace(&path, "replacement", TICKET.as_bytes(), || {
-            fs::write(&path, &edited).unwrap()
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| {
+            if step == "replace" {
+                fs::write(&path, &edited).unwrap()
+            }
         });
 
         assert_eq!(refused.unwrap_err().code, "conflict");
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
         assert_eq!(files(&store), ["DEMO-1.md"]);
         fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    // T19, regression: the editor can save again, into the new file, before its first edit is back.
+    #[test]
+    fn an_edit_of_the_replaced_file_is_kept_when_the_first_edit_goes_back() {
+        let (store, path) = store("restore");
+        let first = TICKET.replace("Guarded", "First edit");
+        let second = TICKET.replace("Guarded", "Second edit");
+
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |step| {
+            let edit = if step == "replace" { &first } else { &second };
+            fs::write(&path, edit).unwrap()
+        });
+
+        let error = refused.unwrap_err();
+        assert_eq!(error.code, "conflict");
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
+        let kept = format!(".DEMO-1.{}.later.md.tmp", std::process::id());
+        assert_eq!(files(&store), [kept.as_str(), "DEMO-1.md"]);
+        assert_eq!(
+            fs::read_to_string(path.with_file_name(&kept)).unwrap(),
+            second
+        );
+        assert!(error.message.contains(&kept), "{}", error.message);
+
+        // The kept file is not a ticket, and the next write does not remove it.
+        store.update("DEMO-1", start).unwrap();
+        assert_eq!(files(&store), [kept.as_str(), "DEMO-1.md"]);
+        fs::remove_dir_all(&store.root).unwrap();
+    }
+
+    // T20, recovery: a command that stops at any step leaves a whole ticket and removes no version.
+    #[test]
+    fn a_stop_at_each_step_leaves_a_whole_ticket() {
+        let edited = TICKET.replace("Guarded", "Edited");
+        let name = |role| format!(".DEMO-1.{}.{role}.md.tmp", std::process::id());
+        // Each row: the step of the stop, an edit before it, the ticket after it, and the replaced file.
+        for (step, edit, ticket, replaced) in [
+            ("replace", false, TICKET, TICKET),
+            ("check", false, "replacement", TICKET),
+            ("check", true, "replacement", edited.as_str()),
+            ("restore", true, "replacement", edited.as_str()),
+        ] {
+            let (store, path) = store(&format!("stop-{step}-{edit}"));
+            let stopped = std::panic::catch_unwind(|| {
+                replace(&path, "replacement", TICKET.as_bytes(), |at| {
+                    if edit && at == "replace" {
+                        fs::write(&path, &edited).unwrap();
+                    }
+                    if at == step {
+                        std::panic::resume_unwind(Box::new(()));
+                    }
+                })
+            });
+            assert!(stopped.is_err(), "{step}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), ticket, "{step} {edit}");
+            let old = path.with_file_name(name("old"));
+            assert_eq!(fs::read_to_string(&old).unwrap(), replaced, "{step} {edit}");
+
+            // A later process with the same number does not remove the replaced file. It names the file.
+            let refused = replace(&path, "next", ticket.as_bytes(), |_| ()).unwrap_err();
+            assert_eq!(refused.code, "guard_unavailable", "{step} {edit}");
+            assert!(
+                refused.message.contains(&name("old")),
+                "{}",
+                refused.message
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), ticket, "{step} {edit}");
+            assert_eq!(files(&store), [name("old").as_str(), "DEMO-1.md"]);
+
+            // After the owner removes the file, a write works again.
+            fs::remove_file(&old).unwrap();
+            replace(&path, "next", ticket.as_bytes(), |_| ()).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), "next");
+            assert_eq!(files(&store), ["DEMO-1.md"]);
+            fs::remove_dir_all(&store.root).unwrap();
+        }
     }
 
     // T12, negative: without the second name there is no guard, so there is no write.
@@ -1067,7 +1290,7 @@ mod tests {
         fs::create_dir(&old).unwrap();
         fs::write(old.join("in-the-way"), "").unwrap();
 
-        let refused = replace(&path, "replacement", TICKET.as_bytes(), || ());
+        let refused = replace(&path, "replacement", TICKET.as_bytes(), |_| ());
 
         assert_eq!(refused.unwrap_err().code, "guard_unavailable");
         assert_eq!(fs::read_to_string(&path).unwrap(), TICKET);
@@ -1079,9 +1302,7 @@ mod tests {
     #[test]
     fn a_change_that_writes_nothing_leaves_the_file_and_its_time() {
         let (store, path) = store("unchanged");
-        store
-            .update("DEMO-1", "2026-02-02T00:00:00Z", |_| Ok((false, ())))
-            .unwrap();
+        store.update("DEMO-1", |_, _| Ok((false, ()))).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), TICKET);
         assert_eq!(files(&store), ["DEMO-1.md"]);
         fs::remove_dir_all(&store.root).unwrap();
@@ -1116,6 +1337,30 @@ mod tests {
                     "{current} to {target}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_time_bound_has_the_form_that_the_commands_write() {
+        for time in ["2026-01-31T23:59:59Z", "2026-12-01T00:00:00Z", "2026-01-31"] {
+            assert!(is_time(time), "{time}");
+        }
+        for text in [
+            "",
+            "2026-01-31T23:59:59",
+            "2026-01-31T23:59:59+09:00",
+            "2026-01-31 23:59:59Z",
+            "2026-00-10",
+            "2026-13-10",
+            "2026-01-00",
+            "2026-01-32",
+            "2026-01-31T24:00:00Z",
+            "2026-01-31T00:60:00Z",
+            "2026-01-31T00:00:60Z",
+            "2026-01-31T00:00",
+            "２０２６-01-31",
+        ] {
+            assert!(!is_time(text), "{text}");
         }
     }
 

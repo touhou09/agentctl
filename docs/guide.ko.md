@@ -35,7 +35,8 @@ target/debug/agentctl ticket get DEMO-1
 target/debug/agentctl ticket move DEMO-1 review
 ```
 
-- 결과는 크기가 제한된 JSON 한 줄입니다. 목록은 기본으로 최근 50개만 보여 주고, `matched`가 전체 개수를 알려 줍니다.
+- 결과는 JSON 한 줄입니다. 목록은 기본으로 최근 50개만 보여 주고, `matched`가 전체 개수를 알려 줍니다. 설명과 댓글은 각각 64 KiB까지만 나오며, 잘린 결과에는 `cut`과 파일 경로 `file`이 붙습니다.
+- 폴더 안의 심볼릭 링크는 따라가지 않습니다. 명령은 폴더 안에 있는 파일만 읽고 씁니다.
 - `tickets.write`가 `true`가 아니면 쓰기 명령은 `not_permitted`로 끝납니다.
 - 쓰는 도중에 편집기가 같은 티켓을 고치면 명령은 `conflict`로 끝나고, 편집기의 내용이 남습니다.
 - 티켓은 뒤로 이동하지 않습니다. 닫힌 티켓은 닫힌 상태로 남습니다.

@@ -15,7 +15,7 @@ agentctl mcp --stdio --fixture\n\
 agentctl ticket projects\n\
 agentctl ticket list <project> [--state <state>]... [--label <label>]... [--since <time>] [--limit <1-500>]\n\
 agentctl ticket get <id>... [--meta] [--comments]\n\
-agentctl ticket children <id>\n\
+agentctl ticket children <id> [--limit <1-500>]\n\
 agentctl ticket create <project> --title <title> --body-file <path|-> [--label <label>]... [--parent <id>] [--related <id>]\n\
 agentctl ticket label <id> --add <label>...\n\
 agentctl ticket comment <id> --body-file <path|->\n\

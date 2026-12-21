@@ -27,7 +27,7 @@ target/debug/agentctl ticket move DEMO-1 review
 echo "PR opened: example/app#12" | target/debug/agentctl ticket comment DEMO-1 --body-file -
 ```
 
-Each result is one bounded JSON line. A write keeps an edit that an editor made at the same time and fails with `conflict`. The MCP server does not expose these commands. See [ticket commands](docs/tickets.md).
+Each result is one JSON line with a limit on its rows and texts. A write keeps an edit that an editor made at the same time and fails with `conflict`. No command follows a link out of the folder. The MCP server does not expose these commands. See [ticket commands](docs/tickets.md).
 
 ## Documentation
 
