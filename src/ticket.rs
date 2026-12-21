@@ -30,6 +30,8 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 /// The most that one read prints. One ticket with both of its texts at their limits is smaller.
 const MAX_RESULT_BYTES: usize = 1024 * 1024;
+/// The longest name of a project. With it, each file name of a write has less than 255 bytes.
+const MAX_NAME_BYTES: usize = 64;
 /// The numbers that `create` tries after the highest number of a project.
 const MAX_NAME_ATTEMPTS: u64 = 100;
 /// The longest wait for the lock of the folder. One write holds it for some milliseconds.
@@ -53,6 +55,24 @@ fn fail<T>(code: &'static str, message: impl Into<String>) -> Outcome<T> {
 /// The message never repeats an argument, so a refused value does not reach a log or a model.
 fn usage<T>() -> Outcome<T> {
     fail("invalid_usage", "Use agentctl --help for ticket commands.")
+}
+
+fn too_large<T>() -> Outcome<T> {
+    fail(
+        "too_large",
+        "The result is larger than 1 MiB. Ask for fewer tickets, or for less of each ticket.",
+    )
+}
+
+/// No command removes a file that another run left: it can hold the only copy of a text.
+fn left_over<T>(file: &Path) -> Outcome<T> {
+    fail(
+        "guard_unavailable",
+        format!(
+            "An earlier command left {}. Read it, then remove it. Nothing was written.",
+            file.display()
+        ),
+    )
 }
 
 fn io_error(error: io::Error) -> TicketError {
@@ -195,43 +215,49 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             if args.positional.is_empty() {
                 return usage();
             }
-            args.positional
-                .iter()
-                .map(|id| {
-                    let path = store.path(id)?;
-                    let ticket = store.read(&path)?.1;
-                    let (description, thread) = split_body(&ticket.body);
-                    let mut output = Map::new();
-                    output.insert("type".into(), json!("ticket"));
-                    output.insert("id".into(), json!(id));
-                    output.insert("meta".into(), ticket.meta());
-                    output.insert("comments".into(), json!(comment_count(thread)));
-                    let mut cut = Vec::new();
-                    let mut part = |name: &'static str, text: &str, end: bool| {
-                        let kept = bounded(text, end);
-                        if kept.len() < text.len() {
-                            cut.push(name);
-                        }
-                        json!(kept)
-                    };
-                    if !args.has("--meta") {
-                        output.insert(
-                            "description".into(),
-                            part("description", description, false),
-                        );
+            let (mut lines, mut size) = (Vec::new(), 0);
+            for id in &args.positional {
+                let path = store.path(id)?;
+                let ticket = store.read(&path)?.1;
+                let (description, thread) = split_body(&ticket.body);
+                let mut output = Map::new();
+                output.insert("type".into(), json!("ticket"));
+                output.insert("id".into(), json!(id));
+                output.insert("meta".into(), ticket.meta());
+                output.insert("comments".into(), json!(comment_count(thread)));
+                let mut cut = Vec::new();
+                let mut part = |name: &'static str, text: &str, end: bool| {
+                    let text = text.trim();
+                    let kept = bounded(text, end);
+                    if kept.len() < text.len() {
+                        cut.push(name);
                     }
-                    if args.has("--comments") {
-                        let thread =
-                            thread.map_or(Value::Null, |thread| part("thread", thread, true));
-                        output.insert("thread".into(), thread);
-                    }
-                    if !cut.is_empty() {
-                        output.insert("cut".into(), json!(cut));
-                        output.insert("file".into(), json!(path));
-                    }
-                    Ok(Value::Object(output))
-                })
-                .collect()
+                    json!(kept)
+                };
+                if !args.has("--meta") {
+                    output.insert(
+                        "description".into(),
+                        part("description", description, false),
+                    );
+                }
+                if args.has("--comments") {
+                    let thread = thread.map_or(Value::Null, |thread| part("thread", thread, true));
+                    output.insert("thread".into(), thread);
+                }
+                if !cut.is_empty() {
+                    output.insert("cut".into(), json!(cut));
+                    output.insert("file".into(), json!(path));
+                }
+                // The command stops at the first ticket that does not fit, so it never holds
+                // much more than it can print.
+                let line = Value::Object(output);
+                size += line.to_string().len() + 1;
+                if size > MAX_RESULT_BYTES {
+                    return too_large();
+                }
+                lines.push(line);
+            }
+            Ok(lines)
         }
         "create" => {
             let args = Args::parse(
@@ -328,12 +354,22 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
                 return usage();
             }
             store.update(id, |ticket, now| {
-                let heading = match split_body(&ticket.body).1 {
+                let thread = split_body(&ticket.body).1;
+                let before = comment_count(thread);
+                let heading = match thread {
                     Some(_) => String::new(),
                     None => format!("\n\n{COMMENTS}"),
                 };
                 let body = ticket.body.trim_end_matches('\n');
                 ticket.body = format!("{body}{heading}\n\n### {now}\n\n{text}\n");
+                // Fenced code without an end would hold the new heading or the new comment.
+                if comment_count(split_body(&ticket.body).1) <= before {
+                    return fail(
+                        "invalid_ticket",
+                        "The text of this ticket has fenced code without an end, so a new comment \
+                         would be a part of that code. Correct the file.",
+                    );
+                }
                 Ok((true, ()))
             })?;
             Ok(vec![json!({"type": "ticket_commented", "id": id})])
@@ -366,12 +402,9 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
     };
     let lines = lines?;
     // A write is in the folder at this point, so only a read is refused for its size.
-    let size: usize = lines.iter().map(|line| line.to_string().len()).sum();
+    let size: usize = lines.iter().map(|line| line.to_string().len() + 1).sum();
     if !writes && size > MAX_RESULT_BYTES {
-        return fail(
-            "too_large",
-            "The result is larger than 1 MiB. Ask for fewer tickets, or for less of each ticket.",
-        );
+        return too_large();
     }
     Ok(lines)
 }
@@ -462,9 +495,10 @@ fn read_body(source: &str, input: &mut dyn Read) -> Outcome<String> {
     }
 }
 
-/// A project folder name: letters, digits, `-` and `_`. It cannot hold a path.
+/// A project folder name: at most 64 letters, digits, `-` and `_`. It cannot hold a path.
 fn is_name(name: &str) -> bool {
-    name.starts_with(|first: char| first.is_ascii_alphanumeric())
+    name.len() <= MAX_NAME_BYTES
+        && name.starts_with(|first: char| first.is_ascii_alphanumeric())
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
@@ -700,23 +734,24 @@ fn unfenced(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<(usize, &str)> {
 
 /// The description, and the text under the `## Comments` heading if the heading exists.
 /// The first line outside fenced code that holds only the heading starts the section.
+/// The parts keep their white space: the indent of a line decides whether it starts fenced code.
 fn split_body(body: &str) -> (&str, Option<&str>) {
     let heading = |line: &str| {
         let line = line.strip_suffix('\r').unwrap_or(line);
         line.trim_end_matches([' ', '\t']) == COMMENTS
     };
     match unfenced(body, heading).first() {
-        Some(&(at, line)) => (body[..at].trim(), Some(body[at + line.len()..].trim())),
-        None => (body.trim(), None),
+        Some(&(at, line)) => (&body[..at], Some(&body[at + line.len()..])),
+        None => (body, None),
     }
 }
 
-/// The comments that the commands wrote: each has a time as its heading, outside fenced code.
-/// Another heading is text.
+/// The comments that the commands wrote: each has a time with seconds as its heading, outside
+/// fenced code. Another heading is text, also a date alone.
 fn comment_count(thread: Option<&str>) -> usize {
     let comment = |line: &str| {
-        line.strip_prefix("### ")
-            .is_some_and(|time| is_time(time.trim_end()))
+        let time = line.strip_prefix("### ").map(str::trim_end);
+        time.is_some_and(|time| time.len() > 10 && is_time(time))
     };
     thread.map_or(0, |thread| unfenced(thread, comment).len())
 }
@@ -1028,6 +1063,9 @@ impl Store {
     ///
     /// A new lock is made with `create_new`, which follows no link. A lock that exists is opened
     /// only if it is a regular file: a link leads out of the folder, and a pipe waits for a reader.
+    // ponytail: the check and the open are two steps, so a lock file that changes between them is
+    // not seen. A check of the open handle needs O_NOFOLLOW and O_NONBLOCK, which the standard
+    // library does not name. Add them with the first dependency that does.
     fn lock(&self) -> Outcome<File> {
         let path = self.root.join(".tracker.lock");
         let mut options = OpenOptions::new();
@@ -1106,6 +1144,9 @@ impl Store {
         }
         let now = (self.clock)();
         let temporary = folder.join(format!(".new-{}.md.tmp", std::process::id()));
+        if fs::symlink_metadata(&temporary).is_ok() {
+            return left_over(&temporary);
+        }
         // A name can be in use though no ticket has it: a file with the name in another case on a
         // volume that ignores case, a link, a folder, or the ticket of a writer without the lock.
         for number in (1..=MAX_NAME_ATTEMPTS).filter_map(|step| highest.checked_add(step)) {
@@ -1113,13 +1154,21 @@ impl Store {
             let text = format!(
                 "---\nid: \"{id}\"\n{head}\ncreated_at: \"{now}\"\nupdated_at: \"{now}\"\n---\n{body}"
             );
-            let linked = write_new(&temporary, &text, false)
-                .and_then(|()| fs::hard_link(&temporary, folder.join(format!("{id}.md"))));
+            write_new(&temporary, &text, false).map_err(io_error)?;
+            let linked = fs::hard_link(&temporary, folder.join(format!("{id}.md")));
             let _ = fs::remove_file(&temporary);
             match linked {
                 Ok(()) => return Ok(id),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(io_error(error)),
+                Err(error) => {
+                    return fail(
+                        "guard_unavailable",
+                        format!(
+                            "This folder cannot link a new ticket into place ({}). Nothing was written.",
+                            error.kind()
+                        ),
+                    );
+                }
             }
         }
         fail(
@@ -1160,34 +1209,33 @@ impl Store {
 /// in the same way: an editor can have written into it already, and that edit is kept too.
 ///
 /// Limit: a writer that puts another file in place between a link and its rename is not seen.
-/// An editor that writes into the file, as Obsidian does, is seen at every moment up to the check.
+/// An editor that writes into the replaced file before the check, as Obsidian does, is seen. A save
+/// through the path after the rename goes into the new file. It is a later edit and is not seen.
 /// A reader between the two renames of a conflict sees the text of the write that is withdrawn.
 /// `pause` runs before each step that can find another state, in a test.
 fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcome<()> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let name = |role| path.with_file_name(format!(".{stem}.{}.{role}.md.tmp", std::process::id()));
     let (new, old, later) = (name("new"), name("old"), name("later"));
-    write_new(&new, text, true).map_err(io_error)?;
-    // A second name that is in use can hold the version that an earlier command kept, so it stays.
-    let unavailable = match [&old, &later]
+    // A name that is in use can hold the version that an earlier command kept, or the text of a
+    // command that stopped. It stays, and nothing is written.
+    if let Some(kept) = [&old, &later, &new]
         .into_iter()
         .find(|kept| fs::symlink_metadata(kept).is_ok())
     {
-        Some(kept) => Some(format!(
-            "An earlier command left {}. Read it, then remove it. Nothing was written.",
-            kept.display()
-        )),
-        None => fs::hard_link(path, &old).err().map(|error| {
+        return left_over(kept);
+    }
+    write_new(&new, text, true).map_err(io_error)?;
+    if let Err(error) = fs::hard_link(path, &old) {
+        let _ = fs::remove_file(&new);
+        return fail(
+            "guard_unavailable",
             format!(
                 "This folder cannot keep the replaced file as {} ({}). Nothing was written.",
                 old.display(),
                 error.kind()
-            )
-        }),
-    };
-    if let Some(message) = unavailable {
-        let _ = fs::remove_file(&new);
-        return fail("guard_unavailable", message);
+            ),
+        );
     }
     pause("replace");
     // The new file is private up to this moment. It gets the access mode of the file that it replaces.
@@ -1196,8 +1244,28 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
         .and_then(|()| fs::rename(&new, path));
     if let Err(error) = placed {
         let _ = fs::remove_file(&new);
-        let _ = fs::remove_file(&old);
-        return Err(io_error(error));
+        // The second name goes only if the ticket still holds the same bytes. If it does not,
+        // the second name can be the last name of the ticket.
+        if fs::read(path).is_ok_and(|now| fs::read(&old).is_ok_and(|kept| kept == now)) {
+            let _ = fs::remove_file(&old);
+        }
+        let left: Vec<String> = [&new, &old]
+            .into_iter()
+            .filter(|file| fs::symlink_metadata(file).is_ok())
+            .map(|file| file.display().to_string())
+            .collect();
+        if left.is_empty() {
+            return Err(io_error(error));
+        }
+        return fail(
+            "io_error",
+            format!(
+                "The ticket could not be replaced ({}), and this command did not change it. \
+                 The command left {}. Read each file, then remove it.",
+                error.kind(),
+                left.join(" and ")
+            ),
+        );
     }
     pause("check");
     if fs::read(&old).is_ok_and(|replaced| replaced == read) {
@@ -1207,20 +1275,27 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
     pause("restore");
     let changed = "The ticket changed while it was written.";
     // Without the second name of the new file, the write cannot be withdrawn, and it stays.
-    // This call removes `later` only if this call made it: another command can have kept a file there.
-    let linked = fs::hard_link(path, &later).is_ok();
-    if linked {
-        pause("return");
-    }
-    if !linked || fs::rename(&old, path).is_err() {
-        if linked {
-            let _ = fs::remove_file(&later);
-        }
+    // Another command can have kept a file under that name, so this call does not remove it.
+    if fs::hard_link(path, &later).is_err() {
         return fail(
             "conflict",
             format!(
                 "{changed} The write is in place, and the other version is in {}.",
                 old.display()
+            ),
+        );
+    }
+    pause("return");
+    // If the replaced file cannot go back, each of the two names can be the last name of a
+    // version of the editor. Both stay.
+    if fs::rename(&old, path).is_err() {
+        return fail(
+            "conflict",
+            format!(
+                "{changed} The write could not be withdrawn. The other version is in {}, and the \
+                 file of the write also has the name {}.",
+                old.display(),
+                later.display()
             ),
         );
     }
@@ -1241,11 +1316,10 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
 }
 
 /// Writes a new file. A `private` file is open to its owner only, and another file gets the mode
-/// that the process gives to a new file. A name left by a stopped process can be a link to a
-/// ticket, so the name is removed and never written through.
+/// that the process gives to a new file. The name must be free: a name left by a stopped process
+/// can be a link to a ticket, and `create_new` writes through no name that exists.
 #[cfg_attr(not(unix), allow(unused_variables))]
 fn write_new(path: &Path, text: &str, private: bool) -> io::Result<()> {
-    let _ = fs::remove_file(path);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

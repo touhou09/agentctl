@@ -2,13 +2,13 @@
 
 `agentctl ticket` reads and writes a folder of Markdown tickets for a local operator. One file is one ticket. The folder stays the authority: `agentctl` stores nothing about a ticket.
 
-The commands replace a model-driven ticket procedure with one process call. Each result is one JSON line with a [limit on its size](#result-size). A write answers with about 100 bytes, and a list of 50 tickets with some kilobytes, so a caller does not read every ticket.
+A command does one ticket operation in one process call, without a model. A result is JSON: one line for each ticket of a `get`, and one line for each other command. The result of a read has a [limit on its size](#result-size), and a list shows 50 rows unless the caller asks for more, so a caller does not read every ticket.
 
 ## Scope
 
 - The owner's configuration file names the folder and allows writes. A request cannot name another folder.
-- A command does not use a symbolic link in the folder. A linked project or ticket is not there for the command, and a linked lock file is refused. So a command reads and writes only files that are in the folder.
-- This check and the use of a file are two steps. A program that changes the folder between them can lead a command to another file. Give write access to the folder only to programs that you trust.
+- A command does not use a symbolic link in the folder. A linked project or ticket is not there for the command, and a linked lock file is refused. Only `--body-file` names a file outside the folder: the command reads that file, and it follows a link to it.
+- This check and the use of a file are two steps, for a ticket and for the lock file. A program that changes the folder between them can lead a command to another file, or make it wait at a pipe without an end. The commands are for a folder that only trusted programs can write. Give write access to the folder only to programs that you trust.
 - The grant stops a request and a mistake. It does not stop a process of the same OS user that sets `AGENTCTL_CONFIG` or `HOME`: that process chooses the configuration file, and it can also write the files directly. Give an agent that must not write tickets no access to the folder.
 - The commands are local operator commands. The MCP server does not list or call them, and the fixture commands do not read the folder.
 - They are not effects of the [Workflow Engine](m0-architecture.md#components). The engine still writes no ticket.
@@ -38,7 +38,7 @@ Another field in `tickets` is an error, so a wrong name does not silently leave 
     index.md         another name is not a ticket
 ```
 
-A project is a folder whose name starts with a letter or a digit and has only letters, digits, `-` and `_`. A ticket is a file `<FOLDER NAME IN CAPITALS>-<n>.md` directly in it.
+A project is a folder whose name starts with a letter or a digit and has at most 64 characters, each of them an ASCII letter, a digit, `-` or `_`. A ticket is a file `<FOLDER NAME IN CAPITALS>-<n>.md` directly in it.
 
 - A symbolic link is not a project and not a ticket.
 - A name counts as it is written. `demo-1.md` is not the ticket `DEMO-1`, also on a volume that ignores case. A project is named by the exact name of its folder.
@@ -67,9 +67,10 @@ PR opened: example/app#12
 - `state` is `triage`, `backlog`, `todo`, `started`, `review`, `completed` or `canceled`.
 - The body before `## Comments` is the description. The first line that holds only this heading starts the comments. A line inside fenced code is text, so an example of a ticket in a description stays in the description.
 - Fenced code starts with a line of at least three `` ` `` or `~`, after at most three spaces or a list marker. It ends with a line of at least as many of the same mark and nothing after them, or with the list item that holds it. Fenced code without such an end runs to the end of the body, and a heading after it is not found.
-- A comment is a `### <time>` heading and the text under it. Another heading inside a comment is text, and so is a heading inside fenced code.
+- A comment is a `### <time>` heading and the text under it. `<time>` is a UTC time with seconds, in the form that the commands write. Another heading inside a comment is text, also a heading with a date alone, and so is a heading inside fenced code.
 - A value is JSON in double quotes, text in single quotes, a plain word, a number, or a block list of `- ` lines. A number is digits with an optional `-`, fraction and exponent: `7`, `01.5` and `1e-7` are numbers, and `1.` and `+1` are words. This is what the commands and Obsidian write. A file with another form, for example a multi-line `|` value, stops the command with the path and the fault. The commands never guess a value.
-- The format and the lock are those of the Markdown adapter in the local `agent-skills` catalog, so both tools can use one folder.
+- The format and the lock are those of the Markdown adapter in the local `agent-skills` catalog, in its version of December 2026, so both tools can use one folder. An earlier version of that adapter has no rule for fenced code.
+- Two differences from that adapter are known. The adapter also takes digits outside ASCII, such as full-width digits, in a number and in a list marker. It also reads a whole number of each length as a number. For the commands, a value with digits outside ASCII is text, a whole number below -2^63 or above 2^64-1 is text, and a list marker has ASCII digits.
 
 ## Commands
 
@@ -88,10 +89,11 @@ PR opened: example/app#12
 - `list` and `children` show the 50 most recently created matches, oldest first. `--limit` changes the number. `matched` tells whether rows are missing. Tickets with one creation time are in the order of their numbers.
 - `--since` takes a UTC time in the form `2026-01-31T00:00:00Z`, or a date in the form `2026-01-31`. It selects the tickets that were created at that time or later. A date that the calendar does not have, such as `2026-02-30`, is refused. The commands write `created_at` in the first form and compare it as text. A `created_at` in another form is therefore not in the order of the times.
 - `create` takes the number after the highest number of the ticket files of the project. If another entry of the folder has that name, it tries the next numbers, at most 100.
-- `label` writes the whole list of labels, so each label must be text. A label such as `1.10` without quotes is a number, and the list would get `1.1`. The command refuses such a ticket with `invalid_ticket`.
-- A ticket never moves back, and a closed ticket stays closed. `review` can follow `started`. Such a command succeeds with `unchanged: true` and writes nothing.
+- `label` writes the whole list of labels, so each label must be text. A label such as `1.10` without quotes is a number, and the list would get `1.1`. The command refuses such a ticket with `invalid_ticket`. A label that only the adapter reads as a number, as the folder format tells, is text for the command, and the command writes it in quotes.
+- A ticket never moves back, and a closed ticket stays closed. A move to the state that the ticket has, to an earlier state, or from one closed state to the other succeeds with `unchanged: true` and writes nothing. `review` can follow `started`, and `started` does not follow `review`.
 - A write changes only the lines of the fields it sets, and `updated_at`. A field that the file does not have yet goes after the last field. Every other line of the file stays as it was, in its place. A comment goes after the last line of the text, and blank lines at the end are not kept.
-- A write puts a new file in place. The new file is open only to its owner until the last step. There it gets the access mode of the file that it replaces, and then the name of the ticket. It does not keep an access control list, extended attributes or the creation time.
+- `comment` refuses a ticket whose text has fenced code without an end, with `invalid_ticket`. The new comment would be a part of that code.
+- A write puts a new file in place. The new file is open only to its owner until the last step. There it gets the access mode of the file that it replaces, and then the name of the ticket. It does not keep an access control list, extended attributes or the creation time. An access control list that refused a user is therefore gone after the first write, and that user can read the ticket if the access mode allows it. Close a ticket with its access mode or with the folder, not with such a list. The access mode of a ticket does not stop a write: a command replaces a ticket that has no write access, because the folder decides who replaces a file.
 - `updated_at` is the time at which the write starts under the lock, not the time at which the command starts.
 
 ### Result size
@@ -103,9 +105,10 @@ PR opened: example/app#12
 | `description` | The first 64 KiB |
 | `thread` | The last 64 KiB, where the newest comment is |
 | `meta` | None of its own. It is the frontmatter of the file. |
-| The whole result of a read | 1 MiB. A larger result is refused with `too_large`. One ticket with both texts at their limits is smaller, unless its frontmatter is very large. |
+| The whole result of a read | 1 MiB (1,048,576 bytes), with the line ends. A larger result is refused with `too_large`, and `get` stops at the first ticket that does not fit. One ticket with both texts at their limits is smaller, unless its frontmatter is very large. `get` cannot show a ticket whose frontmatter alone is larger than the limit. |
+| The result of a write | None. `label` prints the whole list of labels. |
 
-A `ticket` line with a shortened text also has `cut`, the names of the shortened fields, and `file`, the path of the ticket file with the whole text.
+A `ticket` line with a shortened text also has `cut`, the names of the shortened fields, and `file`, the path of the ticket file with the whole text. These are limits of the output: a command reads each ticket file that it needs whole.
 
 ### Errors
 
@@ -117,12 +120,12 @@ A refused command prints nothing on standard output. It prints one JSON object o
 | `not_configured` | No usable configuration file, or `tickets.root` is not an existing absolute folder |
 | `not_permitted` | A write without `tickets.write`. The command stops before it checks its arguments. Only an argument that is not Unicode text is refused earlier, with `invalid_usage`. |
 | `not_found` | No such project folder or ticket |
-| `invalid_ticket` | A ticket file cannot be opened, or its text is not a ticket. The message names the file and the fault. Or `label` found labels that are not a list of text. |
+| `invalid_ticket` | A ticket file cannot be opened, or its text is not a ticket. The message names the file and the fault. Or `label` found labels that are not a list of text, or `comment` found fenced code without an end. |
 | `too_large` | The result of a read is larger than 1 MiB. Ask for fewer tickets, for `--meta`, or for a smaller `--limit`. |
-| `conflict` | The ticket changed while it was written, and the write was withdrawn. If the write cannot be withdrawn, it stays, and the message names the file with the other version. Or a project key or a project name is in use, the next 100 ticket names are in use, or the highest ticket number has no next number. |
+| `conflict` | The ticket changed while it was written, and the write was withdrawn. If the write cannot be withdrawn, it stays, and the message names each file that holds another version. Or a project key or a project name is in use, the next 100 ticket names are in use, or the highest ticket number has no next number. |
 | `busy` | Another writer held the lock of the folder for 5 seconds. Nothing was written. |
-| `guard_unavailable` | A write needs two free names next to the ticket, a hard link, and a lock that is a regular file. The cause can be a file that an earlier command left under one of the names, a folder that cannot make a hard link, or a `.tracker.lock` that is a link, a pipe or a folder. The message names the file. Nothing was written. |
-| `io_error` | The folder is not accessible |
+| `guard_unavailable` | A change needs three free names next to the ticket, and `create` needs one free name in the project folder. Both need a hard link and a lock that is a regular file. The cause can be a file that an earlier command left under one of the names, a folder that cannot make a hard link, or a `.tracker.lock` that is a link, a pipe or a folder. The message names the file or the cause. Nothing was written. |
+| `io_error` | The folder is not accessible, or the new file could not get the name of the ticket. The command did not change the ticket. If it had to leave a file, the message names the file. |
 
 ## Write guard
 
@@ -134,27 +137,29 @@ Two kinds of writer can change a ticket at the same time.
 | An editor such as Obsidian, which takes no lock | The steps below |
 
 1. Take the lock. Find the ticket again, read it and compute the new text.
-2. Write the new text to a new file in the same folder. Only the owner of the file can open it.
-3. Give the file that is in place a second name. This is a hard link, so both names are one file. If this name or the name of step 6 is in use, stop with `guard_unavailable`.
-4. Give the new file the access mode of the ticket and rename it over the ticket. The rename is one step for a reader.
-5. Read the second name. If it holds the bytes of step 1, remove it. The write is complete.
-6. If it does not, an editor changed the ticket. Withdraw the write: give the new file, which is now in place, a second name too, rename the file of step 3 back over the ticket, and fail with `conflict`. If the new file cannot get its second name, the write stays, the file of step 3 holds the version of the editor, and the message names that file.
-7. Read the second name of the new file. If it still holds the new text, remove it. If it does not, the editor saved again after step 4. The file stays in the folder as `.<ID>.<process>.later.md.tmp`, and the message names it.
+2. The guard uses three names in the folder of the ticket: `.<ID>.<process>.new.md.tmp`, `.<ID>.<process>.old.md.tmp` and `.<ID>.<process>.later.md.tmp`. If one of them is in use, stop with `guard_unavailable`. Write the new text to the `new` file. Only the owner of the file can open it.
+3. Give the file that is in place the `old` name. This is a hard link, so both names are one file. If the folder cannot make the link, remove the `new` file and stop with `guard_unavailable`.
+4. Give the `new` file the access mode of the ticket and rename it over the ticket. The rename is one step for a reader. If it fails, stop with `io_error`. The `old` name is then removed only if the ticket still holds the same bytes.
+5. Read the `old` file. If it holds the bytes of step 1, remove it. The write is complete.
+6. If it does not, an editor changed the ticket. Withdraw the write: give the new file, which is now in place, the `later` name, rename the `old` file back over the ticket, and fail with `conflict`. If the new file cannot get the `later` name, the write stays, the `old` file holds the version of the editor, and the message names that file. If the `old` file cannot go back, both files stay, and the message names both.
+7. Read the `later` file. If it still holds the new text, remove it. If it does not, the editor saved again after step 4. The file stays in the folder, and the message names it.
 
-An editor that writes into a file also writes into its second name. Step 5 therefore sees an edit at every moment up to that step, and step 7 sees a save into the new file at every moment up to that step. A folder that cannot make the hard link gives `guard_unavailable` and no write.
+An editor that writes into a file also writes into its second name. Step 5 therefore sees an edit that is written into the replaced file before that step. After step 4, the name of the ticket is a name of the new file, so a save through that name goes into the new file. Step 5 does not see such a save. It is a later edit, and the limits below tell what it does. During a withdrawal, step 7 sees a save into the new file that ends before that step. A folder that cannot make the hard link gives `guard_unavailable` and no write.
 
 Limits:
 
 - A writer that puts another file in place between step 3 and step 4, or between the two actions of step 6, is not seen, and its version is lost. Obsidian writes into the file. A tool that replaces the file and takes no lock has this window.
 - Between step 4 and step 6, a reader sees the text of a write that is then withdrawn.
 - No command removes a file that a command kept for a conflict. Remove it after you read it. Its name starts with a dot, so it is not a ticket. Until then, a write to that ticket by a command with the same process number gives `guard_unavailable` and names the file.
-- A command that stops between step 2 and the end of step 6 leaves files: the new file `.<ID>.<process>.new.md.tmp` before step 4, the second name `.<ID>.<process>.old.md.tmp` from step 3 on, and `.<ID>.<process>.later.md.tmp` inside step 6. The ticket is whole: it holds the old text or the new text. If an editor changed the ticket in that moment, its text is in the `old` file. No later command removes the `old` file or the `later` file.
-- An editor that keeps a ticket file open and writes into it after a command replaced the file writes into a file without a name. That text is lost. This holds for each tool that replaces a file. Obsidian opens the path again for each save.
+- A command that stops between step 2 and the end of step 6 leaves files: the `new` file before step 4, the `old` file from step 3 on, and the `later` file inside step 6. The ticket is whole: it holds the old text or the new text. If an editor changed the ticket in that moment, its text is in the `old` file. No later command removes one of these files. A command with the same process number names the file and writes nothing.
+- A `create` that stops can leave `.new-<process>.md.tmp` in the project folder. A later `create` with the same process number names that file and writes nothing.
+- If a command cannot remove the `old` file after a complete write, the file stays and the command still succeeds.
+- An editor that keeps a ticket file open and writes into it after a command replaced the file writes into a file without a name. That text is lost. This holds for each tool that replaces a file. Obsidian opens the path again for each save. It also holds for the new file of a withdrawn write: a save into that file after step 7 is lost.
 - If the volume refuses to force the new file to the disk, the write stops with `io_error` and changes nothing.
 - An editor that empties a file and then writes it shows an empty file for a moment. A command that reads in that moment fails with `invalid_ticket` and writes nothing. Run it again.
 - A new file is written to the disk before it gets the name of a ticket. The folder entry is not forced to the disk, so a power loss can undo the last write. On a filesystem that keeps a rename whole, it does not leave a ticket with a part of a text.
-- An edit after step 5 is a later edit. An editor that still holds the old text can then write over the new ticket. Read the ticket again to confirm a write that matters.
-- The lock orders only the writers that take it. Do not delete `.tracker.lock` while a command runs.
+- A save through the name of the ticket after step 4 is a later edit. The command does not see it and succeeds. An editor that still holds the old text writes that text over the new ticket, and the change of the command is gone. Read the ticket again to confirm a write that matters.
+- The lock orders only the writers that take it. Do not delete or replace `.tracker.lock` while a command runs: two writers can then hold two locks, and one of two changes can be lost.
 
 "Obsidian writes into the file" was checked in the application code of Obsidian 1.15.0 for desktop on 2026-12-21: a save calls `writeFile` on the path of the note. Check it again for another version or another editor.
 
@@ -162,14 +167,14 @@ An earlier version exchanged the two files with `renamex_np(RENAME_SWAP)`. In a 
 
 ## Scenarios
 
-Each scenario has an automated assertion. T1–T9, T13–T18, T21, T23 and T25–T27 run the built binary against a throwaway folder (`tests/ticket_interface.rs`). T10–T12, T19, T20, T22 and T24 need an edit or a stop at a point that no entry point can reach, so they are unit tests (`src/ticket.rs`).
+Each scenario has an automated assertion. T1–T9, T13–T18, T21, T23 and T25–T27 run the built binary against a throwaway folder (`tests/ticket_interface.rs`). T10–T12, T19, T20, T22, T24, T28 and T29 need an edit or a stop at a point that no entry point can reach, so they are unit tests (`src/ticket.rs`).
 
 | ID and kind | Then | Assertion |
 | --- | --- | --- |
 | T1, happy | Create, label, comment, move, get, list and children give the documented JSON, and the files have the documented text. A body comes from standard input or from a file. A move that changes nothing does not write the file. | `a_ticket_goes_through_its_whole_life_in_the_documented_file_format` |
 | T2, negative | Without `tickets.write`, each write gives `not_permitted` and no file changes. A write with arguments outside the documented form gets the same answer. Only an argument that is not Unicode text gives `invalid_usage`. | `writes_need_the_owner_grant_and_leave_the_store_unchanged` |
 | T3, negative | An argument outside the documented form gives `invalid_usage` with one fixed message, also a date that the calendar does not have. An unknown ID or project gives `not_found` with its fixed message. A body that is missing, a folder, longer than 1 MiB or not UTF-8 is refused. A body of 1 MiB is written. | `arguments_outside_the_documented_shape_are_refused` |
-| T4, negative | A missing, unreadable or incomplete configuration gives `not_configured` | `a_missing_or_incomplete_configuration_is_refused` |
+| T4, negative | A missing configuration, a configuration that is not JSON and an incomplete configuration give `not_configured` | `a_missing_or_incomplete_configuration_is_refused` |
 | T5, boundary | 60 tickets give 50 rows and `matched: 60`. Filters, `--since` and `--limit` select the documented rows. Two tickets with one creation time are in the order of their numbers. A title of 500 characters gives 200 characters and `…`. 51 children give 50 rows. | `a_list_is_bounded_and_filtered` |
 | T6, boundary | A file in the form that Obsidian writes is read, and a write changes only the lines of its fields | `obsidian_style_frontmatter_is_read_and_every_other_line_is_kept` |
 | T7, recovery | A file that is not a ticket, or that cannot be opened, gives `invalid_ticket` with its name and fault. Another ticket is still readable. `label` refuses labels that are not a list of text. A folder that cannot be written gives `io_error`. After the correction the list works. The two cases with a closed file and a closed folder need a user without every privilege. | `an_unreadable_ticket_stops_the_command_and_names_the_file` |
@@ -177,21 +182,25 @@ Each scenario has an automated assertion. T1–T9, T13–T18, T21, T23 and T25�
 | T9, regression | The MCP server lists its two fixture tools and refuses a ticket tool. A fixture command prints nothing of a ticket. The help text names each ticket command. | `the_fixture_and_mcp_entry_points_stay_without_ticket_access` |
 | T10, regression | An edit between read and write gives `conflict`, and the edit stays. This holds for an edit that is written into the file and for a file that is put in place. | `an_edit_between_read_and_write_blocks_the_write_and_is_kept` |
 | T11, regression | An edit that is written into the file after step 3 gives `conflict`, and the edit stays | `an_edit_written_into_the_file_in_the_last_step_blocks_the_write_and_is_kept` |
-| T12, negative | Without the second name the command gives `guard_unavailable`, and the ticket is unchanged | `an_unavailable_guard_blocks_the_write` |
+| T12, negative | A name of the guard that is in use, and a link that the folder cannot make, give `guard_unavailable`. The ticket is unchanged, and the command leaves no file. | `an_unavailable_guard_blocks_the_write` |
 | T13, negative | A linked folder and a linked file give `not_found` for each read and write, and `create` in a linked folder gives `conflict`. A file with the name of a ticket in another case gives `not_found`. A folder whose name starts with `_` is not a project. No file changes, inside or outside the folder. Two folders with one key are refused by each command for the key and by `children`: this part needs a volume that keeps case. | `links_and_names_in_another_case_are_outside_the_store` |
-| T14, recovery | `create` skips a number whose file name is in use and ends with the next number. A link and a folder with the name of a ticket have no number. The highest number that a name can hold ends with `conflict` and its own message. When the next 100 names are in use, it ends with `conflict`. The last part needs a volume that ignores case. | `create_skips_a_name_in_use_and_ends_when_none_is_free` |
+| T14, recovery | `create` skips a number whose file name is in use and ends with the next number. A link and a folder with the name of a ticket have no number. The highest number that a name can hold ends with `conflict` and its own message. When the next 100 names are in use, it ends with `conflict`. The last part needs a volume that ignores case. A project name of 65 characters gives `invalid_usage` and makes no folder. A name of 64 characters works for `create` and for `move`. | `create_skips_a_name_in_use_and_ends_when_none_is_free` |
 | T15, regression | A ticket with the access mode 640 has this mode after a comment and a move | `a_write_keeps_the_access_mode_of_the_ticket` |
 | T16, boundary | A description and a thread of 90 kB each give at most 64 KiB each, cut between characters, with `cut` and `file`. The thread keeps its newest comment. A short ticket has no `cut`, and its whole line is the documented JSON. | `a_long_text_is_cut_and_marked` |
 | T17, boundary | A file with Windows line ends, a parent as a list of one link, decimal numbers and a subheading in a comment is read. A new comment goes into the existing comment section. `children` finds a child in another project and takes a limit. | `other_forms_of_a_shared_folder_are_read` |
 | T18, regression | A comment that waits for its input while another command moves the ticket does not set an earlier `updated_at` | `a_writer_that_waits_for_its_input_does_not_set_an_earlier_time` |
 | T19, regression | A save into the new file, after step 4 and before the first edit is back, stays in the folder and the message names it. The first edit is the ticket. The next write with the same process number gives `guard_unavailable` and removes nothing. | `an_edit_of_the_replaced_file_is_kept_when_the_first_edit_goes_back` |
-| T20, recovery | A stop before step 4, before step 5, before step 6 and inside step 6 leaves a whole ticket and the replaced file under its second name. A later command with the same process number names that file and removes nothing. After its removal a write works. | `a_stop_at_each_step_leaves_a_whole_ticket` |
+| T20, recovery | A stop before step 4, before step 5, before step 6 and inside step 6 leaves a whole ticket and the replaced file under its second name. A later command with the same process number names that file. It removes no file of the stopped command, also not its `new` file. After the removal of these files a write works. | `a_stop_at_each_step_leaves_a_whole_ticket` |
 | T21, recovery | While another process holds the lock, a move and a create end with `busy` and change nothing. A read still works. After the lock is free, the move works. | `a_held_lock_ends_a_write_with_busy` |
 | T22, regression | A file under a second name of the guard stays. Before the write, the command gives `guard_unavailable`. If the name comes into use after an edit, the write stays, and the message names the file with the edit. | `a_file_under_a_name_of_the_guard_is_never_removed` |
 | T23, negative | A `.tracker.lock` that is a link, a pipe or a folder gives `guard_unavailable` for a move and a create. No file appears at the end of the link, and the command does not wait. | `a_lock_that_is_not_a_regular_file_is_refused` |
 | T24, regression | Before the new file has the name of a ticket with the access mode 666, its mode is 600. After the write the ticket has the mode 666. | `the_new_file_is_private_until_it_replaces_the_ticket` |
-| T25, boundary | Ten tickets of 60 kB give ten lines. Twenty give `too_large` and no output, and twenty with `--meta` give twenty lines. | `a_result_over_the_limit_is_refused` |
-| T26, boundary | A `## Comments` line and a `### <time>` line inside fenced code are text for `get` and for `comment`. The first comment gets its own heading after the example. | `a_heading_inside_fenced_code_stays_in_the_description` |
-| T27, regression | A ticket that becomes a link while a move waits for the lock gives `not_found`. The file at the end of the link does not change. | `a_ticket_that_becomes_a_link_during_the_wait_for_the_lock_is_not_followed` |
+| T25, boundary | Ten tickets of 60 kB give ten lines. Twenty give `too_large` and no output, and twenty with `--meta` give twenty lines. An output of exactly 1 MiB with its line end is printed, and one more byte gives `too_large`. | `a_result_over_the_limit_is_refused` |
+| T26, boundary | A `## Comments` line and a `### <time>` line inside fenced code are text for `get` and for `comment`. The first comment gets its own heading after the example. `comment` refuses a ticket with fenced code without an end and writes nothing. | `a_heading_inside_fenced_code_stays_in_the_description` |
+| T27, regression | A ticket that becomes a link while a move waits for the lock gives `not_found`. The file at the end of the link does not change. The test gives the command 500 ms to come to the lock. A command that needs longer gets the same answer from its first search, and the test then does not show the second search. | `a_ticket_that_becomes_a_link_during_the_wait_for_the_lock_is_not_followed` |
+| T28, recovery | If the `old` file cannot go back in step 6, the command removes no file. The message names the `old` file and the `later` file, and the second save of the editor is in the `later` file. | `a_withdrawal_that_cannot_end_removes_nothing` |
+| T29, recovery | If the `new` file cannot get the name of the ticket in step 4, the command gives `io_error`. The replaced file keeps its `old` name when the ticket no longer holds its bytes, and the message names each file that the command leaves. The case with a closed folder needs a user without every privilege. | `a_ticket_that_cannot_be_replaced_keeps_its_text` |
 
-Seven more unit tests cover rules without a scenario of their own: `a_ticket_never_moves_back` (every state with every target), `a_change_that_writes_nothing_leaves_the_file_and_its_time`, `two_folders_with_one_key_are_refused`, `a_time_bound_has_the_form_that_the_commands_write`, `times_are_utc_calendar_dates`, `a_heading_inside_fenced_code_is_text` (the fence rule, line by line) and `a_plain_number_has_one_of_the_documented_forms`.
+Seven more unit tests cover rules without a scenario of their own: `a_ticket_never_moves_back` (every state with every target), `a_change_that_writes_nothing_leaves_the_file_and_its_time`, `two_folders_with_one_key_are_refused`, `a_time_bound_has_the_form_that_the_commands_write`, `times_are_utc_calendar_dates`, `a_heading_inside_fenced_code_is_text` (the fence rule, line by line, and the count of comments) and `a_plain_number_has_one_of_the_documented_forms`.
+
+No test covers these sentences of this document: a volume without hard links (`create` and `move` were run by hand on an exFAT volume), a stop of the process by a signal or by a power loss (the tests stop the function at each step), a refusal to force a file to the disk, the length of the wait for the lock, a lock file that changes between the check and the open, and an access control list.
