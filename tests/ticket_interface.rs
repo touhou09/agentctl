@@ -740,6 +740,19 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
             "line 4",
         ),
         (seeded(2, "backlog", "[\"open"), "line 5"),
+        // A line that is no field and no item: a comment, and a field without a name.
+        (
+            seeded(2, "backlog", "[]").replace("title:", "# note\ntitle:"),
+            "line 3",
+        ),
+        (
+            seeded(2, "backlog", "[]").replace("title:", ":: x\ntitle:"),
+            "line 3",
+        ),
+        (
+            seeded(2, "backlog", "[]").replace("title:", ": x\ntitle:"),
+            "line 3",
+        ),
         // A number is not the name of a field of an object.
         (seeded(2, "backlog", "{1e400: 1}"), "line 5"),
         // An indented `---` line does not end the frontmatter, so no field after it is lost.
