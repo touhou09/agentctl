@@ -93,10 +93,13 @@ fn configuration() -> Outcome<TicketConfig> {
     let Ok(text) = fs::read_to_string(path) else {
         return missing();
     };
+    // A struct also takes a JSON list as its fields in their order. The file must name them.
+    let named = serde_json::from_str::<Value>(&text)
+        .is_ok_and(|config| config.is_object() && config["tickets"].is_object());
     match serde_json::from_str::<Config>(&text) {
         Ok(Config {
             tickets: Some(tickets),
-        }) if tickets.root.is_absolute() && tickets.root.is_dir() => Ok(tickets),
+        }) if named && tickets.root.is_absolute() && tickets.root.is_dir() => Ok(tickets),
         _ => missing(),
     }
 }
@@ -106,18 +109,15 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
     let Some((verb, rest)) = args.split_first() else {
         return usage();
     };
-    if !["projects", "list", "get", "children"].contains(verb) {
-        return usage();
-    }
-    let store = Store {
-        root: configuration()?.root,
-    };
+    // Each command checks its arguments before it reads the configuration and the folder, so an
+    // argument outside its form gets one answer, with each configuration and each folder.
+    let store = || configuration().map(|tickets| Store { root: tickets.root });
 
     let lines: Outcome<Vec<Value>> = match *verb {
         "projects" => {
             Args::parse(rest, &[], &[], &[])?.positional(0)?;
             Ok(vec![
-                json!({"type": "ticket_projects", "projects": store.projects()?}),
+                json!({"type": "ticket_projects", "projects": store()?.projects()?}),
             ])
         }
         "list" => {
@@ -126,7 +126,7 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 return usage();
             };
             let states = args.all("--state");
-            if states.iter().any(|state| !STATES.contains(state)) {
+            if !is_name(project) || states.iter().any(|state| !STATES.contains(state)) {
                 return usage();
             }
             let labels = args.all("--label");
@@ -135,6 +135,8 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 Some(time) if is_time(time) => time,
                 Some(_) => return usage(),
             };
+            let limit = args.limit()?;
+            let store = store()?;
             let tickets = store.tickets(&store.projects()?, project)?;
             let mut counts = Map::new();
             for ticket in &tickets {
@@ -151,7 +153,7 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 })
                 .filter(|ticket| ticket.created_at.as_str() >= since)
                 .collect();
-            let mut list = listing(&matched, args.limit()?);
+            let mut list = listing(&matched, limit);
             list.insert("project".into(), json!(project));
             list.insert("states".into(), Value::Object(counts));
             Ok(vec![Value::Object(list)])
@@ -164,6 +166,8 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
             if ticket_key(parent).is_none() {
                 return usage();
             }
+            let limit = args.limit()?;
+            let store = store()?;
             let mut tickets = Vec::new();
             let projects = store.projects()?;
             for project in &projects {
@@ -174,17 +178,19 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 .iter()
                 .filter(|ticket| ticket.parent.as_deref() == Some(parent))
                 .collect();
-            let mut list = listing(&matched, args.limit()?);
+            let mut list = listing(&matched, limit);
             list.insert("parent".into(), json!(parent));
             Ok(vec![Value::Object(list)])
         }
         "get" => {
             let args = Args::parse(rest, &[], &[], &["--meta", "--comments"])?;
-            if args.positional.is_empty() {
+            let ids = &args.positional;
+            if ids.is_empty() || ids.iter().any(|id| ticket_key(id).is_none()) {
                 return usage();
             }
+            let store = store()?;
             let (mut lines, mut size) = (Vec::new(), 0);
-            for id in &args.positional {
+            for id in ids {
                 let path = store.path(id)?;
                 let ticket = store.read(&path)?;
                 let (description, thread) = split_body(&ticket.body);
@@ -244,7 +250,8 @@ struct Args<'a> {
 }
 
 impl<'a> Args<'a> {
-    /// `once` and `repeated` flags take one value. A `switch` takes none. Everything else is refused.
+    /// `once` and `repeated` flags take one value, which does not start with `--`. A `switch`
+    /// takes none. Everything else is refused.
     fn parse(
         rest: &[&'a str],
         once: &[&str],
@@ -263,7 +270,8 @@ impl<'a> Args<'a> {
             } else if switches.contains(&arg) && !args.switches.contains(&arg) {
                 args.switches.push(arg);
             } else if repeated.contains(&arg) || (once.contains(&arg) && args.one(arg).is_none()) {
-                let Some(&value) = rest.next() else {
+                // A flag is never the value of another flag.
+                let Some(&value) = rest.next().filter(|value| !value.starts_with("--")) else {
                     return usage();
                 };
                 args.flags.push((arg, value));
@@ -299,10 +307,14 @@ impl<'a> Args<'a> {
     }
 
     fn limit(&self) -> Outcome<usize> {
-        match self.one("--limit").map(str::parse::<usize>) {
-            None => Ok(DEFAULT_LIMIT),
-            Some(Ok(limit)) if (1..=MAX_LIMIT).contains(&limit) => Ok(limit),
-            Some(_) => usage(),
+        // A limit is digits without a sign and without a zero at the start.
+        let Some(text) = self.one("--limit") else {
+            return Ok(DEFAULT_LIMIT);
+        };
+        let digits = !text.starts_with('0') && text.bytes().all(|byte| byte.is_ascii_digit());
+        match text.parse() {
+            Ok(limit) if digits && (1..=MAX_LIMIT).contains(&limit) => Ok(limit),
+            _ => usage(),
         }
     }
 }
@@ -734,10 +746,8 @@ impl Store {
     }
 
     /// Every ticket of one project, oldest first. One unreadable file stops the command.
+    /// `project` must be one of `projects`, so it cannot hold a path.
     fn tickets(&self, projects: &[String], project: &str) -> Outcome<Vec<Summary>> {
-        if !is_name(project) {
-            return usage();
-        }
         if !projects.iter().any(|folder| folder == project) {
             return fail("not_found", "No such project folder.");
         }
@@ -760,9 +770,11 @@ impl Store {
                 number,
                 state: ticket.state(),
                 title: ticket.text("title"),
+                // One value in the place of a list is one label.
                 labels: match ticket.value("labels") {
                     Some(Value::Array(labels)) => labels.clone(),
-                    _ => Vec::new(),
+                    Some(Value::Null) | None => Vec::new(),
+                    Some(label) => vec![label.clone()],
                 },
                 parent: parent.and_then(Value::as_str).map(|parent| {
                     let link = parent
@@ -790,6 +802,13 @@ mod tests {
         assert_eq!(key_folder(&folders, "NONE").unwrap(), None);
         // An ID names its key in capitals.
         assert_eq!(key_folder(&folders, "other").unwrap(), None);
+        // A list of such a project stops before it reads the folder, also on a volume that
+        // cannot hold the two folders.
+        let store = Store {
+            root: PathBuf::from("/nonexistent"),
+        };
+        let refused = store.tickets(&folders, "abc").err();
+        assert_eq!(refused.map(|error| error.code), Some("conflict"));
     }
 
     #[test]
@@ -870,6 +889,18 @@ mod tests {
                 None,
             ),
             ("```\n## Comments\nT", "```\n## Comments\nT", None),
+            // A line with a list marker does not end a fence.
+            (
+                "```\n- ```\n## Comments\nT",
+                "```\n- ```\n## Comments\nT",
+                None,
+            ),
+            // A fence on a later line of a list item does not end with the item.
+            (
+                "- step\n  ```\n  code\n## Comments\nT",
+                "- step\n  ```\n  code\n## Comments\nT",
+                None,
+            ),
             // These lines do not start a fence.
             ("``` a`b\n## Comments\nT", "``` a`b", Some("T")),
             ("    ```\n## Comments\nT", "```", Some("T")),
@@ -948,10 +979,50 @@ mod tests {
             assert_eq!(scalar(text), Some(number), "{text}");
         }
         for text in [
-            "1.", ".5", "1.2.3", "-", "1e", "1e+", "+1", "1_000", "0x10", "inf", "nan", "1 000",
-            "1e400", "１２",
+            "1.",
+            ".5",
+            "1.2.3",
+            "-",
+            "1e",
+            "1e+",
+            "+1",
+            "1_000",
+            "0x10",
+            "inf",
+            "nan",
+            "1 000",
+            "1e400",
+            "１２",
+            "18446744073709551616",
+            // A single quote at the start only makes no quoted text.
+            "'Draft",
+            "'",
+            // A mark of a text of more than one line is a word when no such text follows.
+            "|",
+            ">",
         ] {
             assert_eq!(scalar(text), Some(json!(text)), "{text}");
         }
+        assert_eq!(scalar("'It''s'"), Some(json!("It's")));
+        // The text between the quotes is not checked.
+        assert_eq!(scalar("'x'y'"), Some(json!("x'y")));
+        for (text, value) in [
+            ("", Value::Null),
+            ("null", Value::Null),
+            ("~", Value::Null),
+            ("true", json!(true)),
+            ("false", json!(false)),
+            ("{\"a\": 1}", json!({"a": 1})),
+        ] {
+            assert_eq!(scalar(text), Some(value), "{text}");
+        }
+        // A value in JSON form follows JSON. A whole number of more than 64 bits is a decimal
+        // number there, and a number that is too large is no value.
+        assert_eq!(
+            scalar("[18446744073709551616]"),
+            Some(json!([18_446_744_073_709_551_616.0]))
+        );
+        assert_eq!(scalar("[1e400]"), None);
+        assert_eq!(scalar("\"open"), None);
     }
 }

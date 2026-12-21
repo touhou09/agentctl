@@ -13,7 +13,7 @@ target/debug/agentctl fixture preview-request demo-project DEMO-1 sample-request
 target/debug/agentctl mcp --stdio --fixture < examples/mcp-session.jsonl
 ```
 
-These three commands use synthetic data. The preview is stateless. The optional MCP server exposes two read-only tools over local stdio and ends when its input closes. It has no runtime, ticket, filesystem, model, or GitHub integration. The CLI and the MCP server share one typed router and one grant check, and both refuse anything that is not listed.
+These three commands use synthetic data. The preview is stateless. The optional MCP server exposes two read-only tools over local stdio and ends when its input closes. It has no runtime, ticket, filesystem, model, or GitHub integration. The fixture commands and the MCP server share one typed router and one grant check, and both refuse anything that is not listed.
 
 ## Read local tickets
 
@@ -27,7 +27,7 @@ target/debug/agentctl ticket get DEMO-1 --comments
 target/debug/agentctl ticket children DEMO-1
 ```
 
-A result is JSON, one line for each ticket of a `get` and one line for each other command. A list has a limit on its rows, and a `get` has a limit on its texts. The whole result has a limit of 1 MiB. A link in the folder is not a project and not a ticket. The MCP server does not expose these commands. See [ticket commands](docs/tickets.md).
+A result is JSON, one line for each ticket of a `get` and one line for each other command. A list has a limit on its rows, and a `get` has a limit on its texts. The whole result has a limit of 1 MiB. A symbolic link in the folder is not a project and not a ticket. The commands have no grant: the configuration file and the access of the OS user are their boundary. The MCP server does not expose them. See [ticket commands](docs/tickets.md).
 
 ## Documentation
 

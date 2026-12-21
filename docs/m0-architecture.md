@@ -33,6 +33,8 @@ flowchart LR
     HTTPS[HTTPS adapter, design only] -.-> Router
     Router <-->|Grant check| Policy[Policy Engine]
     Router --> Query[Status and preview]
+    CLI -->|No grant| Tickets[Ticket read commands]
+    Tickets --> Folder[(Markdown ticket folder, read only)]
     Router -.->|Native commands only| Engine[Workflow Engine]
     Engine -.-> Store[(SQLite)]
     Store -.-> Effects[Effect executor]
@@ -49,7 +51,7 @@ Solid lines exist in M0. Dotted lines are planned or design only.
 | --- | --- |
 | Entry points (`main.rs`, `mcp.rs`) | Decode a bounded request. Choose the `Grant` before reading any request content. Return typed JSON. |
 | Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`. Check the grant, then call one handler. Handlers for status and preview have no write access. |
-| Ticket commands (`ticket.rs`) | Read the Markdown ticket folder for a local operator. The configuration file of the owner names the folder. The module opens no file for a write. No other entry point reaches this module. |
+| Ticket commands (`ticket.rs`) | Read the Markdown ticket folder for a local operator. The configuration file of the owner names the folder. The module opens no file for a write. `main.rs` calls it directly, without the router and without a grant, and no other entry point reaches it. |
 | Policy Engine (`policy.rs`) | Answer whether a grant permits an operation and covers a project. Refuse everything that is not listed. |
 | Workflow Engine (planned) | A pure function: `decide(&Workflow, &Fact) -> Decision`. A `Decision` holds the next workflow value and a list of typed effect intents. It performs no IO. |
 | Store (planned) | Commit a fact, the next workflow value and its effect intents in one transaction. |
@@ -61,7 +63,7 @@ There is no daemon, hook, scheduler or required telemetry. The planned `agentctl
 
 ### Policy contract
 
-M0 implements `Grant { project, operations }`. Both entry points use the same fixture grant.
+M0 implements `Grant { project, operations }`. Both entry points use the same fixture grant for the fixture operations. The local ticket commands do not go through the router and have no grant. Their boundary is the configuration file of the owner and the access of the OS user: see [ticket commands](tickets.md#scope).
 
 - The entry point chooses the grant. Request arguments, client names, `_meta` and claimed roles cannot change it.
 - Tool discovery and enforcement read the same grant, so a tool that is not granted is neither listed nor callable.
