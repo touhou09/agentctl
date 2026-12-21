@@ -1032,6 +1032,13 @@ mod tests {
                 "- ~~~\n  code\n~~~\n## Comments\nT",
                 None,
             ),
+            // The end line of fenced code on the line of a list marker has at most three spaces
+            // more than the text of the item: five spaces end it, and the next marks start anew.
+            (
+                "- ```\n  code\n     ```\n  ```\n## Comments\nT",
+                "- ```\n  code\n     ```\n  ```\n## Comments\nT",
+                None,
+            ),
             // `+` is a list marker, and `)` ends the number of one.
             (
                 "+ ```\n  ## Comments\n  ```\n## Comments\nT",

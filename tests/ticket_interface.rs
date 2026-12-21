@@ -807,6 +807,9 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
     // A filter compares a label as text, so it does not select a label that is a number.
     assert_eq!(store.ok(&["list", "demo", "--label", "v2"])["matched"], 1);
     assert_eq!(store.ok(&["list", "demo", "--label", "1.1"])["matched"], 0);
+    // So is a number alone in the place of the list.
+    store.seed("demo", "DEMO-2", &seeded(2, "backlog", "2026"));
+    assert_eq!(store.ok(&["list", "demo", "--label", "2026"])["matched"], 0);
     // A number that the commands keep as text is text for a filter too.
     let large = seeded(2, "backlog", "[18446744073709551617, 7]");
     store.seed("demo", "DEMO-2", &large);
