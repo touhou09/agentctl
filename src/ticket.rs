@@ -1,0 +1,957 @@
+//! Local ticket commands on a folder of Markdown files, one file per ticket.
+//!
+//! Layout: `<root>/<project>/<KEY>-<n>.md`. KEY is the folder name in capitals. The frontmatter
+//! holds the fields. The body is the description and an optional `## Comments` section.
+//! The owner's configuration file names the root. A request cannot change it. The commands of
+//! this module only read the folder.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+const STATES: [&str; 7] = [
+    "triage",
+    "backlog",
+    "todo",
+    "started",
+    "review",
+    "completed",
+    "canceled",
+];
+const COMMENTS: &str = "## Comments";
+const DEFAULT_LIMIT: usize = 50;
+const MAX_LIMIT: usize = 500;
+/// The most that one result gives of a description or of a thread.
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_TITLE_CHARS: usize = 200;
+/// The most that one read prints. One ticket with both of its texts at their limits is smaller.
+const MAX_RESULT_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Serialize)]
+pub(crate) struct TicketError {
+    code: &'static str,
+    message: String,
+}
+
+type Outcome<T> = Result<T, TicketError>;
+
+fn fail<T>(code: &'static str, message: impl Into<String>) -> Outcome<T> {
+    Err(TicketError {
+        code,
+        message: message.into(),
+    })
+}
+
+/// The message never repeats an argument, so a refused value does not reach a log or a model.
+fn usage<T>() -> Outcome<T> {
+    fail("invalid_usage", "Use agentctl --help for ticket commands.")
+}
+
+fn too_large<T>() -> Outcome<T> {
+    fail(
+        "too_large",
+        "The result is larger than 1 MiB. Ask for fewer tickets, or for less of each ticket.",
+    )
+}
+
+fn io_error(error: io::Error) -> TicketError {
+    TicketError {
+        code: "io_error",
+        message: format!("The ticket folder is not accessible: {}.", error.kind()),
+    }
+}
+
+#[derive(Deserialize)]
+struct Config {
+    tickets: Option<TicketConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TicketConfig {
+    root: PathBuf,
+}
+
+fn configuration() -> Outcome<TicketConfig> {
+    let missing = || {
+        fail(
+            "not_configured",
+            "Set tickets.root to an existing absolute folder in the file that AGENTCTL_CONFIG names, \
+             or in $HOME/.config/agentctl/config.json.",
+        )
+    };
+    let path = match (
+        std::env::var_os("AGENTCTL_CONFIG"),
+        std::env::var_os("HOME"),
+    ) {
+        (Some(path), _) => PathBuf::from(path),
+        (None, Some(home)) => Path::new(&home).join(".config/agentctl/config.json"),
+        (None, None) => return missing(),
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return missing();
+    };
+    match serde_json::from_str::<Config>(&text) {
+        Ok(Config {
+            tickets: Some(tickets),
+        }) if tickets.root.is_absolute() && tickets.root.is_dir() => Ok(tickets),
+        _ => missing(),
+    }
+}
+
+/// Runs one `agentctl ticket` command and returns the JSON lines to print.
+pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
+    let Some((verb, rest)) = args.split_first() else {
+        return usage();
+    };
+    if !["projects", "list", "get", "children"].contains(verb) {
+        return usage();
+    }
+    let store = Store {
+        root: configuration()?.root,
+    };
+
+    let lines: Outcome<Vec<Value>> = match *verb {
+        "projects" => {
+            Args::parse(rest, &[], &[], &[])?.positional(0)?;
+            Ok(vec![
+                json!({"type": "ticket_projects", "projects": store.projects()?}),
+            ])
+        }
+        "list" => {
+            let args = Args::parse(rest, &["--since", "--limit"], &["--state", "--label"], &[])?;
+            let [project] = args.positional(1)?[..] else {
+                return usage();
+            };
+            let states = args.all("--state");
+            if states.iter().any(|state| !STATES.contains(state)) {
+                return usage();
+            }
+            let labels = args.all("--label");
+            let since = match args.one("--since") {
+                None => "",
+                Some(time) if is_time(time) => time,
+                Some(_) => return usage(),
+            };
+            let tickets = store.tickets(&store.projects()?, project)?;
+            let mut counts = Map::new();
+            for ticket in &tickets {
+                let count = counts.entry(ticket.state.clone()).or_insert(json!(0));
+                *count = json!(count.as_u64().unwrap_or(0) + 1);
+            }
+            let matched: Vec<&Summary> = tickets
+                .iter()
+                .filter(|ticket| states.is_empty() || states.contains(&ticket.state.as_str()))
+                .filter(|ticket| {
+                    labels
+                        .iter()
+                        .all(|label| ticket.labels.contains(&json!(label)))
+                })
+                .filter(|ticket| ticket.created_at.as_str() >= since)
+                .collect();
+            let mut list = listing(&matched, args.limit()?);
+            list.insert("project".into(), json!(project));
+            list.insert("states".into(), Value::Object(counts));
+            Ok(vec![Value::Object(list)])
+        }
+        "children" => {
+            let args = Args::parse(rest, &["--limit"], &[], &[])?;
+            let [parent] = args.positional(1)?[..] else {
+                return usage();
+            };
+            if ticket_key(parent).is_none() {
+                return usage();
+            }
+            let mut tickets = Vec::new();
+            let projects = store.projects()?;
+            for project in &projects {
+                tickets.extend(store.tickets(&projects, project)?);
+            }
+            tickets.sort_by(|a, b| a.order().cmp(&b.order()));
+            let matched: Vec<&Summary> = tickets
+                .iter()
+                .filter(|ticket| ticket.parent.as_deref() == Some(parent))
+                .collect();
+            let mut list = listing(&matched, args.limit()?);
+            list.insert("parent".into(), json!(parent));
+            Ok(vec![Value::Object(list)])
+        }
+        "get" => {
+            let args = Args::parse(rest, &[], &[], &["--meta", "--comments"])?;
+            if args.positional.is_empty() {
+                return usage();
+            }
+            let (mut lines, mut size) = (Vec::new(), 0);
+            for id in &args.positional {
+                let path = store.path(id)?;
+                let ticket = store.read(&path)?;
+                let (description, thread) = split_body(&ticket.body);
+                let mut output = Map::new();
+                output.insert("type".into(), json!("ticket"));
+                output.insert("id".into(), json!(id));
+                output.insert("meta".into(), ticket.meta());
+                output.insert("comments".into(), json!(comment_count(thread)));
+                let mut cut = Vec::new();
+                let mut part = |name: &'static str, text: &str, end: bool| {
+                    let text = unpadded(text);
+                    let kept = bounded(text, end);
+                    if kept.len() < text.len() {
+                        cut.push(name);
+                    }
+                    json!(kept)
+                };
+                if !args.has("--meta") {
+                    output.insert(
+                        "description".into(),
+                        part("description", description, false),
+                    );
+                }
+                if args.has("--comments") {
+                    let thread = thread.map_or(Value::Null, |thread| part("thread", thread, true));
+                    output.insert("thread".into(), thread);
+                }
+                if !cut.is_empty() {
+                    output.insert("cut".into(), json!(cut));
+                    output.insert("file".into(), json!(path));
+                }
+                // The command stops at the first ticket that does not fit, so it never holds
+                // much more than it can print.
+                let line = Value::Object(output);
+                size += line.to_string().len() + 1;
+                if size > MAX_RESULT_BYTES {
+                    return too_large();
+                }
+                lines.push(line);
+            }
+            Ok(lines)
+        }
+        _ => usage(),
+    };
+    let lines = lines?;
+    let size: usize = lines.iter().map(|line| line.to_string().len() + 1).sum();
+    if size > MAX_RESULT_BYTES {
+        return too_large();
+    }
+    Ok(lines)
+}
+
+struct Args<'a> {
+    positional: Vec<&'a str>,
+    flags: Vec<(&'a str, &'a str)>,
+    switches: Vec<&'a str>,
+}
+
+impl<'a> Args<'a> {
+    /// `once` and `repeated` flags take one value. A `switch` takes none. Everything else is refused.
+    fn parse(
+        rest: &[&'a str],
+        once: &[&str],
+        repeated: &[&str],
+        switches: &[&str],
+    ) -> Outcome<Self> {
+        let mut args = Self {
+            positional: Vec::new(),
+            flags: Vec::new(),
+            switches: Vec::new(),
+        };
+        let mut rest = rest.iter();
+        while let Some(&arg) = rest.next() {
+            if !arg.starts_with("--") {
+                args.positional.push(arg);
+            } else if switches.contains(&arg) && !args.switches.contains(&arg) {
+                args.switches.push(arg);
+            } else if repeated.contains(&arg) || (once.contains(&arg) && args.one(arg).is_none()) {
+                let Some(&value) = rest.next() else {
+                    return usage();
+                };
+                args.flags.push((arg, value));
+            } else {
+                return usage();
+            }
+        }
+        Ok(args)
+    }
+
+    fn positional(&self, count: usize) -> Outcome<&[&'a str]> {
+        if self.positional.len() == count {
+            Ok(&self.positional)
+        } else {
+            usage()
+        }
+    }
+
+    fn one(&self, flag: &str) -> Option<&'a str> {
+        self.all(flag).first().copied()
+    }
+
+    fn all(&self, flag: &str) -> Vec<&'a str> {
+        self.flags
+            .iter()
+            .filter(|(name, _)| *name == flag)
+            .map(|(_, value)| *value)
+            .collect()
+    }
+
+    fn has(&self, switch: &str) -> bool {
+        self.switches.contains(&switch)
+    }
+
+    fn limit(&self) -> Outcome<usize> {
+        match self.one("--limit").map(str::parse::<usize>) {
+            None => Ok(DEFAULT_LIMIT),
+            Some(Ok(limit)) if (1..=MAX_LIMIT).contains(&limit) => Ok(limit),
+            Some(_) => usage(),
+        }
+    }
+}
+
+/// A project folder name: letters, digits, `-` and `_`. It cannot hold a path.
+fn is_name(name: &str) -> bool {
+    name.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// `ABC-12` gives the key `ABC` and the number 12.
+fn ticket_key(id: &str) -> Option<(&str, u64)> {
+    let (key, number) = id.rsplit_once('-')?;
+    let digits = !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit());
+    (is_name(key) && digits)
+        .then(|| number.parse().ok())
+        .flatten()
+        .map(|number| (key, number))
+}
+
+/// The one folder whose name in capitals is `key`. Two such folders would share ticket IDs.
+fn key_folder<'a>(folders: &'a [String], key: &str) -> Outcome<Option<&'a str>> {
+    let mut found = folders
+        .iter()
+        .filter(|folder| folder.to_ascii_uppercase() == key);
+    match (found.next(), found.next()) {
+        (folder, None) => Ok(folder.map(String::as_str)),
+        _ => fail(
+            "conflict",
+            "Two project folders share one key. Rename one of them.",
+        ),
+    }
+}
+
+/// A UTC time in the form of the folder format, `2026-01-31T00:00:00Z`, or its date alone.
+/// Text in this form has the order of the times.
+fn is_time(text: &str) -> bool {
+    const SHAPE: &[u8] = b"dddd-dd-ddTdd:dd:ddZ";
+    let bytes = text.as_bytes();
+    let shaped = [10, SHAPE.len()].contains(&bytes.len())
+        && bytes.iter().zip(SHAPE).all(|(byte, shape)| match shape {
+            b'd' => byte.is_ascii_digit(),
+            _ => byte == shape,
+        });
+    if !shaped {
+        return false;
+    }
+    let part = |at: usize, len: usize| text[at..at + len].parse().unwrap_or(u16::MAX);
+    let (year, month, day) = (part(0, 4), part(5, 2), part(8, 2));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 => 28 + u16::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=12).contains(&month)
+        && (1..=days).contains(&day)
+        && (bytes.len() == 10 || (part(11, 2) < 24 && part(14, 2) < 60 && part(17, 2) < 60))
+}
+
+/// At most `MAX_TEXT_BYTES` of a text: its start, or its end, where a thread has its newest comment.
+fn bounded(text: &str, end: bool) -> &str {
+    if text.len() <= MAX_TEXT_BYTES {
+        return text;
+    }
+    let mut at = if end {
+        text.len() - MAX_TEXT_BYTES
+    } else {
+        MAX_TEXT_BYTES
+    };
+    while !text.is_char_boundary(at) {
+        at = if end { at + 1 } else { at - 1 };
+    }
+    if end { &text[at..] } else { &text[..at] }
+}
+
+/// The scalars that the writers of the folder and Obsidian write: JSON in double quotes, single
+/// quotes and plain words.
+fn scalar(text: &str) -> Option<Value> {
+    let text = text.trim();
+    if text.starts_with(['"', '[', '{']) {
+        return serde_json::from_str(text).ok();
+    }
+    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        return Some(json!(text[1..text.len() - 1].replace("''", "'")));
+    }
+    Some(match text {
+        "" | "null" | "~" => Value::Null,
+        "true" => json!(true),
+        "false" => json!(false),
+        _ => number(text).unwrap_or_else(|| json!(text)),
+    })
+}
+
+/// A plain number: an optional `-` and digits, then for a decimal number a fraction, an exponent
+/// or both. `01.5` and `1e2` are numbers, and `1.`, `.5` and `+1` are text. The Python adapter of
+/// the catalog reads these forms as numbers too.
+fn number(text: &str) -> Option<Value> {
+    if !number_form(text) {
+        return None;
+    }
+    if !text.contains(['.', 'e', 'E']) {
+        // ponytail: a whole number outside the range of i64 and u64 stays text.
+        let whole = text.parse::<i64>().map(Value::from);
+        return whole.or_else(|_| text.parse::<u64>().map(Value::from)).ok();
+    }
+    // A value that is too large for a JSON number stays text.
+    serde_json::Number::from_f64(text.parse().ok()?).map(Value::Number)
+}
+
+fn number_form(text: &str) -> bool {
+    fn digits(text: &str) -> Option<&str> {
+        let end = text.bytes().take_while(u8::is_ascii_digit).count();
+        (end > 0).then(|| &text[end..])
+    }
+    let rest = || {
+        let rest = digits(text.strip_prefix('-').unwrap_or(text))?;
+        let rest = match rest.strip_prefix('.') {
+            Some(fraction) => digits(fraction)?,
+            None => rest,
+        };
+        match rest.strip_prefix(['e', 'E']) {
+            Some(exponent) => digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent)),
+            None => Some(rest),
+        }
+    };
+    rest() == Some("")
+}
+
+/// A text without the blank lines around it. The indent of its first line stays: with four
+/// spaces the line is code, and without them it can start fenced code.
+fn unpadded(text: &str) -> &str {
+    let text = text.trim_end();
+    let first = text.len() - text.trim_start().len();
+    &text[text[..first].rfind('\n').map_or(0, |end| end + 1)..]
+}
+
+/// The parts of a line that can start or end fenced code: the number of spaces before it, the
+/// length of a list marker before it, the run of at least three `` ` `` or `~`, and the rest.
+fn fence_mark(line: &str) -> Option<(usize, usize, &str, &str)> {
+    let unindented = line.trim_start_matches(' ');
+    let bullet = unindented.strip_prefix(['-', '+', '*']).or_else(|| {
+        let digits = unindented.bytes().take_while(u8::is_ascii_digit).count();
+        let ordered = (1..=9).contains(&digits);
+        ordered.then(|| unindented[digits..].strip_prefix(['.', ')']))?
+    });
+    // A list marker has at least one space after it.
+    let content = bullet
+        .and_then(|after| Some(after.trim_start_matches(' ')).filter(|run| run.len() < after.len()))
+        .unwrap_or(unindented);
+    let kind = content.chars().next().filter(|kind| "`~".contains(*kind))?;
+    let rest = content.trim_start_matches(kind);
+    let run = &content[..content.len() - rest.len()];
+    let (spaces, item) = (
+        line.len() - unindented.len(),
+        unindented.len() - content.len(),
+    );
+    (run.len() >= 3).then_some((spaces, item, run, rest))
+}
+
+/// The lines of `text` that `wanted` accepts and that are outside fenced code, with their offsets.
+///
+/// Fenced code starts with a `fence_mark` line that has at most three spaces before it. It ends
+/// with a line of at least as many marks of the same kind and nothing after them, or with the list
+/// item that holds it. Only a fence line or a wanted line with less indent ends a list item.
+/// This is the rule of the Python adapter of the catalog, so both tools find the same heading.
+fn unfenced(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<(usize, &str)> {
+    let (mut fence, mut indent, mut start) = ("", 0, 0);
+    let mut found = Vec::new();
+    for line in text.split('\n') {
+        let at = start;
+        start += line.len() + 1;
+        let mark = fence_mark(line);
+        if mark.is_none() && !wanted(line) {
+            continue;
+        }
+        let (spaces, item, run, rest) = mark.unwrap_or_default();
+        if spaces < indent {
+            (fence, indent) = ("", 0);
+        }
+        if run.is_empty() {
+            if fence.is_empty() {
+                found.push((at, line));
+            }
+        } else if !fence.is_empty() {
+            // The adapter also takes the four separator characters before a space as white space.
+            let blank =
+                |after: char| after.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&after);
+            if item == 0
+                && spaces <= indent + 3
+                && run.starts_with(fence)
+                && rest.chars().all(blank)
+            {
+                (fence, indent) = ("", 0);
+            }
+        } else if spaces <= 3 && (run.starts_with('~') || !rest.contains('`')) {
+            (fence, indent) = (run, if item > 0 { spaces + item } else { 0 });
+        }
+    }
+    found
+}
+
+/// The description, and the text under the `## Comments` heading if the heading exists.
+/// The first line outside fenced code that holds only the heading starts the section.
+/// The parts keep their white space: the indent of a line decides whether it starts fenced code.
+fn split_body(body: &str) -> (&str, Option<&str>) {
+    let heading = |line: &str| line.trim_end_matches([' ', '\t']) == COMMENTS;
+    match unfenced(body, heading).first() {
+        Some(&(at, line)) => (&body[..at], Some(&body[at + line.len()..])),
+        None => (body, None),
+    }
+}
+
+/// The comments of a thread: each has a time with seconds as its heading, outside fenced code.
+/// Another heading is text, also a date alone.
+fn comment_count(thread: Option<&str>) -> usize {
+    let comment = |line: &str| {
+        let time = line.strip_prefix("### ").map(str::trim_end);
+        time.is_some_and(|time| time.len() > 10 && is_time(time))
+    };
+    thread.map_or(0, |thread| unfenced(thread, comment).len())
+}
+
+struct Field {
+    key: String,
+    value: Value,
+}
+
+/// One ticket file: the fields of its frontmatter in the order of the file, and its body.
+struct Ticket {
+    fields: Vec<Field>,
+    body: String,
+}
+
+impl Ticket {
+    /// The error text names the fault and, for a field, the line.
+    fn parse(text: &str) -> Result<Self, String> {
+        let no_frontmatter = "has no frontmatter between two --- lines";
+        let mut lines = text.split('\n');
+        let open = lines.next().unwrap_or_default();
+        if open.trim() != "---" {
+            return Err(no_frontmatter.into());
+        }
+        let mut fields: Vec<Field> = Vec::new();
+        let mut closed = false;
+        for (index, line) in lines.by_ref().enumerate() {
+            let unreadable = || format!("has an unreadable frontmatter line {}", index + 2);
+            if line.trim() == "---" {
+                closed = true;
+                break;
+            }
+            let item = line.trim_start().strip_prefix("- ");
+            let key_end = line.find(':').filter(|colon| {
+                !line.starts_with(|first: char| first.is_whitespace() || "#-:".contains(first))
+                    && line[colon + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace)
+            });
+            let list = fields
+                .last_mut()
+                .filter(|field| matches!(field.value, Value::Null | Value::Array(_)));
+            if let (Some(item), Some(field)) = (item, list) {
+                let item = scalar(item).ok_or_else(unreadable)?;
+                match &mut field.value {
+                    Value::Array(items) => items.push(item),
+                    value => *value = json!([item]),
+                }
+            } else if let Some(colon) = key_end {
+                fields.push(Field {
+                    key: line[..colon].to_owned(),
+                    value: scalar(&line[colon + 1..]).ok_or_else(unreadable)?,
+                });
+            } else if !line.trim().is_empty() {
+                return Err(unreadable());
+            }
+        }
+        if !closed {
+            return Err(no_frontmatter.into());
+        }
+        let ticket = Self {
+            fields,
+            body: lines.collect::<Vec<_>>().join("\n"),
+        };
+        if !STATES.contains(&ticket.state().as_str()) {
+            return Err(format!(
+                "has a state that is not one of {}",
+                STATES.join(", ")
+            ));
+        }
+        Ok(ticket)
+    }
+
+    /// A later field with the same key wins.
+    fn value(&self, key: &str) -> Option<&Value> {
+        self.fields
+            .iter()
+            .rfind(|field| field.key == key)
+            .map(|field| &field.value)
+    }
+
+    fn text(&self, key: &str) -> String {
+        match self.value(key) {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        }
+    }
+
+    fn state(&self) -> String {
+        self.text("state")
+    }
+
+    fn meta(&self) -> Value {
+        Value::Object(
+            self.fields
+                .iter()
+                .map(|field| (field.key.clone(), field.value.clone()))
+                .collect(),
+        )
+    }
+}
+
+struct Summary {
+    id: String,
+    number: u64,
+    state: String,
+    title: String,
+    labels: Vec<Value>,
+    parent: Option<String>,
+    created_at: String,
+}
+
+impl Summary {
+    fn order(&self) -> (&str, u64, &str) {
+        (&self.created_at, self.number, &self.id)
+    }
+}
+
+/// The rows of the `limit` most recently created tickets, oldest first.
+fn listing(matched: &[&Summary], limit: usize) -> Map<String, Value> {
+    let rows: Vec<Value> = matched[matched.len().saturating_sub(limit)..]
+        .iter()
+        .map(|ticket| {
+            let mut title: String = ticket.title.chars().take(MAX_TITLE_CHARS).collect();
+            if title.len() < ticket.title.len() {
+                title.push('…');
+            }
+            json!([ticket.id, ticket.state, title])
+        })
+        .collect();
+    let mut list = Map::new();
+    list.insert("type".into(), json!("ticket_list"));
+    list.insert("matched".into(), json!(matched.len()));
+    list.insert("columns".into(), json!(["id", "state", "title"]));
+    list.insert("rows".into(), Value::Array(rows));
+    list
+}
+
+struct Store {
+    root: PathBuf,
+}
+
+/// The names in a folder with their kinds. The kind of a link is "link", so a caller that asks for
+/// a folder or a file never follows a link out of the root.
+fn names(folder: &Path) -> Outcome<Vec<(String, fs::FileType)>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(folder).map_err(io_error)? {
+        let entry = entry.map_err(io_error)?;
+        if let Ok(name) = entry.file_name().into_string() {
+            names.push((name, entry.file_type().map_err(io_error)?));
+        }
+    }
+    Ok(names)
+}
+
+/// The number of `name` if it is a ticket file name of the project `key`.
+fn ticket_number(name: &str, key: &str) -> Option<u64> {
+    let (found, number) = ticket_key(name.strip_suffix(".md")?)?;
+    (found == key).then_some(number)
+}
+
+impl Store {
+    fn projects(&self) -> Outcome<Vec<String>> {
+        let mut projects: Vec<String> = names(&self.root)?
+            .into_iter()
+            .filter(|(name, kind)| is_name(name) && kind.is_dir())
+            .map(|(name, _)| name)
+            .collect();
+        projects.sort();
+        Ok(projects)
+    }
+
+    fn path(&self, id: &str) -> Outcome<PathBuf> {
+        let Some((key, _)) = ticket_key(id) else {
+            return usage();
+        };
+        if let Some(folder) = key_folder(&self.projects()?, key)? {
+            let (folder, file) = (self.root.join(folder), format!("{id}.md"));
+            // The folder must hold this name as it is written here. A volume that ignores case
+            // would also open a file with a name in another case, and that file is not a ticket.
+            if names(&folder)?
+                .iter()
+                .any(|(name, kind)| *name == file && kind.is_file())
+            {
+                return Ok(folder.join(file));
+            }
+        }
+        fail("not_found", "No such ticket.")
+    }
+
+    /// One ticket file. Each form of a line end is one line end, as for the other reader of the
+    /// folder: a carriage return alone ends a line too.
+    fn read(&self, path: &Path) -> Outcome<Ticket> {
+        let ticket = fs::read(path)
+            .map_err(|error| format!("cannot be read ({})", error.kind()))
+            .and_then(|bytes| {
+                let text = String::from_utf8(bytes).map_err(|_| "is not UTF-8 text".to_owned())?;
+                Ticket::parse(&text.replace("\r\n", "\n").replace('\r', "\n"))
+            });
+        ticket.or_else(|fault| {
+            fail(
+                "invalid_ticket",
+                format!("{} {fault}. Correct the file.", path.display()),
+            )
+        })
+    }
+
+    /// Every ticket of one project, oldest first. One unreadable file stops the command.
+    fn tickets(&self, projects: &[String], project: &str) -> Outcome<Vec<Summary>> {
+        if !is_name(project) {
+            return usage();
+        }
+        if !projects.iter().any(|folder| folder == project) {
+            return fail("not_found", "No such project folder.");
+        }
+        let key = project.to_ascii_uppercase();
+        key_folder(projects, &key)?;
+        let folder = self.root.join(project);
+        let mut tickets = Vec::new();
+        for (name, kind) in names(&folder)? {
+            let Some(number) = ticket_number(&name, &key).filter(|_| kind.is_file()) else {
+                continue;
+            };
+            let ticket = self.read(&folder.join(&name))?;
+            // A parent is one link. Some writers store it as a list of one link.
+            let parent = match ticket.value("parent") {
+                Some(Value::Array(links)) if links.len() == 1 => links.first(),
+                other => other,
+            };
+            tickets.push(Summary {
+                id: name[..name.len() - ".md".len()].to_owned(),
+                number,
+                state: ticket.state(),
+                title: ticket.text("title"),
+                labels: match ticket.value("labels") {
+                    Some(Value::Array(labels)) => labels.clone(),
+                    _ => Vec::new(),
+                },
+                parent: parent.and_then(Value::as_str).map(|parent| {
+                    let link = parent
+                        .strip_prefix("[[")
+                        .and_then(|link| link.strip_suffix("]]"));
+                    link.unwrap_or(parent).to_owned()
+                }),
+                created_at: ticket.text("created_at"),
+            });
+        }
+        tickets.sort_by(|a, b| a.order().cmp(&b.order()));
+        Ok(tickets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_folders_with_one_key_are_refused() {
+        let folders = ["abc".to_owned(), "ABC".to_owned(), "other".to_owned()];
+        assert_eq!(key_folder(&folders, "ABC").unwrap_err().code, "conflict");
+        assert_eq!(key_folder(&folders, "OTHER").unwrap(), Some("other"));
+        assert_eq!(key_folder(&folders, "NONE").unwrap(), None);
+        // An ID names its key in capitals.
+        assert_eq!(key_folder(&folders, "other").unwrap(), None);
+    }
+
+    #[test]
+    fn a_time_bound_has_the_form_of_the_folder_format() {
+        for time in [
+            "2026-01-31T23:59:59Z",
+            "2026-12-01T00:00:00Z",
+            "2026-01-31",
+            "2026-04-30",
+            "2024-02-29",
+            "2000-02-29T00:00:00Z",
+        ] {
+            assert!(is_time(time), "{time}");
+        }
+        for text in [
+            "",
+            "2026-01-31T23:59:59",
+            "2026-01-31T23:59:59+09:00",
+            "2026-01-31 23:59:59Z",
+            "2026-00-10",
+            "2026-13-10",
+            "2026-01-00",
+            "2026-01-32",
+            "2026-02-29",
+            "2026-02-30",
+            "2100-02-29",
+            "2026-04-31",
+            "2026-06-31T00:00:00Z",
+            "2026-01-31T24:00:00Z",
+            "2026-01-31T00:60:00Z",
+            "2026-01-31T00:00:60Z",
+            "2026-01-31T00:00",
+            "２０２６-01-31",
+        ] {
+            assert!(!is_time(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_heading_inside_fenced_code_is_text() {
+        let time = "### 2026-01-02T00:00:00Z";
+        // Each row: a body, its description, and its thread.
+        for (body, description, thread) in [
+            (
+                "Intro\n```\n## Comments\n```\nMore\n\n## Comments\n\nReal\n",
+                "Intro\n```\n## Comments\n```\nMore",
+                Some("Real"),
+            ),
+            (
+                "~~~\n## Comments\n~~~\n## Comments\nT",
+                "~~~\n## Comments\n~~~",
+                Some("T"),
+            ),
+            // A fence ends with at least as many marks of its kind, and nothing after them.
+            (
+                "````\n```\n## Comments\n````\n## Comments\nT",
+                "````\n```\n## Comments\n````",
+                Some("T"),
+            ),
+            (
+                "```\n``` x\n## Comments\n```\n## Comments\nT",
+                "```\n``` x\n## Comments\n```",
+                Some("T"),
+            ),
+            (
+                "```rust\n## Comments\n```  \n## Comments\nT",
+                "```rust\n## Comments\n```",
+                Some("T"),
+            ),
+            (
+                "```\n## Comments\n```\u{1c}\n## Comments\nT",
+                "```\n## Comments\n```\u{1c}",
+                Some("T"),
+            ),
+            (
+                "```\n## Comments\n~~~\n## Comments\nT",
+                "```\n## Comments\n~~~\n## Comments\nT",
+                None,
+            ),
+            ("```\n## Comments\nT", "```\n## Comments\nT", None),
+            // These lines do not start a fence.
+            ("``` a`b\n## Comments\nT", "``` a`b", Some("T")),
+            ("    ```\n## Comments\nT", "```", Some("T")),
+            ("\t```\n## Comments\nT", "```", Some("T")),
+            ("-```\n## Comments\nT", "-```", Some("T")),
+            (
+                "1234567890. ```\n## Comments\nT",
+                "1234567890. ```",
+                Some("T"),
+            ),
+            (
+                "~~~ a`b\n## Comments\n~~~\n## Comments\nT",
+                "~~~ a`b\n## Comments\n~~~",
+                Some("T"),
+            ),
+            // A fence in a list item ends with the item.
+            ("- ```\n  code\n## Comments\nT", "- ```\n  code", Some("T")),
+            ("* ```\n## Comments\nT", "* ```", Some("T")),
+            (
+                "1. ```\n   ## Comments\n   ```\n## Comments\nT",
+                "1. ```\n   ## Comments\n   ```",
+                Some("T"),
+            ),
+            (
+                "- ```\n  ## Comments\n- ```\n## Comments\nT",
+                "- ```\n  ## Comments\n- ```",
+                Some("T"),
+            ),
+            (
+                "   ```\n## Comments\n      ```\n## Comments\n```\n## Comments\nT",
+                "```\n## Comments\n      ```\n## Comments\n```",
+                Some("T"),
+            ),
+            // Only spaces and tabs can follow the heading. `Store::read` gives every line end as `\n`.
+            ("## Comments \t\nT", "", Some("T")),
+            ("## Comments x\n## Comments\nT", "## Comments x", Some("T")),
+        ] {
+            let (found, rest) = split_body(body);
+            assert_eq!(
+                (found.trim(), rest.map(str::trim)),
+                (description, thread),
+                "{body:?}"
+            );
+        }
+
+        // Only a time with seconds starts a comment.
+        let dated = format!("{time}\n\n### 2026-01-03\n\nText");
+        assert_eq!(comment_count(Some(&dated)), 1);
+        // Four spaces before a mark start no fenced code, also in the first line of a thread.
+        let indented = format!("Body\n## Comments\n\n    ~~~\n\n{time}\nActual");
+        assert_eq!(comment_count(split_body(&indented).1), 1);
+
+        let thread = format!("{time}\n\n```\n{time}\n```\n\n### Note\n\n{time}\n\nLast");
+        assert_eq!(comment_count(Some(&thread)), 2);
+        assert_eq!(comment_count(None), 0);
+    }
+
+    #[test]
+    fn a_plain_number_has_one_of_the_documented_forms() {
+        for (text, number) in [
+            ("7", json!(7)),
+            ("-7", json!(-7)),
+            ("007", json!(7)),
+            ("-0", json!(0)),
+            (
+                "12345678901234567890",
+                json!(12_345_678_901_234_567_890_u64),
+            ),
+            ("1.5", json!(1.5)),
+            ("01.5", json!(1.5)),
+            ("-0.5", json!(-0.5)),
+            ("01e2", json!(100.0)),
+            ("1E-2", json!(0.01)),
+            ("1e-07", json!(1e-7)),
+        ] {
+            assert_eq!(scalar(text), Some(number), "{text}");
+        }
+        for text in [
+            "1.", ".5", "1.2.3", "-", "1e", "1e+", "+1", "1_000", "0x10", "inf", "nan", "1 000",
+            "1e400", "１２",
+        ] {
+            assert_eq!(scalar(text), Some(json!(text)), "{text}");
+        }
+    }
+}

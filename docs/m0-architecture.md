@@ -4,7 +4,9 @@
 
 `agentctl` is one Rust executable that coordinates development work. It does not replace the systems that already own that work. Orca runs agents, the Obsidian Kanban holds tickets, and GitHub holds code, reviews and CI.
 
-M0 ships a fixture CLI, an opt-in local stdio MCP server, the typed Command Router and the first part of the shared policy contract. All data is synthetic. The Workflow Engine, SQLite storage and every adapter to a live system are designs in this document. Their status is marked **planned**.
+M0 ships a fixture CLI, an opt-in local stdio MCP server, the typed Command Router and the first part of the shared policy contract. Their data is synthetic. The Workflow Engine, SQLite storage and every adapter of the engine to a live system are designs in this document. Their status is marked **planned**.
+
+The local [ticket commands](tickets.md) are the first commands that read real data: the Markdown ticket folder of the owner. They are operator commands, and they only read. They are not effects of the Workflow Engine, they store nothing in `agentctl`, and the MCP server does not expose them.
 
 M0.5 adds only design: the verification module, the comparison of a candidate with its base, the scope of a follow-up and the optional [incident extension](incident-extension.md) for a running service. It adds no command, adapter or live capability.
 
@@ -47,6 +49,7 @@ Solid lines exist in M0. Dotted lines are planned or design only.
 | --- | --- |
 | Entry points (`main.rs`, `mcp.rs`) | Decode a bounded request. Choose the `Grant` before reading any request content. Return typed JSON. |
 | Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`. Check the grant, then call one handler. Handlers for status and preview have no write access. |
+| Ticket commands (`ticket.rs`) | Read the Markdown ticket folder for a local operator. The configuration file of the owner names the folder. The module opens no file for a write. No other entry point reaches this module. |
 | Policy Engine (`policy.rs`) | Answer whether a grant permits an operation and covers a project. Refuse everything that is not listed. |
 | Workflow Engine (planned) | A pure function: `decide(&Workflow, &Fact) -> Decision`. A `Decision` holds the next workflow value and a list of typed effect intents. It performs no IO. |
 | Store (planned) | Commit a fact, the next workflow value and its effect intents in one transaction. |
