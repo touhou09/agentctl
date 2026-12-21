@@ -9,6 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::SystemTime;
 
 struct Store {
     root: PathBuf,
@@ -76,18 +77,22 @@ impl Store {
         fs::write(self.path(project, id), text).unwrap();
     }
 
-    /// Every file under the root with its content, so a test can show that nothing changed.
-    fn snapshot(&self) -> Vec<(PathBuf, Vec<u8>)> {
+    /// Every file and folder under the root and next to it, each with its time of change and
+    /// each file with its content, so a test can show that nothing changed. A file that is made
+    /// and removed again changes the time of its folder.
+    fn snapshot(&self) -> Vec<(PathBuf, SystemTime, Vec<u8>)> {
         let mut files = Vec::new();
-        let mut folders = vec![self.root.clone()];
+        let mut folders = vec![self.root.parent().unwrap().to_path_buf()];
         while let Some(folder) = folders.pop() {
             for entry in fs::read_dir(folder).unwrap() {
                 let path = entry.unwrap().path();
+                let changed = fs::metadata(&path).unwrap().modified().unwrap();
                 if path.is_dir() {
+                    files.push((path.clone(), changed, b"<folder>".to_vec()));
                     folders.push(path);
                 } else {
                     let content = fs::read(&path).unwrap();
-                    files.push((path, content));
+                    files.push((path, changed, content));
                 }
             }
         }
@@ -196,6 +201,20 @@ fn seeded_tickets_are_read_in_the_documented_json() {
     assert_eq!(both.len(), 2);
     assert_eq!(both[0]["id"], "DEMO-2");
     assert_eq!(both[1]["id"], "DEMO-1");
+    // `--meta` omits the description also with `--comments`.
+    let both = store.lines(&["get", "DEMO-2", "DEMO-1", "--meta", "--comments"]);
+    assert_eq!(
+        both[0],
+        json!({
+            "type": "ticket",
+            "id": "DEMO-2",
+            "meta": meta,
+            "comments": 1,
+            "thread": "### 2026-01-03T00:00:00Z\n\nPR opened: example/app#12"
+        })
+    );
+    assert_eq!(both[1]["thread"], Value::Null);
+    assert_eq!(both[1].get("description"), None);
 
     assert_eq!(
         store.ok(&["list", "demo"]),
@@ -260,7 +279,6 @@ fn no_command_writes() {
         assert_eq!(message, "Use agentctl --help for ticket commands.");
         unchanged(&args);
     }
-    // The snapshot holds files only, so it does not show a new folder.
     assert!(!store.root.join("other").exists());
 
     for args in [
@@ -306,6 +324,8 @@ fn arguments_outside_the_documented_shape_are_refused() {
         vec!["list", "../example"],
         vec!["list", "demo", "--limit", "0"],
         vec!["list", "demo", "--limit", "501"],
+        vec!["list", "demo", "--limit", "+2"],
+        vec!["list", "demo", "--limit", "007"],
         vec!["list", "demo", "--state", "doing"],
         vec!["list", "demo", "--exec", "echo example"],
         vec!["list", "demo", "--limit"],
@@ -324,12 +344,35 @@ fn arguments_outside_the_documented_shape_are_refused() {
         vec!["children"],
         vec!["children", "DEMO"],
         vec!["children", "DEMO-1", "--limit", "0"],
+        // An argument outside its form is refused before the folder is read, so a project or
+        // a ticket that does not exist does not change the answer.
+        vec!["list", "other", "--limit", "0"],
+        vec!["list", "other", "--state", "doing"],
+        vec!["get", "DEMO-9", "DEMO"],
+        vec!["children", "OTHER-1", "--limit", "501"],
+        // The value of a flag does not start with `--`, so a flag is never the value of another.
+        vec!["list", "demo", "--label", "--state"],
+        vec!["list", "demo", "--label", "--state", "backlog"],
+        vec!["list", "demo", "--since", "--limit"],
     ] {
         let message = store.refused(&args, "invalid_usage");
         assert_eq!(
             message, "Use agentctl --help for ticket commands.",
             "{args:?}"
         );
+        // The answer does not need a configuration.
+        let output = store
+            .command(&args)
+            .env("AGENTCTL_CONFIG", store.root.join("missing.json"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
+        assert_eq!(
+            error["code"], "invalid_usage",
+            "{args:?} without a configuration"
+        );
+        assert!(output.stdout.is_empty());
     }
     // An argument that is not Unicode text is refused before a ticket command gets it.
     let output = store
@@ -376,6 +419,12 @@ fn a_missing_or_incomplete_configuration_is_refused() {
     });
     // `tickets` has no field for writes. With this field, only the unknown field is at fault.
     let with_write = json!({"tickets": {"root": store.root, "write": true}}).to_string();
+    // A list in the place of an object names no field, and a field that is there twice names
+    // two folders.
+    let as_list = json!({"tickets": [store.root]}).to_string();
+    let lists = json!([[store.root]]).to_string();
+    let root = json!(store.root).to_string();
+    let twice = format!(r#"{{"tickets": {{"root": {root}, "root": {root}}}}}"#);
     for content in [
         "not json",
         "{}",
@@ -384,6 +433,9 @@ fn a_missing_or_incomplete_configuration_is_refused() {
         r#"{"tickets": {"root": "/nonexistent/agentctl-example"}}"#,
         r#"{"tickets": {"root": "/tmp", "writes": true}}"#,
         with_write.as_str(),
+        as_list.as_str(),
+        lists.as_str(),
+        twice.as_str(),
     ] {
         fs::write(&store.config, content).unwrap();
         list(&|_| {});
@@ -394,6 +446,12 @@ fn a_missing_or_incomplete_configuration_is_refused() {
         store.refused(&["move", "DEMO-1", "started"], "invalid_usage"),
         "Use agentctl --help for ticket commands."
     );
+
+    // A relative folder that exists from the working folder of the command is refused too.
+    fs::write(&store.config, r#"{"tickets": {"root": "tickets"}}"#).unwrap();
+    list(&|command| {
+        command.current_dir(store.root.parent().unwrap());
+    });
 
     // Without AGENTCTL_CONFIG, the file is $HOME/.config/agentctl/config.json.
     let home = store.root.parent().unwrap().join("home");
@@ -413,6 +471,23 @@ fn a_missing_or_incomplete_configuration_is_refused() {
     assert!(output.status.success(), "{output:?}");
     let listed: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(listed["matched"], 1);
+
+    // With both, the file that AGENTCTL_CONFIG names counts: its folder has no project.
+    let empty = store.root.parent().unwrap().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    fs::write(
+        &store.config,
+        json!({"tickets": {"root": empty}}).to_string(),
+    )
+    .unwrap();
+    let output = store
+        .command(&["list", "demo"])
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["code"], "not_found", "{output:?}");
 }
 
 // T5, boundary: a list shows the 50 most recently created matches, and each filter selects the
@@ -426,7 +501,11 @@ fn a_list_is_bounded_and_filtered() {
         } else {
             "backlog"
         };
-        let labels = if number % 30 == 0 { "[\"api\"]" } else { "[]" };
+        let labels = match number {
+            60 => "[\"api\", \"auth\"]",
+            30 => "[\"api\"]",
+            _ => "[]",
+        };
         store.seed(
             "demo",
             &format!("DEMO-{number}"),
@@ -441,6 +520,14 @@ fn a_list_is_bounded_and_filtered() {
     let all = store.ok(&["list", "demo"]);
     assert_eq!(all["states"], json!({"backlog": 57, "started": 3}));
     assert_eq!(all["matched"], 60);
+    assert_eq!(
+        rows(&store.ok(&["list", "demo", "--label", "api"])),
+        ["DEMO-30", "DEMO-60"]
+    );
+    for labels in [["api", "auth"], ["auth", "api"]] {
+        let list = store.ok(&["list", "demo", "--label", labels[0], "--label", labels[1]]);
+        assert_eq!(rows(&list), ["DEMO-60"], "each label of the filter counts");
+    }
     let expected: Vec<String> = (11..=60).map(|number| format!("DEMO-{number}")).collect();
     assert_eq!(
         rows(&all),
@@ -517,7 +604,8 @@ fn a_list_is_bounded_and_filtered() {
 fn obsidian_style_frontmatter_is_read() {
     let store = Store::new("obsidian");
     let text = "---\nid: DEMO-7\ntitle: 'It''s a plain title'\nstate: todo\nlabels:\n  - auth\n  - api\n\
-                priority: 2\nreviewed: true\ncustom-note: keep: this value\nempty_prop:\nparent: \"[[DEMO-1]]\"\n\
+                priority: 2\nreviewed: true\ncustom-note: keep: this value\nempty_prop:\nnothing: null\ntilde: ~\ndraft: false\n\
+                mixed: [\"a\"]\n  - b\nparent: \"[[DEMO-1]]\"\n\
                 created_at: 2026-11-03T10:00:00Z\nupdated_at: 2026-11-03T10:00:00Z\n---\n\n## Done when\n- [ ] x\n";
     store.seed("demo", "DEMO-7", text);
 
@@ -533,6 +621,10 @@ fn obsidian_style_frontmatter_is_read() {
             "reviewed": true,
             "custom-note": "keep: this value",
             "empty_prop": null,
+            "nothing": null,
+            "tilde": null,
+            "draft": false,
+            "mixed": ["a", "b"],
             "parent": "[[DEMO-1]]",
             "created_at": "2026-11-03T10:00:00Z",
             "updated_at": "2026-11-03T10:00:00Z"
@@ -563,10 +655,19 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
             "line 4",
         ),
         (seeded(2, "backlog", "[\"open"), "line 5"),
+        // A byte order mark before the first line.
+        (
+            format!("\u{feff}{}", seeded(2, "backlog", "[]")),
+            "frontmatter",
+        ),
     ] {
         store.seed("demo", "DEMO-2", &bad);
         let before = store.snapshot();
-        for args in [vec!["list", "demo"], vec!["get", "DEMO-2"]] {
+        for args in [
+            vec!["list", "demo"],
+            vec!["get", "DEMO-2"],
+            vec!["children", "DEMO-1"],
+        ] {
             let message = store.refused(&args, "invalid_ticket");
             assert!(message.contains("DEMO-2.md"), "{message}");
             assert!(message.contains(reason), "{message} does not name {reason}");
@@ -576,12 +677,25 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
         assert_eq!(store.ok(&["get", "DEMO-1", "--meta"])["id"], "DEMO-1");
     }
 
-    // A single label is readable.
+    // A file that is not UTF-8 text is named in the same way.
+    fs::write(store.path("demo", "DEMO-2"), b"---\ntitle: \xff\n---\n").unwrap();
+    for args in [vec!["list", "demo"], vec!["get", "DEMO-2"]] {
+        let message = store.refused(&args, "invalid_ticket");
+        assert!(message.contains("DEMO-2.md"), "{message}");
+        assert!(message.contains("not UTF-8"), "{message}");
+    }
+
+    // One word in the place of a list is one label, for `get` and for a filter.
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "auth"));
     assert_eq!(
         store.ok(&["get", "DEMO-2", "--meta"])["meta"]["labels"],
         "auth"
     );
+    assert_eq!(
+        rows(&store.ok(&["list", "demo", "--label", "auth"])),
+        ["DEMO-2"]
+    );
+    assert_eq!(store.ok(&["list", "demo", "--label", "a"])["matched"], 0);
 
     // A label that is not text is readable.
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "[1.10, \"v2\"]"));
@@ -629,20 +743,20 @@ fn the_fixture_and_mcp_entry_points_stay_without_ticket_access() {
         String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
     };
     for args in [
-        ["fixture", "status", "demo", "DEMO-1"].as_slice(),
+        ["fixture", "status", "demo-project", "demo-workflow"].as_slice(),
         [
             "fixture",
             "preview-request",
-            "demo",
+            "demo-project",
             "DEMO-1",
-            "request-1",
-            "move",
+            "sample-request-1",
+            "development",
         ]
         .as_slice(),
     ] {
         let printed = agentctl(args);
         assert!(
-            !printed.is_empty() && !printed.contains("Ticket 1"),
+            printed.contains("\"source\":\"fixture\"") && !printed.contains("Ticket 1"),
             "{printed}"
         );
     }
@@ -747,6 +861,7 @@ fn links_and_names_in_another_case_are_outside_the_store() {
 
     // Only a volume that keeps case can hold two folders with one key. Each command for the key refuses them.
     if fs::create_dir(store.root.join("DEMO")).is_ok() {
+        let before = store.snapshot();
         assert_eq!(store.ok(&["projects"])["projects"], json!(["DEMO", "demo"]));
         for args in [
             vec!["list", "demo"],
@@ -761,8 +876,8 @@ fn links_and_names_in_another_case_are_outside_the_store() {
                 "Two project folders share one key. Rename one of them."
             );
         }
-        fs::remove_dir(store.root.join("DEMO")).unwrap();
         assert_eq!(store.snapshot(), before);
+        fs::remove_dir(store.root.join("DEMO")).unwrap();
     }
 }
 
@@ -774,7 +889,7 @@ fn a_long_text_is_cut_and_marked() {
     // Three bytes for each character, so a cut inside a character would not be text.
     let long = "가".repeat(30_000);
     let body = format!(
-        "{long}\n\n## Comments\n\n### 2026-01-02T00:00:00Z\n\nFirst {long}\n\n### 2026-01-03T00:00:00Z\n\nLast\n"
+        "Start {long}\n\n## Comments\n\n### 2026-01-02T00:00:00Z\n\nFirst {long}\n\n### 2026-01-03T00:00:00Z\n\nLast\n"
     );
     store.seed(
         "demo",
@@ -787,7 +902,7 @@ fn a_long_text_is_cut_and_marked() {
     let description = ticket["description"].as_str().unwrap();
     let thread = ticket["thread"].as_str().unwrap();
     assert!(description.len() <= LIMIT && description.len() > LIMIT - 4);
-    assert!(description.starts_with("가가"));
+    assert!(description.starts_with("Start 가가"), "the start stays");
     assert!(thread.len() <= LIMIT && thread.len() > LIMIT - 4);
     assert!(
         thread.ends_with("### 2026-01-03T00:00:00Z\n\nLast"),
@@ -853,6 +968,23 @@ fn other_forms_of_a_shared_folder_are_read() {
     let last = store.ok(&["children", "DEMO-1", "--limit", "1"]);
     assert_eq!(rows(&last), ["OTHER-1"]);
     assert_eq!(last["matched"], 2);
+    // A list of two links is no parent.
+    let two = seeded(6, "backlog", "[]").replace(
+        "created_at",
+        "parent: [\"[[DEMO-1]]\", \"[[DEMO-4]]\"]\ncreated_at",
+    );
+    store.seed("demo", "DEMO-6", &two);
+    assert_eq!(store.ok(&["children", "DEMO-1"])["matched"], 2);
+    assert_eq!(store.ok(&["children", "DEMO-4"])["matched"], 0);
+    // The order is the order of the creation times, not of the project names.
+    let newest = seeded(9, "backlog", "[]")
+        .replace("DEMO-9", "ALPHA-1")
+        .replace("created_at", "parent: \"[[DEMO-1]]\"\ncreated_at");
+    store.seed("alpha", "ALPHA-1", &newest);
+    assert_eq!(
+        rows(&store.ok(&["children", "DEMO-1"])),
+        ["DEMO-2", "OTHER-1", "ALPHA-1"]
+    );
 
     // Each form of a line end is one line end, so a text of a result holds `\n` only.
     assert_eq!(
@@ -985,6 +1117,19 @@ fn a_heading_inside_fenced_code_stays_in_the_description() {
     let later = format!("{ticket}\n### 2026-01-03T00:00:00Z\n\nApproved\n");
     store.seed("demo", "DEMO-2", &later);
     assert_eq!(store.ok(&["get", "DEMO-2"])["comments"], 0);
+
+    // The first `## Comments` line outside fenced code starts the comments. A second one is text.
+    let twice =
+        "Body 4\n\n## Comments\n\n### 2026-01-03T00:00:00Z\n\nFirst\n\n## Comments\n\nMore\n";
+    let ticket = seeded(4, "backlog", "[]").replace("Body 4\n", twice);
+    store.seed("demo", "DEMO-4", &ticket);
+    let read = store.ok(&["get", "DEMO-4", "--comments"]);
+    assert_eq!(read["description"], "Body 4");
+    assert_eq!(
+        read["thread"],
+        "### 2026-01-03T00:00:00Z\n\nFirst\n\n## Comments\n\nMore"
+    );
+    assert_eq!(read["comments"], 1);
 
     // The first line of a text keeps its indent, so a reader of the result counts the comments
     // that the command counts.
