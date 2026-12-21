@@ -28,6 +28,8 @@ const MAX_BODY_BYTES: u64 = 1024 * 1024;
 /// The most that one result gives of a description or of a thread.
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
+/// The most that one read prints. One ticket with both of its texts at their limits is smaller.
+const MAX_RESULT_BYTES: usize = 1024 * 1024;
 /// The numbers that `create` tries after the highest number of a project.
 const MAX_NAME_ATTEMPTS: u64 = 100;
 /// The longest wait for the lock of the folder. One write holds it for some milliseconds.
@@ -123,7 +125,7 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
         clock: now,
     };
 
-    match *verb {
+    let lines: Outcome<Vec<Value>> = match *verb {
         "projects" => {
             Args::parse(rest, &[], &[], &[])?.positional(0)?;
             Ok(vec![
@@ -283,13 +285,16 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             }
             let labels = store.update(id, |ticket, _| {
                 let mut labels = match ticket.value("labels") {
-                    Some(Value::Array(labels)) => labels.clone(),
+                    Some(Value::Array(labels)) if labels.iter().all(Value::is_string) => {
+                        labels.clone()
+                    }
                     Some(Value::Null) | None => Vec::new(),
-                    // A single value would be replaced by the list, so the file is corrected first.
+                    // The command writes the whole list. A single value would become a list, and a
+                    // number such as 1.10 would get another text. The file is corrected first.
                     Some(_) => {
                         return fail(
                             "invalid_ticket",
-                            "The labels of this ticket are not a list. Correct the file.",
+                            "The labels of this ticket are not a list, or a label is not text. Correct the file.",
                         );
                     }
                 };
@@ -358,7 +363,17 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             ])
         }
         _ => usage(),
+    };
+    let lines = lines?;
+    // A write is in the folder at this point, so only a read is refused for its size.
+    let size: usize = lines.iter().map(|line| line.to_string().len()).sum();
+    if !writes && size > MAX_RESULT_BYTES {
+        return fail(
+            "too_large",
+            "The result is larger than 1 MiB. Ask for fewer tickets, or for less of each ticket.",
+        );
     }
+    Ok(lines)
 }
 
 struct Args<'a> {
@@ -513,13 +528,20 @@ fn is_time(text: &str) -> bool {
             b'd' => byte.is_ascii_digit(),
             _ => byte == shape,
         });
-    let below = |at: usize, end: u8| text[at..at + 2].parse().is_ok_and(|part: u8| part < end);
-    shaped
-        && !below(5, 1)
-        && below(5, 13)
-        && !below(8, 1)
-        && below(8, 32)
-        && (bytes.len() == 10 || (below(11, 24) && below(14, 60) && below(17, 60)))
+    if !shaped {
+        return false;
+    }
+    let part = |at: usize, len: usize| text[at..at + len].parse().unwrap_or(u16::MAX);
+    let (year, month, day) = (part(0, 4), part(5, 2), part(8, 2));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 => 28 + u16::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=12).contains(&month)
+        && (1..=days).contains(&day)
+        && (bytes.len() == 10 || (part(11, 2) < 24 && part(14, 2) < 60 && part(17, 2) < 60))
 }
 
 /// At most `MAX_TEXT_BYTES` of a text: its start, or its end, where a thread has its newest comment.
@@ -571,20 +593,39 @@ fn scalar(text: &str) -> Option<Value> {
     if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
         return Some(json!(text[1..text.len() - 1].replace("''", "'")));
     }
-    let digits = text.strip_prefix('-').unwrap_or(text);
     Some(match text {
         "" | "null" | "~" => Value::Null,
         "true" => json!(true),
         "false" => json!(false),
-        _ if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) => text
-            .parse::<i64>()
-            .map_or_else(|_| json!(text), Value::from),
-        // A decimal number, as the earlier adapter reads it.
-        _ => serde_json::from_str(text)
-            .ok()
-            .filter(Value::is_number)
-            .unwrap_or_else(|| json!(text)),
+        _ => number(text).unwrap_or_else(|| json!(text)),
     })
+}
+
+/// A plain number: an optional `-` and digits, then for a decimal number a fraction, an exponent
+/// or both. `01.5` and `1e2` are numbers, and `1.`, `.5` and `+1` are text. The Python adapter of
+/// the catalog reads these forms as numbers too.
+fn number(text: &str) -> Option<Value> {
+    fn digits(text: &str) -> Option<&str> {
+        let end = text.bytes().take_while(u8::is_ascii_digit).count();
+        (end > 0).then(|| &text[end..])
+    }
+    let rest = digits(text.strip_prefix('-').unwrap_or(text))?;
+    if rest.is_empty() {
+        // ponytail: a whole number outside the range of i64 and u64 stays text.
+        let whole = text.parse::<i64>().map(Value::from);
+        return whole.or_else(|_| text.parse::<u64>().map(Value::from)).ok();
+    }
+    let rest = match rest.strip_prefix('.') {
+        Some(fraction) => digits(fraction)?,
+        None => rest,
+    };
+    let rest = match rest.strip_prefix(['e', 'E']) {
+        Some(exponent) => digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))?,
+        None => rest,
+    };
+    // A value that is too large for a JSON number stays text.
+    let decimal = text.parse().ok().filter(|_| rest.is_empty())?;
+    serde_json::Number::from_f64(decimal).map(Value::Number)
 }
 
 fn flow_list(values: &[Value]) -> String {
@@ -592,35 +633,92 @@ fn flow_list(values: &[Value]) -> String {
     format!("[{}]", values.join(", "))
 }
 
-/// The description, and the text under the `## Comments` heading if the heading exists.
-/// The first line that holds only the heading starts the section, also inside a code block: the
-/// other writers of the folder use this rule, and one rule keeps their comments in one section.
-fn split_body(body: &str) -> (&str, Option<&str>) {
-    let mut start = 0;
-    for line in body.split_inclusive('\n') {
-        let text = line.strip_suffix('\n').unwrap_or(line);
-        if text.trim_end_matches([' ', '\t', '\r']) == COMMENTS {
-            return (
-                body[..start].trim(),
-                Some(body[start + line.len()..].trim()),
-            );
-        }
-        start += line.len();
-    }
-    (body.trim(), None)
+/// The parts of a line that can start or end fenced code: the number of spaces before it, the
+/// length of a list marker before it, the run of at least three `` ` `` or `~`, and the rest.
+fn fence_mark(line: &str) -> Option<(usize, usize, &str, &str)> {
+    let unindented = line.trim_start_matches(' ');
+    let bullet = unindented.strip_prefix(['-', '+', '*']).or_else(|| {
+        let digits = unindented.bytes().take_while(u8::is_ascii_digit).count();
+        let ordered = (1..=9).contains(&digits);
+        ordered.then(|| unindented[digits..].strip_prefix(['.', ')']))?
+    });
+    // A list marker has at least one space after it.
+    let content = bullet
+        .and_then(|after| Some(after.trim_start_matches(' ')).filter(|run| run.len() < after.len()))
+        .unwrap_or(unindented);
+    let kind = content.chars().next().filter(|kind| "`~".contains(*kind))?;
+    let rest = content.trim_start_matches(kind);
+    let run = &content[..content.len() - rest.len()];
+    let (spaces, item) = (
+        line.len() - unindented.len(),
+        unindented.len() - content.len(),
+    );
+    (run.len() >= 3).then_some((spaces, item, run, rest))
 }
 
-/// The comments that the commands wrote: each has a time as its heading. Another heading is text.
+/// The lines of `text` that `wanted` accepts and that are outside fenced code, with their offsets.
+///
+/// Fenced code starts with a `fence_mark` line that has at most three spaces before it. It ends
+/// with a line of at least as many marks of the same kind and nothing after them, or with the list
+/// item that holds it. Only a fence line or a wanted line with less indent ends a list item.
+/// This is the rule of the Python adapter of the catalog, so both tools find the same heading.
+fn unfenced(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<(usize, &str)> {
+    let (mut fence, mut indent, mut start) = ("", 0, 0);
+    let mut found = Vec::new();
+    for line in text.split('\n') {
+        let at = start;
+        start += line.len() + 1;
+        let mark = fence_mark(line);
+        if mark.is_none() && !wanted(line) {
+            continue;
+        }
+        let (spaces, item, run, rest) = mark.unwrap_or_default();
+        if spaces < indent {
+            (fence, indent) = ("", 0);
+        }
+        if run.is_empty() {
+            if fence.is_empty() {
+                found.push((at, line));
+            }
+        } else if !fence.is_empty() {
+            // The adapter also takes the four separator characters before a space as white space.
+            let blank =
+                |after: char| after.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&after);
+            if item == 0
+                && spaces <= indent + 3
+                && run.starts_with(fence)
+                && rest.chars().all(blank)
+            {
+                (fence, indent) = ("", 0);
+            }
+        } else if spaces <= 3 && (run.starts_with('~') || !rest.contains('`')) {
+            (fence, indent) = (run, if item > 0 { spaces + item } else { 0 });
+        }
+    }
+    found
+}
+
+/// The description, and the text under the `## Comments` heading if the heading exists.
+/// The first line outside fenced code that holds only the heading starts the section.
+fn split_body(body: &str) -> (&str, Option<&str>) {
+    let heading = |line: &str| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        line.trim_end_matches([' ', '\t']) == COMMENTS
+    };
+    match unfenced(body, heading).first() {
+        Some(&(at, line)) => (body[..at].trim(), Some(body[at + line.len()..].trim())),
+        None => (body.trim(), None),
+    }
+}
+
+/// The comments that the commands wrote: each has a time as its heading, outside fenced code.
+/// Another heading is text.
 fn comment_count(thread: Option<&str>) -> usize {
-    thread.map_or(0, |thread| {
-        thread
-            .lines()
-            .filter(|line| {
-                line.strip_prefix("### ")
-                    .is_some_and(|time| is_time(time.trim_end()))
-            })
-            .count()
-    })
+    let comment = |line: &str| {
+        line.strip_prefix("### ")
+            .is_some_and(|time| is_time(time.trim_end()))
+    };
+    thread.map_or(0, |thread| unfenced(thread, comment).len())
 }
 
 struct Field {
@@ -927,13 +1025,30 @@ impl Store {
 
     /// The lock orders the writers that use it, which includes the earlier Python adapter.
     /// A writer that never frees the lock must not stop every later command, so the wait has an end.
+    ///
+    /// A new lock is made with `create_new`, which follows no link. A lock that exists is opened
+    /// only if it is a regular file: a link leads out of the folder, and a pipe waits for a reader.
     fn lock(&self) -> Outcome<File> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(self.root.join(".tracker.lock"))
-            .map_err(io_error)?;
+        let path = self.root.join(".tracker.lock");
+        let mut options = OpenOptions::new();
+        options.write(true);
+        let lock = match options.clone().create_new(true).open(&path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if !fs::symlink_metadata(&path).is_ok_and(|kind| kind.is_file()) {
+                    return fail(
+                        "guard_unavailable",
+                        format!(
+                            "{} is not a regular file, so it cannot be the lock of the ticket folder. \
+                             Nothing was written. Remove it.",
+                            path.display()
+                        ),
+                    );
+                }
+                options.open(&path)
+            }
+            made => made,
+        }
+        .map_err(io_error)?;
         let end = Instant::now() + LOCK_WAIT;
         loop {
             match lock.try_lock() {
@@ -976,21 +1091,29 @@ impl Store {
                 _ => Err(io_error(error)),
             };
         }
+        // An entry that is not a regular file is not a ticket, so it has no number.
         let highest = names(&folder)?
             .iter()
+            .filter(|(_, kind)| kind.is_file())
             .filter_map(|(name, _)| ticket_number(name, &key))
             .max()
             .unwrap_or(0);
+        if highest == u64::MAX {
+            return fail(
+                "conflict",
+                "The highest ticket number of this project has no next number. Rename that file.",
+            );
+        }
         let now = (self.clock)();
         let temporary = folder.join(format!(".new-{}.md.tmp", std::process::id()));
         // A name can be in use though no ticket has it: a file with the name in another case on a
-        // volume that ignores case, or the ticket of a writer that does not take the lock.
+        // volume that ignores case, a link, a folder, or the ticket of a writer without the lock.
         for number in (1..=MAX_NAME_ATTEMPTS).filter_map(|step| highest.checked_add(step)) {
             let id = format!("{key}-{number}");
             let text = format!(
                 "---\nid: \"{id}\"\n{head}\ncreated_at: \"{now}\"\nupdated_at: \"{now}\"\n---\n{body}"
             );
-            let linked = write_new(&temporary, &text, None)
+            let linked = write_new(&temporary, &text, false)
                 .and_then(|()| fs::hard_link(&temporary, folder.join(format!("{id}.md"))));
             let _ = fs::remove_file(&temporary);
             match linked {
@@ -1012,8 +1135,11 @@ impl Store {
         id: &str,
         change: impl FnOnce(&mut Ticket, &str) -> Outcome<(bool, T)>,
     ) -> Outcome<T> {
-        let path = self.path(id)?;
+        // An ID without a ticket ends here, with no wait for the lock.
+        self.path(id)?;
         let _lock = self.lock()?;
+        // The folder can change during the wait, so the ticket is looked for again under the lock.
+        let path = self.path(id)?;
         let (read, mut ticket) = self.read(&path)?;
         // The time is taken under the lock, so a later write never has an earlier time.
         let now = (self.clock)();
@@ -1041,21 +1167,34 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let name = |role| path.with_file_name(format!(".{stem}.{}.{role}.md.tmp", std::process::id()));
     let (new, old, later) = (name("new"), name("old"), name("later"));
-    write_new(&new, text, Some(path)).map_err(io_error)?;
-    // A name that is in use can hold the version that an earlier conflict kept, so it stays.
-    if let Err(error) = fs::hard_link(path, &old) {
-        let _ = fs::remove_file(&new);
-        return fail(
-            "guard_unavailable",
+    write_new(&new, text, true).map_err(io_error)?;
+    // A second name that is in use can hold the version that an earlier command kept, so it stays.
+    let unavailable = match [&old, &later]
+        .into_iter()
+        .find(|kept| fs::symlink_metadata(kept).is_ok())
+    {
+        Some(kept) => Some(format!(
+            "An earlier command left {}. Read it, then remove it. Nothing was written.",
+            kept.display()
+        )),
+        None => fs::hard_link(path, &old).err().map(|error| {
             format!(
                 "This folder cannot keep the replaced file as {} ({}). Nothing was written.",
                 old.display(),
                 error.kind()
-            ),
-        );
+            )
+        }),
+    };
+    if let Some(message) = unavailable {
+        let _ = fs::remove_file(&new);
+        return fail("guard_unavailable", message);
     }
     pause("replace");
-    if let Err(error) = fs::rename(&new, path) {
+    // The new file is private up to this moment. It gets the access mode of the file that it replaces.
+    let placed = fs::metadata(&old)
+        .and_then(|replaced| fs::set_permissions(&new, replaced.permissions()))
+        .and_then(|()| fs::rename(&new, path));
+    if let Err(error) = placed {
         let _ = fs::remove_file(&new);
         let _ = fs::remove_file(&old);
         return Err(io_error(error));
@@ -1067,11 +1206,16 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
     }
     pause("restore");
     let changed = "The ticket changed while it was written.";
-    if fs::hard_link(path, &later)
-        .and_then(|()| fs::rename(&old, path))
-        .is_err()
-    {
-        let _ = fs::remove_file(&later);
+    // Without the second name of the new file, the write cannot be withdrawn, and it stays.
+    // This call removes `later` only if this call made it: another command can have kept a file there.
+    let linked = fs::hard_link(path, &later).is_ok();
+    if linked {
+        pause("return");
+    }
+    if !linked || fs::rename(&old, path).is_err() {
+        if linked {
+            let _ = fs::remove_file(&later);
+        }
         return fail(
             "conflict",
             format!(
@@ -1096,17 +1240,21 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
     )
 }
 
-/// Writes a new file, with the access mode of `like` if a file is given. A name left by a stopped
-/// process can be a link to a ticket, so the name is removed and never written through.
-fn write_new(path: &Path, text: &str, like: Option<&Path>) -> io::Result<()> {
+/// Writes a new file. A `private` file is open to its owner only, and another file gets the mode
+/// that the process gives to a new file. A name left by a stopped process can be a link to a
+/// ticket, so the name is removed and never written through.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn write_new(path: &Path, text: &str, private: bool) -> io::Result<()> {
     let _ = fs::remove_file(path);
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    // The mode is set before the text is written, so the text is never open to more readers.
-    let written = like
-        .map_or(Ok(()), |like| {
-            file.set_permissions(fs::metadata(like)?.permissions())
-        })
-        .and_then(|()| file.write_all(text.as_bytes()))
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    let mut file = options.open(path)?;
+    let written = file
+        .write_all(text.as_bytes())
         // The text is on the disk before its file gets the name of a ticket.
         .and_then(|()| file.sync_all());
     if written.is_err() {
