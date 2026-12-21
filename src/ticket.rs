@@ -22,6 +22,8 @@ const STATES: [&str; 7] = [
 ];
 const TARGETS: [&str; 4] = ["started", "review", "completed", "canceled"];
 const COMMENTS: &str = "## Comments";
+/// A time in the form that the commands write, for a comment that is only tried.
+const PROBE_TIME: &str = "2000-01-01T00:00:00Z";
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 500;
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
@@ -84,7 +86,8 @@ fn open_code<T>() -> Outcome<T> {
     )
 }
 
-/// Removes files of this command. The result names each file that can still be there.
+/// Removes files of this command. The result names each file that can still be there. Such a
+/// file can hold a text that is in no other file, for example a body from standard input.
 fn clean(files: &[&Path]) -> String {
     let gone = |file: &&&Path| match fs::remove_file(file) {
         Ok(()) => true,
@@ -93,7 +96,8 @@ fn clean(files: &[&Path]) -> String {
     let left = files.iter().filter(|file| !gone(file));
     left.map(|file| {
         format!(
-            " The command could not remove its file {}. Remove it.",
+            " The command could not remove its file {}. Compare it with the ticket before you \
+             remove it.",
             file.display()
         )
     })
@@ -252,11 +256,7 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
                 output.insert("comments".into(), json!(comment_count(thread)));
                 let mut cut = Vec::new();
                 let mut part = |name: &'static str, text: &str, end: bool| {
-                    // Blank lines around a text go. The indent of its first line stays: with
-                    // four spaces the line is code, and without them it can start fenced code.
-                    let text = text.trim_end();
-                    let first = text.len() - text.trim_start().len();
-                    let text = &text[text[..first].rfind('\n').map_or(0, |end| end + 1)..];
+                    let text = unpadded(text);
                     let kept = bounded(text, end);
                     if kept.len() < text.len() {
                         cut.push(name);
@@ -313,7 +313,8 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
                 return usage();
             }
             let body = read_body(body_file, input)?;
-            if ends_in_fenced_code(&body) {
+            // Fenced code without an end would hold each comment of the new ticket.
+            if with_comment(&body, PROBE_TIME, "").is_none() {
                 return open_code();
             }
             let mut head = vec![
@@ -345,12 +346,13 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
             let labels = store.update(id, |ticket, _| {
                 let mut labels = match ticket.value("labels") {
                     Some(Value::Array(labels)) if labels.iter().all(Value::is_string) => {
-                        if labels.iter().filter_map(Value::as_str).any(foreign_number) {
+                        if ticket.plain_items("labels").any(foreign) {
                             return fail(
                                 "invalid_ticket",
-                                "A label of this ticket is a number for the other writer of the \
-                                 folder and text for this command, which would write it in quotes. \
-                                 Give the label another form.",
+                                "A label of this ticket has no quotes, and the other writer of the \
+                                 folder reads it as a number, or without the characters at its \
+                                 ends. This command would write it in quotes, as text. Put the \
+                                 label in quotes in the file, or give it another form.",
                             );
                         }
                         labels.clone()
@@ -390,38 +392,24 @@ pub(crate) fn run(args: &[&str], input: &mut dyn Read) -> Outcome<Vec<Value>> {
                 return usage();
             }
             let text = read_body(body_file, input)?;
-            let text = text.trim();
+            let text = unpadded(&text);
             if text.is_empty() {
                 return usage();
             }
-            // Such a body would make each later comment a part of its code.
-            if ends_in_fenced_code(text) {
-                return open_code();
-            }
             store.update(id, |ticket, now| {
-                let heading = match split_body(&ticket.body).1 {
-                    Some(_) => String::new(),
-                    None => format!("\n\n{COMMENTS}"),
-                };
-                let body = ticket.body.trim_end_matches('\n');
-                let before = format!("{body}{heading}\n\n");
-                ticket.body = format!("{before}### {now}\n\n{text}\n");
-                // The heading that the command writes must be a heading for a reader: in the
-                // comment section and outside fenced code. A count of the headings is not enough,
-                // because the body can end the code and bring a heading of its own.
-                let written = split_body(&ticket.body).1.is_some_and(|thread| {
-                    let at = (before.len() + thread.len()).checked_sub(ticket.body.len());
-                    unfenced(thread, |line| line.starts_with("### "))
-                        .iter()
-                        .any(|&(line, _)| Some(line) == at)
-                });
-                if !written {
+                let Some(body) = with_comment(&ticket.body, now, text) else {
                     return fail(
                         "invalid_ticket",
                         "The text of this ticket has fenced code without an end, so a new comment \
                          would be a part of that code. Correct the file.",
                     );
+                };
+                // The next comment must have a place too: fenced code without an end in this
+                // body would hold it.
+                if with_comment(&body, now, "").is_none() {
+                    return open_code();
                 }
+                ticket.body = body;
                 Ok((true, ()))
             })?;
             Ok(vec![json!({"type": "ticket_commented", "id": id})])
@@ -721,17 +709,27 @@ fn number_form(text: &str) -> bool {
     rest() == Some("")
 }
 
-/// A label that the Python adapter reads as a number when it has no quotes, and that is text
-/// here: a number without an exact value here, or digits outside ASCII. `label` would write it in
-/// quotes, and the adapter would then read text. For digits outside ASCII the test is wider than
-/// the rule of the adapter, because the standard library does not tell a decimal digit from
-/// another numeric character.
-fn foreign_number(text: &str) -> bool {
-    if text.is_ascii() {
-        return number_form(text) && number(text).is_none();
-    }
-    let part = |part: char| part.is_numeric() || "+-.eE".contains(part);
-    text.chars().any(char::is_numeric) && text.chars().all(part)
+/// A list item without quotes that is text here and another value for the Python adapter. The
+/// adapter takes the decimal digits of every script as digits, so it reads a number that has no
+/// exact value here, or that has digits outside ASCII. It also takes the four separator
+/// characters at the ends of an item as white space. `label` would write the item in quotes, as
+/// the text that this module read, and the adapter would then read that text.
+// ponytail: the standard library does not tell a decimal digit from another numeric character,
+// so an item such as `Ⅳ` or `½` is refused too. A table of the decimal digits ends that.
+fn foreign(item: &str) -> bool {
+    let blank = |part: char| part.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&part);
+    let inner = item.trim_matches(blank);
+    let digit = |part: char| if part.is_numeric() { '0' } else { part };
+    let form: String = inner.chars().map(digit).collect();
+    inner.len() < item.len() || (number_form(&form) && number(inner).is_none())
+}
+
+/// A text without the blank lines around it. The indent of its first line stays: with four
+/// spaces the line is code, and without them it can start fenced code.
+fn unpadded(text: &str) -> &str {
+    let text = text.trim_end();
+    let first = text.len() - text.trim_start().len();
+    &text[text[..first].rfind('\n').map_or(0, |end| end + 1)..]
 }
 
 fn flow_list(values: &[Value]) -> String {
@@ -804,12 +802,6 @@ fn unfenced(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<(usize, &str)> {
     found
 }
 
-/// Whether fenced code is open at the end of `text`. A heading after such a text is a part of
-/// the code.
-fn ends_in_fenced_code(text: &str) -> bool {
-    unfenced(&format!("{text}\n#"), |line| line == "#").is_empty()
-}
-
 /// The description, and the text under the `## Comments` heading if the heading exists.
 /// The first line outside fenced code that holds only the heading starts the section.
 /// The parts keep their white space: the indent of a line decides whether it starts fenced code.
@@ -824,14 +816,35 @@ fn split_body(body: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// The comments that the commands wrote: each has a time with seconds as its heading, outside
-/// fenced code. Another heading is text, also a date alone.
-fn comment_count(thread: Option<&str>) -> usize {
+/// The headings of the comments that the commands wrote, with their offsets: each is a time
+/// with seconds, outside fenced code. Another heading is text, also a date alone.
+fn comments(thread: &str) -> Vec<(usize, &str)> {
     let comment = |line: &str| {
         let time = line.strip_prefix("### ").map(str::trim_end);
         time.is_some_and(|time| time.len() > 10 && is_time(time))
     };
-    thread.map_or(0, |thread| unfenced(thread, comment).len())
+    unfenced(thread, comment)
+}
+
+fn comment_count(thread: Option<&str>) -> usize {
+    thread.map_or(0, |thread| comments(thread).len())
+}
+
+/// `body` with a new comment at its end, if that comment is a comment for `get`: its heading is
+/// in the comment section, outside fenced code, at the place where the command writes it. A
+/// higher count of the headings is not enough, because the text can end the code and bring a
+/// heading of its own. `now` is a time in the form of `PROBE_TIME`.
+fn with_comment(body: &str, now: &str, text: &str) -> Option<String> {
+    let heading = match split_body(body).1 {
+        Some(_) => String::new(),
+        None => format!("\n\n{COMMENTS}"),
+    };
+    let before = format!("{}{heading}\n\n", body.trim_end_matches('\n'));
+    let after = format!("{before}### {now}\n\n{text}\n");
+    let thread = split_body(&after).1?;
+    let at = (before.len() + thread.len()).checked_sub(after.len())?;
+    let written = comments(thread).iter().any(|&(line, _)| line == at);
+    written.then_some(after)
 }
 
 struct Field {
@@ -960,6 +973,20 @@ impl Ticket {
                 .map(|field| (field.key.clone(), field.value.clone()))
                 .collect(),
         )
+    }
+
+    /// The items of the block list of a field that have no quotes, as the file has them.
+    fn plain_items(&self, key: &str) -> impl Iterator<Item = &str> {
+        let quoted = |item: &&str| {
+            item.starts_with('"')
+                || (item.len() >= 2 && item.starts_with('\'') && item.ends_with('\''))
+        };
+        let field = self.fields.iter().rfind(|field| field.key == key);
+        let lines = field.into_iter().flat_map(|field| &field.lines);
+        lines
+            .filter_map(|line| line.trim_start().strip_prefix("- "))
+            .map(str::trim)
+            .filter(move |item| !quoted(item))
     }
 
     /// Replaces the lines of one field, or adds the field after the last field.
@@ -1207,13 +1234,17 @@ impl Store {
                 _ => Err(io_error(error)),
             };
         } else {
-            let created = self.link_new(&folder, &key, head, body);
             // The folder that this call made goes again if it got no ticket. `remove_dir`
             // removes only an empty folder.
-            if created.is_err() {
-                let _ = fs::remove_dir(&folder);
-            }
-            return created;
+            return self
+                .link_new(&folder, &key, head, body)
+                .map_err(|mut failure| {
+                    if fs::remove_dir(&folder).is_err() {
+                        failure.message +=
+                            &format!(" The new project folder {} stays.", folder.display());
+                    }
+                    failure
+                });
         }
         self.link_new(&folder, &key, head, body)
     }
@@ -1244,7 +1275,7 @@ impl Store {
             let text = format!(
                 "---\nid: \"{id}\"\n{head}\ncreated_at: \"{now}\"\nupdated_at: \"{now}\"\n---\n{body}"
             );
-            write_new(&temporary, &text, None).map_err(io_error)?;
+            write_new(&temporary, &text, false)?;
             let linked = fs::hard_link(&temporary, folder.join(format!("{id}.md")));
             let left = clean(&[&temporary]);
             match linked {
@@ -1315,7 +1346,7 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
     {
         return left_over(kept);
     }
-    write_new(&new, text, Some(path)).map_err(io_error)?;
+    write_new(&new, text, true)?;
     pause("link");
     if let Err(error) = fs::hard_link(path, &old) {
         return fail(
@@ -1342,9 +1373,12 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
             message += " It was not changed.";
             message += &clean(&[&new, &old]);
         } else {
+            // The second name leads to the file that was the ticket. An editor can have
+            // written into it, so it is not always the text that the command read.
             message += &format!(
-                " The command could not confirm that the ticket still holds the text that it \
-                 read. That text is in {}. Keep that file until the ticket is right again.",
+                " The command could not confirm that the ticket is still the file that it \
+                 wanted to replace. That file also has the name {}. Keep it until the ticket \
+                 is right again.",
                 old.display()
             );
             message += &clean(&[&new]);
@@ -1353,6 +1387,8 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
     }
     pause("check");
     if fs::read(&old).is_ok_and(|replaced| replaced == read) {
+        // If the folder refuses this, the write is still right. The file stays, and the next
+        // write of a process with this number names it.
         let _ = fs::remove_file(&old);
         return Ok(());
     }
@@ -1361,45 +1397,52 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
     // Without the second name of the new file, the write cannot be withdrawn. Another command
     // can have kept a file under that name, so this call does not remove it.
     if let Err(error) = fs::hard_link(path, &later) {
-        let state = if fs::read(path).is_ok_and(|now| now == text.as_bytes()) {
-            "The write is in place"
-        } else {
-            "The name of the ticket leads to something else now"
+        let state = match fs::read(path) {
+            Ok(now) if now == text.as_bytes() => "The write is in place".to_owned(),
+            Ok(_) => "The ticket holds another text than the write".to_owned(),
+            Err(error) => format!("The command could not read the ticket ({error})"),
         };
         return fail(
             "conflict",
             format!(
-                "{changed} The write could not be withdrawn ({error}). {state}, and the other \
-                 version is in {}.",
+                "{changed} The write could not be withdrawn ({error}). {state}. The file that \
+                 the command replaced has the name {}.",
                 old.display()
             ),
         );
     }
     pause("return");
     // If the replaced file cannot go back, each of the two names can be the last name of a
-    // version of the editor. Both stay.
+    // version of the editor. Both stay. The `later` name leads to the file that was in place at
+    // the link, which an editor can have put there after the write.
     if let Err(error) = fs::rename(&old, path) {
         return fail(
             "conflict",
             format!(
-                "{changed} The write could not be withdrawn ({error}). The other version is in \
-                 {}, and the file of the write also has the name {}.",
+                "{changed} The write could not be withdrawn ({error}). The file that the \
+                 command replaced has the name {}. The file that had the place of the ticket \
+                 after it also has the name {}.",
                 old.display(),
                 later.display()
             ),
         );
     }
+    let again = || "Read the ticket again.".to_owned();
     let end = match fs::read(&later) {
         Ok(written) if written == text.as_bytes() => match clean(&[&later]) {
-            left if left.is_empty() => "Read the ticket again.".to_owned(),
+            left if left.is_empty() => again(),
             left => left.trim_start().to_owned(),
         },
         Ok(_) => format!(
-            "A later edit of the withdrawn file is in {}.",
+            "The file that had the place of the ticket holds another text than the write. It \
+             has the name {}. Compare it with the ticket before you remove it.",
             later.display()
         ),
+        // Something else removed the file, so no name is left to tell.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => again(),
         Err(error) => format!(
-            "The withdrawn file is kept as {}, because the command could not read it ({error}).",
+            "The file that had the place of the ticket has the name {}. The command could not \
+             read it ({error}).",
             later.display()
         ),
     };
@@ -1412,35 +1455,31 @@ fn replace(path: &Path, text: &str, read: &[u8], pause: impl Fn(&str)) -> Outcom
 /// Writes a new file. The name must be free: a name left by a stopped process can be a link to a
 /// ticket, and `create_new` writes through no name that exists.
 ///
-/// A file that replaces the ticket `like` is open to its owner only, until it gets the name of
-/// the ticket. A copy of the ticket onto the new file brings what the platform copies with a
-/// file. On macOS that is the access control list and the extended attributes: the standard
-/// library copies them onto a file that exists. A test proves it, because the library does not
-/// promise it. Another new file gets the mode that the process gives to a new file.
-fn write_new(path: &Path, text: &str, like: Option<&Path>) -> io::Result<()> {
+/// A `private` file is open to its owner only: it replaces a ticket, and it gets the access mode
+/// of that ticket in the last step. Another new file gets the mode that the process gives to a
+/// new file.
+// ponytail: the new file gets the access mode of the ticket and nothing else of it. An access
+// control list, an extended attribute or a file flag needs a call that the standard library
+// does not have. A copy of the ticket onto the new file brings them on macOS, but the file is
+// then open with the mode of the ticket during the copy, and the copy goes through the name.
+// Keep them with the first dependency that has those calls.
+fn write_new(path: &Path, text: &str, private: bool) -> Outcome<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if like.is_some() {
+    if private {
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     }
-    let mut file = options.open(path)?;
-    let written = (|| {
-        if let Some(ticket) = like {
-            fs::copy(ticket, path)?;
-            // The copy also brought the access mode of the ticket.
-            #[cfg(unix)]
-            fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-            file.set_len(0)?;
-        }
-        file.write_all(text.as_bytes())?;
+    let mut file = options.open(path).map_err(io_error)?;
+    let written = file
+        .write_all(text.as_bytes())
         // The text is on the disk before its file gets the name of a ticket.
-        file.sync_all()
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    written
+        .and_then(|()| file.sync_all());
+    written.map_err(|error| {
+        let mut failure = io_error(error);
+        failure.message += &clean(&[path]);
+        failure
+    })
 }
 
 #[cfg(all(test, unix))]
