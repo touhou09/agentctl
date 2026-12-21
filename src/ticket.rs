@@ -901,6 +901,17 @@ mod tests {
                 "- step\n  ```\n  code\n## Comments\nT",
                 None,
             ),
+            // Its end line has at most three spaces, as outside a list.
+            (
+                "- step\n  ~~~\n  code\n   ~~~\n## Comments\nT",
+                "- step\n  ~~~\n  code\n   ~~~",
+                Some("T"),
+            ),
+            (
+                "- step\n  ~~~\n  code\n    ~~~\n## Comments\nT",
+                "- step\n  ~~~\n  code\n    ~~~\n## Comments\nT",
+                None,
+            ),
             // These lines do not start a fence.
             ("``` a`b\n## Comments\nT", "``` a`b", Some("T")),
             ("    ```\n## Comments\nT", "```", Some("T")),
@@ -922,6 +933,17 @@ mod tests {
             (
                 "1. ```\n   ## Comments\n   ```\n## Comments\nT",
                 "1. ```\n   ## Comments\n   ```",
+                Some("T"),
+            ),
+            // `+` is a list marker, and `)` ends the number of one.
+            (
+                "+ ```\n  ## Comments\n  ```\n## Comments\nT",
+                "+ ```\n  ## Comments\n  ```",
+                Some("T"),
+            ),
+            (
+                "1) ```\n   ## Comments\n   ```\n## Comments\nT",
+                "1) ```\n   ## Comments\n   ```",
                 Some("T"),
             ),
             (
@@ -949,6 +971,9 @@ mod tests {
         // Only a time with seconds starts a comment.
         let dated = format!("{time}\n\n### 2026-01-03\n\nText");
         assert_eq!(comment_count(Some(&dated)), 1);
+        // One space comes before the time, and only white space follows it.
+        let spaced = format!("{time} \t\n\n###  2026-01-03T00:00:00Z\n\n{time} x");
+        assert_eq!(comment_count(Some(&spaced)), 1);
         // Four spaces before a mark start no fenced code, also in the first line of a thread.
         let indented = format!("Body\n## Comments\n\n    ~~~\n\n{time}\nActual");
         assert_eq!(comment_count(split_body(&indented).1), 1);
@@ -1016,13 +1041,44 @@ mod tests {
         ] {
             assert_eq!(scalar(text), Some(value), "{text}");
         }
-        // A value in JSON form follows JSON. A whole number of more than 64 bits is a decimal
-        // number there, and a number that is too large is no value.
-        assert_eq!(
-            scalar("[18446744073709551616]"),
-            Some(json!([18_446_744_073_709_551_616.0]))
-        );
-        assert_eq!(scalar("[1e400]"), None);
-        assert_eq!(scalar("\"open"), None);
+        // In a value in JSON form, a number that a plain value keeps as text is text too, with
+        // each of its characters. A number inside a text of that value stays as it is.
+        for (text, value) in [
+            (
+                "[18446744073709551616, 18446744073709551615]",
+                json!(["18446744073709551616", u64::MAX]),
+            ),
+            (
+                "[-9223372036854775809, -9223372036854775808]",
+                json!(["-9223372036854775809", i64::MIN]),
+            ),
+            (
+                "[1e400, -1E+400, 1.5e3]",
+                json!(["1e400", "-1E+400", 1500.0]),
+            ),
+            (
+                "{\"1e400\": [2e400], \"text\": \"3e400 \\\" 4e400\"}",
+                json!({"1e400": ["2e400"], "text": "3e400 \" 4e400"}),
+            ),
+        ] {
+            assert_eq!(scalar(text), Some(value), "{text}");
+        }
+        // A text that is not JSON is no value, also with a number of that kind in it.
+        for text in [
+            "\"open",
+            "[007]",
+            "[1e]",
+            "[1.]",
+            "[-]",
+            "[00018446744073709551616]",
+            "[1e400",
+            "[NaN]",
+            "\"\\ud800\"",
+        ] {
+            assert_eq!(scalar(text), None, "{text}");
+        }
+        // Lists inside one another have a greatest depth.
+        let nested = |depth| scalar(&format!("{}{}", "[".repeat(depth), "]".repeat(depth)));
+        assert!(nested(127).is_some() && nested(128).is_none());
     }
 }
