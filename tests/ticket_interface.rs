@@ -991,7 +991,7 @@ fn the_fixture_and_mcp_entry_points_stay_without_ticket_access() {
     }
     // The help text names each ticket command, and no command that writes.
     let help = agentctl(&["--help"]);
-    for verb in ["projects", "list", "get", "children"] {
+    for verb in ["projects", "list", "get", "children", "ready", "tree"] {
         assert!(help.contains(&format!("agentctl ticket {verb}")), "{verb}");
     }
     for verb in ["create", "label", "comment", "move"] {
@@ -1691,4 +1691,87 @@ fn tree_gives_each_ticket_below_one_ticket_with_its_links() {
     // The root must have a file: an answer without it would look like an empty tree.
     store.refused(&["tree", "DEMO-99"], "not_found");
     store.refused(&["tree", "NONE-1"], "not_found");
+}
+
+// T11 and T15: count the outer block list and the containers around each result.
+fn depth_case(key: &str, block: bool, max: usize) {
+    let store = Store::new(&format!("depth-{key}-{block}"));
+    for depth in [max, max + 1] {
+        let prefix = if block { "\n  - " } else { " " };
+        let lists = format!(
+            "{key}:{prefix}{}{}\ncreated_at",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        store.seed(
+            "demo",
+            "DEMO-1",
+            &seeded(1, "todo", "[]").replace("created_at", &lists),
+        );
+        for args in [&["get", "DEMO-1", "--meta"][..], &["tree", "DEMO-1"][..]] {
+            if depth == max {
+                let answer = store.ok(args);
+                if args[0] == "get" {
+                    assert!(answer["meta"][key].is_array());
+                } else if key == "level" {
+                    assert!(answer["rows"][0][3].is_array());
+                }
+            } else {
+                store.refused(args, "invalid_ticket");
+            }
+        }
+    }
+}
+
+#[test]
+fn depth_of_block_lists_includes_the_list_itself() {
+    depth_case("deep", true, 124);
+}
+
+#[test]
+fn depth_of_tree_levels_includes_the_row() {
+    depth_case("level", false, 124);
+    depth_case("level", true, 123);
+}
+
+#[test]
+fn ready_counts_a_missing_dependency_as_blocked() {
+    let store = Store::new("missing-dependency");
+    store.seed(
+        "demo",
+        "DEMO-1",
+        &seeded(1, "todo", "[]").replace("created_at", "depends_on: \"[[DEMO-99]]\"\ncreated_at"),
+    );
+    let result = store.ok(&["ready", "demo"]);
+    assert_eq!(result["blocked"], 1);
+    assert_eq!(result["rows"], json!([]));
+}
+
+#[test]
+fn ready_keeps_numeric_looking_ids_and_refuses_non_text_dependencies() {
+    let store = Store::new("dependency-types");
+    let set = |fields: &str| {
+        store.seed(
+            "demo",
+            "DEMO-1",
+            &seeded(1, "todo", "[]").replace("created_at", &format!("{fields}\ncreated_at")),
+        )
+    };
+    for key in ["blocked_by", "depends_on"] {
+        for syntax in [" 1E-2", "\n  - 1E-2"] {
+            set(&format!("parent: \"\"\n{key}:{syntax}"));
+            assert_eq!(store.ok(&["ready", "demo"])["blocked"], 1);
+            let row = &store.ok(&["tree", "DEMO-1"])["rows"][0];
+            assert_eq!(row[4], Value::Null);
+            assert_eq!(
+                row[if key == "blocked_by" { 6 } else { 5 }],
+                json!(["1E-2"])
+            );
+        }
+        for bad in ["[5]", "true", "[null]"] {
+            set(&format!("{key}: {bad}"));
+            store.refused(&["ready", "demo"], "invalid_ticket");
+            store.refused(&["tree", "DEMO-1"], "invalid_ticket");
+        }
+    }
 }
