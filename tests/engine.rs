@@ -69,6 +69,7 @@ pr-list) ours=; [ "$STATE" = OPEN ] && [ "$base" = "$BASE" ] && ours=",{\"headRe
   echo "[{\"headRefOid\":\"f00d\",\"isCrossRepository\":true,\"number\":9,\"url\":\"https://github.invalid/fork/r/pull/9\"}$ours]";;
 pr-create) echo OPEN > "$FAKE/pr-state"; echo "$base" > "$FAKE/pr-base"; cp "$body" "$FAKE/pr-body.md"; echo "$url";;
 pr-edit) cp "$body" "$FAKE/pr-body.md"; echo "$url";;
+pr-merge) echo MERGED > "$FAKE/pr-state";;
 pr-view) [ "$STATE" = MERGED ] && tip=$MERGED
   echo "{\"baseRefName\":\"$BASE\",\"headRefOid\":\"$tip\",\"mergeable\":\"$MERGEABLE\",\"state\":\"$STATE\",\"statusCheckRollup\":$CHECKS}";;
 run-list) [ "$commit" = "$tip" ] || RUNS='[]'
@@ -1522,4 +1523,112 @@ fn git_does_not_leave_the_lab() {
     let ceiling = fs::read_to_string(lab.fake.join("ceiling")).unwrap();
     let target = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
     assert_eq!(Path::new(&ceiling), target);
+}
+
+/// With `auto_merge`, `run` merges only an open PR at the reviewed head, on the recorded base,
+/// with green checks, that GitHub can merge; `status` never merges.
+#[test]
+fn auto_merge_merges_only_an_open_green_mergeable_pr_at_its_head() {
+    let lab = Lab::new("auto-merge", "");
+    lab.settings(r#""auto_merge": "squash""#);
+    lab.gh("pr-view.sh", "MERGEABLE=CONFLICTING\n");
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(stderr(&output).contains("conflicts"), "{output:?}");
+    fs::remove_file(lab.fake.join("pr-view.sh")).unwrap();
+    assert_eq!(lab.status()["state"], "waiting for merge");
+
+    lab.gh(
+        "pr-view.sh",
+        "tip=0123456789012345678901234567890123456789\n",
+    );
+    assert!(blocked(&lab.run().1).contains("0123456789"));
+    fs::remove_file(lab.fake.join("pr-view.sh")).unwrap();
+    lab.gh("pr-base", "release");
+    assert!(blocked(&lab.run().1).contains("release"));
+    lab.gh("pr-base", "main");
+    lab.gh("checks.json", &format!("[{}]", check("test", "QUEUED", "")));
+    lab.config(r#""ci_seconds": 1,"#);
+    assert!(blocked(&lab.run().1).contains("did not finish"));
+    fs::remove_file(lab.fake.join("checks.json")).unwrap();
+    // GitHub has not computed whether the PR can merge: read again up to `ci_seconds`.
+    lab.gh("pr-view.sh", "MERGEABLE=UNKNOWN\n");
+    let (code, record) = lab.run();
+    assert_eq!((code, record["phase"].as_str()), (1, Some("merge")));
+    assert!(blocked(&record).contains("computed"), "{record:#}");
+    assert_eq!(lab.count("pr-merge"), 0);
+
+    let once = "[ -f \"$FAKE/computed\" ] || { touch \"$FAKE/computed\"; MERGEABLE=UNKNOWN; }\n";
+    lab.gh("pr-view.sh", once);
+    let (code, record) = lab.run();
+    assert_eq!(
+        (code, record["state"].as_str()),
+        (0, Some("done")),
+        "{record:#}"
+    );
+    assert_eq!(lab.count("pr-merge"), 1);
+    assert!(!lab.worktree().exists());
+    assert!(
+        fs::read_to_string(lab.ticket())
+            .unwrap()
+            .contains("state: \"completed\"")
+    );
+    let log = fs::read_to_string(lab.fake.join("gh.log")).unwrap();
+    let head = record["head"].as_str().unwrap();
+    let remote = lab.remote().display().to_string();
+    let call = format!("pr merge -R {remote} 1 --squash --match-head-commit {head}");
+    assert!(log.contains(&call), "{log}");
+    let forbidden = ["--auto", "--admin", "--delete-branch", "--approve"];
+    assert!(
+        !log.split_whitespace().any(|w| forbidden.contains(&w)),
+        "{log}"
+    );
+}
+
+/// The PR state after `gh pr merge` decides, not its exit code.
+#[test]
+fn a_merge_error_blocks_an_open_pr_and_closes_a_merged_one() {
+    let lab = Lab::new("auto-merge-error", "");
+    lab.settings(r#""auto_merge": "rebase""#);
+    lab.gh(
+        "pr-merge.sh",
+        "echo 'the base branch policy prohibits the merge' >&2; exit 1\n",
+    );
+    let (code, record) = lab.run();
+    assert_eq!((code, record["phase"].as_str()), (1, Some("merge")));
+    assert!(blocked(&record).contains("policy prohibits"), "{record:#}");
+    assert!(lab.worktree().exists());
+
+    let lost = "echo MERGED > \"$FAKE/pr-state\"; echo 'HTTP 502: Bad Gateway' >&2; exit 1\n";
+    lab.gh("pr-merge.sh", lost);
+    let (code, record) = lab.run();
+    assert_eq!(
+        (code, record["state"].as_str()),
+        (0, Some("done")),
+        "{record:#}"
+    );
+    assert_eq!(lab.count("pr-merge"), 2);
+    assert!(!lab.worktree().exists());
+    let log = fs::read_to_string(lab.fake.join("gh.log")).unwrap();
+    assert!(log.contains(" --rebase --match-head-commit "), "{log}");
+}
+
+#[test]
+fn an_unknown_auto_merge_or_one_without_ci_is_refused_before_any_write() {
+    for (name, fields) in [
+        ("auto-merge-bad", r#""auto_merge": "fast""#),
+        ("auto-merge-no-ci", r#""auto_merge": "squash", "ci": false"#),
+    ] {
+        let lab = Lab::new(name, "");
+        lab.settings(fields);
+        let output = lab.agentctl("run").output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("auto_merge"), "{output:?}");
+        assert!(!lab.worktree().exists() && lab.count("impl") == 0);
+        assert!(
+            fs::read_to_string(lab.ticket())
+                .unwrap()
+                .contains("state: todo")
+        );
+    }
 }

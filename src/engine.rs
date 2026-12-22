@@ -1,5 +1,6 @@
 //! `agentctl run` and `agentctl status`: one ticket from start to the merge, then close. See
-//! docs/engine.md. The engine never merges, approves or enables auto-merge.
+//! docs/engine.md. The engine merges only with `auto_merge`; it never approves or enables
+//! auto-merge.
 
 use crate::ai::{self, Agent};
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,10 @@ pub fn status(arg: &str) -> i32 {
         if view["state"] == "waiting for merge" {
             let pr = config.and_then(|config| pr_state(&record, &config));
             let (state, note) = pr.unwrap_or_else(|e| ("unknown", Some(e)));
+            let state = match state {
+                "mergeable" | "computing" => "waiting for merge",
+                state => state,
+            };
             (view["state"], view["note"]) = (json!(state), json!(note));
         }
         view
@@ -395,6 +400,9 @@ fn drive(arg: &str, retry: bool) -> Result<Record, String> {
         let path = record.ticket_path.display();
         return Err(format!("{arg} is not the ticket of this run ({path})"));
     }
+    // Without `.agentctl.json` the check step blocks later.
+    let way = settings(&record).map_or(Ok(None), |s| auto_merge(&s))?;
+    let mut computing: Option<Instant> = None;
     // A person updated the PR branch or resolved a conflict: `retry` checks the new HEAD again.
     let updated = retry && record.phase == "merge" && {
         let now = git(&record.worktree, &["rev-parse", "HEAD"]).ok();
@@ -449,15 +457,26 @@ fn drive(arg: &str, retry: bool) -> Result<Record, String> {
             "ready" => record.phase = "pr".into(),
             "pr" => pr(&mut record, &config, &file, &log)?,
             "ci" => ci(&mut record, &config)?,
-            "merge" => match pr_state(&record, &config)? {
-                ("merged", _) => close(&mut record)?,
-                ("blocked", reason) => record.blocked = reason,
-                ("ci", note) => {
+            "merge" => match (pr_state(&record, &config)?, way.as_deref()) {
+                (("merged", _), _) => close(&mut record)?,
+                (("blocked", reason), _) => record.blocked = reason,
+                (("ci", note), _) => {
                     eprintln!("agentctl: {}: {}", record.ticket, note.unwrap_or_default());
                     sleep(Duration::from_secs(config.poll_seconds));
                     record.phase = "ci".into();
                 }
-                (_, note) => {
+                (("mergeable", _), Some(way)) => merge(&mut record, &config, way)?,
+                (("computing", note), Some(_)) => {
+                    let note = note.unwrap_or_default();
+                    let since = computing.get_or_insert_with(Instant::now);
+                    if since.elapsed().as_secs() >= config.ci_seconds {
+                        record.blocked = Some(format!("{note} in {} s", config.ci_seconds));
+                    } else {
+                        eprintln!("agentctl: {}: {note}", record.ticket);
+                        sleep(Duration::from_secs(config.poll_seconds));
+                    }
+                }
+                ((_, note), _) => {
                     let (id, url) = (
                         &record.ticket,
                         record.pr["url"].as_str().unwrap_or_default(),
@@ -511,6 +530,22 @@ fn fail(record: &mut Record, reason: String) {
         record.fixes += 1;
         record.phase = "implement".into();
         record.feedback = Some(reason);
+    }
+}
+
+/// The `gh pr merge` way of `"auto_merge"`, or none: a person merges. It needs CI.
+fn auto_merge(settings: &Value) -> Result<Option<String>, String> {
+    match &settings["auto_merge"] {
+        Value::Null => Ok(None),
+        _ if settings["ci"] == false => {
+            Err(".agentctl.json: \"auto_merge\" needs CI; remove it or \"ci\": false".into())
+        }
+        Value::String(way) if ["squash", "merge", "rebase"].contains(&way.as_str()) => {
+            Ok(Some(way.clone()))
+        }
+        other => Err(format!(
+            ".agentctl.json: \"auto_merge\" is {other}, not \"squash\", \"merge\" or \"rebase\""
+        )),
     }
 }
 
@@ -1143,9 +1178,10 @@ fn ci(record: &mut Record, config: &Config) -> Result<(), String> {
     }
 }
 
-/// The PR in phase merge, read as in phase ci: `waiting for merge` (with a note when it
-/// conflicts), `ci` when its checks are no longer green, `merged` at the reviewed commit into the
-/// recorded base, or `blocked` with the reason.
+/// The PR in phase merge, read as in phase ci: `mergeable`, `computing` while GitHub has not
+/// computed that, `waiting for merge` with a note when it conflicts, `ci` when its checks are no
+/// longer green, `merged` at the reviewed commit into the recorded base, or `blocked` with the
+/// reason.
 fn pr_state(record: &Record, config: &Config) -> Result<(&'static str, Option<String>), String> {
     let off = settings(record)?["ci"] == false;
     let url = push_url(&record.repo, &record.remote)?;
@@ -1168,13 +1204,17 @@ fn pr_state(record: &Record, config: &Config) -> Result<(&'static str, Option<St
             let note = format!("the checks are no longer green: {}", names.join(", "));
             ("ci", Some(note))
         }
-        (Some("OPEN"), _) => {
-            let conflict = pr["mergeable"] == "CONFLICTING";
-            (
+        (Some("OPEN"), _) => match pr["mergeable"].as_str() {
+            Some("MERGEABLE") => ("mergeable", None),
+            Some("CONFLICTING") => (
                 "waiting for merge",
-                conflict.then(|| "the PR conflicts with its base".into()),
-            )
-        }
+                Some("the PR conflicts with its base".into()),
+            ),
+            _ => (
+                "computing",
+                Some("GitHub has not computed whether the PR can merge".into()),
+            ),
+        },
         (Some("MERGED"), false) => blocked(format!(
             "the PR was merged at {at}, not at the reviewed commit {head}; nothing closed"
         )),
@@ -1185,6 +1225,28 @@ fn pr_state(record: &Record, config: &Config) -> Result<(&'static str, Option<St
         (Some("MERGED"), _) => ("merged", None),
         _ => blocked(format!("the PR is {}, not merged", pr["state"])),
     })
+}
+
+/// `gh pr merge` at the reviewed head, then the PR read again: its state decides, not the exit
+/// code. Merged: close. Still open: `blocked` with the answer of `gh`.
+fn merge(record: &mut Record, config: &Config, way: &str) -> Result<(), String> {
+    let url = push_url(&record.repo, &record.remote)?;
+    let (number, head) = (record.pr["number"].to_string(), record.head.clone());
+    let (flag, head) = (format!("--{way}"), head.unwrap_or_default());
+    eprintln!("agentctl: {}: gh pr merge {number} {flag}", record.ticket);
+    let args = ["pr", "merge", &number, &flag, "--match-head-commit", &head];
+    let answer = gh(record, config, &url, &args).unwrap_or_else(|error| error);
+    match pr_state(record, config)? {
+        ("merged", _) => close(record),
+        ("blocked", reason) => {
+            record.blocked = reason;
+            Ok(())
+        }
+        _ => block(
+            record,
+            format!("the PR is still open after `gh pr merge`: {answer}"),
+        ),
+    }
 }
 
 /// After the merge: ticket `completed` unless a person canceled it or changed its items, the
