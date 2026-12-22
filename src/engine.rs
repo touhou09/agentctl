@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,9 @@ const CHANGED: &str = "the acceptance items changed since start";
 const ACCEPTANCE: [&str; 4] = ["Acceptance", "인수 조건", "완료 조건", "확인 방법"];
 const IMPLEMENT: &str = include_str!("../prompts/implement.md");
 const REVIEW: &str = include_str!("../prompts/review.md");
+/// Runs gh; on failure its stderr goes to stdout, so the error reaches the person.
+const GH: &str =
+    r#"exec 3>&1; e=$("$@" 2>&1 >&3 3>&-); s=$?; [ $s = 0 ] || printf '%s\n' "$e"; exit $s"#;
 const BASH: [&str; 22] = [
     "git add",
     "git commit",
@@ -76,6 +79,7 @@ struct Config {
     tickets: String,
     gh: String,
     ci_seconds: u64,
+    poll_seconds: u64,
     max_ticket_tokens: u64,
     implementer: Agent,
     reviewer: Agent,
@@ -107,7 +111,7 @@ pub fn status(arg: &str) -> i32 {
         let mut view = view(&record);
         if view["state"] == "waiting for merge" {
             let pr = config.and_then(|config| pr_state(&record, &config));
-            let (state, note) = pr.unwrap_or_else(|e| ("waiting for merge", Some(e)));
+            let (state, note) = pr.unwrap_or_else(|e| ("unknown", Some(e)));
             (view["state"], view["note"]) = (json!(state), json!(note));
         }
         view
@@ -202,6 +206,10 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let temporary = path.with_file_name(unique);
     File::create_new(&temporary)
         .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| match fs::metadata(path) {
+            Ok(old) => fs::set_permissions(&temporary, old.permissions()),
+            Err(_) => Ok(()),
+        })
         .and_then(|()| fs::rename(&temporary, path))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
@@ -211,7 +219,7 @@ fn config() -> Result<Config, String> {
     let path = std::env::var("AGENTCTL_ENGINE_CONFIG")
         .unwrap_or_else(|_| format!("{home}/.config/agentctl/engine.json"));
     let mut config = json!({"tickets": "~/tickets", "max_ticket_tokens": 6_000_000,
-        "gh": "gh", "ci_seconds": 3600,
+        "gh": "gh", "ci_seconds": 3600, "poll_seconds": 15,
         "implementer": {"command": "claude", "model": "claude-opus-5-5",
                         "max_tokens": 3_000_000, "max_seconds": 1800},
         "reviewer": {"command": "codex", "model": "gpt-6.3-astra",
@@ -311,9 +319,10 @@ fn new_record(config: &Config, arg: &str, id: &str) -> Result<Record, String> {
     let upstream = |key: &str| git(&repo, &["config", &format!("branch.{current}.{key}")]);
     let remote = upstream("remote").unwrap_or_default();
     let merge = upstream("merge").unwrap_or_default();
-    if !remote.is_empty() {
-        git(&repo, &["fetch", "--quiet", &remote])?;
+    if remote.is_empty() || merge.is_empty() {
+        return Err(format!("{current:?} has no upstream; set one first"));
     }
+    git(&repo, &["fetch", "--quiet", &remote])?;
     if let Ok(behind) = git(&repo, &["rev-list", "--count", "HEAD..@{upstream}"])
         && behind != "0"
     {
@@ -321,6 +330,7 @@ fn new_record(config: &Config, arg: &str, id: &str) -> Result<Record, String> {
             "HEAD is {behind} commits behind its upstream; update it first"
         ));
     }
+    push_url(&repo, &remote)?;
     let branch = format!("agentctl/{}", id.to_lowercase());
     if git(
         &repo,
@@ -433,6 +443,10 @@ fn drive(arg: &str, retry: bool) -> Result<Record, String> {
             "merge" => match pr_state(&record, &config)? {
                 ("merged", _) => close(&mut record)?,
                 ("blocked", reason) => record.blocked = reason,
+                ("ci", note) => {
+                    eprintln!("agentctl: {}: {}", record.ticket, note.unwrap_or_default());
+                    record.phase = "ci".into();
+                }
                 (_, note) => {
                     let (id, url) = (
                         &record.ticket,
@@ -624,6 +638,12 @@ fn implement(record: &mut Record, config: &Config, log: &Path) -> Result<(), Str
     if let Some(reason) = run.failure() {
         return block(record, reason);
     }
+    let head = git(&record.worktree, &["rev-parse", "HEAD"])?;
+    if record.feedback.is_some() && record.head.as_deref() == Some(head.as_str()) {
+        record.phase = "check".into();
+        let end = tail(&run.text, 300);
+        return block(record, format!("the fix made no commit: {end}"));
+    }
     // The first `{` where an object with `A1` starts; text after it does not matter.
     let evidence = run.text.match_indices('{').find_map(|(at, _)| {
         let mut values = serde_json::Deserializer::from_str(&run.text[at..]).into_iter::<Value>();
@@ -649,7 +669,6 @@ fn implement(record: &mut Record, config: &Config, log: &Path) -> Result<(), Str
         ));
     }
     faults.extend(changes(record)?);
-    let head = git(&record.worktree, &["rev-parse", "HEAD"])?;
     if faults.is_empty() {
         (record.head, record.evidence, record.feedback) = (Some(head), evidence, None);
         record.phase = "check".into();
@@ -670,18 +689,11 @@ fn check(record: &mut Record, log: &Path) -> Result<(), String> {
     let head = git(&record.worktree, &["rev-parse", "HEAD"])?;
     let (mut results, mut failure) = (Vec::new(), None);
     for command in &commands {
-        let mut output = String::new();
-        let argv = ["sh", "-c", &format!("exec 2>&1\n{command}")].map(String::from);
-        let outcome = ai::supervise(&argv, &record.worktree, seconds, log, |line| {
-            output.extend(line.map(|line| format!("{line}\n")));
-            None
-        })?;
+        let argv = ["sh", "-c", &format!("exec 2>&1\n{command}")];
+        let (output, why, outcome) = supervised(&argv, &record.worktree, seconds, log)?;
         results.push(json!({"command": command, "exit": outcome.exit, "seconds": outcome.seconds}));
-        if outcome.exit != Some(0) || outcome.stopped.is_some() {
-            let tail = tail(&output);
-            let why = outcome
-                .stopped
-                .unwrap_or(format!("exit {:?}", outcome.exit));
+        if let Some(why) = why {
+            let tail = tail(&output, 3000);
             failure = Some(format!(
                 "check `{command}` failed ({why}). Output tail:\n{tail}"
             ));
@@ -743,7 +755,7 @@ fn review(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Resu
         .unwrap_or_default()
         .trim_matches(['*', '`'])
         .to_owned();
-    let findings: Vec<&str> = lines.filter(|line| line.starts_with("- ")).collect();
+    let findings: Vec<&str> = lines.filter(|line| item(line)).collect();
     let models: Vec<&String> = run.models.iter().collect();
     record.review =
         json!({"head": head, "verdict": verdict, "findings": findings, "models": models});
@@ -793,29 +805,77 @@ fn write_pr(record: &Record, file: &Path) -> Result<(), String> {
     write_atomic(&file.with_extension("pr-body.md"), &body)
 }
 
-fn tail(text: &str) -> &str {
-    &text[text.floor_char_boundary(text.len().saturating_sub(3000))..]
+/// A list item: `-`, `*`, or a number with `.` or `)`, then a space or the end of the line.
+fn item(line: &str) -> bool {
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    let rest = if rest.len() < line.len() {
+        rest.strip_prefix(['.', ')'])
+    } else {
+        rest.strip_prefix(['-', '*'])
+    };
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
-/// Runs `gh` in the repository. `gh pr checks` exits 1 or 8 while it prints the checks, so
-/// JSON on stdout counts as an answer.
-fn gh(record: &Record, config: &Config, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new(&config.gh);
-    let output = command
-        .args(args)
-        .current_dir(&record.repo)
-        .stdin(Stdio::null());
-    let output = output.output().map_err(|e| format!("{}: {e}", config.gh))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if output.status.success() || serde_json::from_str::<Value>(&stdout).is_ok() {
-        return Ok(stdout);
+fn tail(text: &str, chars: usize) -> &str {
+    &text[text.floor_char_boundary(text.len().saturating_sub(chars))..]
+}
+
+/// Runs `argv` under [`ai::supervise`]: its output, and why it failed if it did.
+fn supervised(
+    argv: &[&str],
+    dir: &Path,
+    seconds: u64,
+    log: &Path,
+) -> Result<(String, Option<String>, ai::Outcome), String> {
+    let mut output = String::new();
+    let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+    let outcome = ai::supervise(&argv, dir, seconds, log, |line| {
+        output.extend(line.map(|line| format!("{line}\n")));
+        None
+    })?;
+    let failed = outcome.exit != Some(0) || outcome.stopped.is_some();
+    let why = failed.then(|| {
+        outcome
+            .stopped
+            .clone()
+            .unwrap_or(format!("exit {:?}", outcome.exit))
+    });
+    Ok((output, why, outcome))
+}
+
+/// The one push URL of `remote`: the repository of the push and of every `gh` call.
+fn push_url(repo: &Path, remote: &str) -> Result<String, String> {
+    let urls = git(repo, &["remote", "get-url", "--push", "--all", remote])?;
+    match urls.lines().collect::<Vec<_>>()[..] {
+        [url] => Ok(url.to_owned()),
+        _ => Err(format!("{remote:?} has no single push URL: {urls:?}")),
     }
-    let error = String::from_utf8_lossy(&output.stderr);
-    Err(format!("gh {} {}: {}", args[0], args[1], error.trim()))
 }
 
-fn gh_json(record: &Record, config: &Config, args: &[&str]) -> Result<Value, String> {
-    serde_json::from_str(&gh(record, config, args)?).map_err(|e| format!("gh {}: {e}", args[1]))
+/// Runs `gh` for the repository at `url`, under the supervisor with a time limit of 120 s.
+fn gh(record: &Record, config: &Config, url: &str, args: &[&str]) -> Result<String, String> {
+    let repo = if args[0] == "repo" {
+        vec![url]
+    } else {
+        vec!["-R", url]
+    };
+    let program = ["sh", "-c", GH, "sh", &config.gh];
+    let argv = [&program[..], &args[..2], &repo, &args[2..]].concat();
+    let (output, why, _) = supervised(&argv, &record.repo, 120, Path::new("/dev/null"))?;
+    match why {
+        None => Ok(output),
+        Some(why) => Err(format!(
+            "gh {} {} ({why}): {}",
+            args[0],
+            args[1],
+            tail(output.trim(), 3000)
+        )),
+    }
+}
+
+fn gh_json(record: &Record, config: &Config, url: &str, args: &[&str]) -> Result<Value, String> {
+    let output = gh(record, config, url, args)?;
+    serde_json::from_str(&output).map_err(|e| format!("gh {}: {e}", args[1]))
 }
 
 /// Pushes the reviewed commit and opens the PR, or takes the open PR of the branch.
@@ -824,14 +884,17 @@ fn pr(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Result<(
         record.phase = "check".into();
         return Ok(());
     }
-    let settings = match settings(record) {
-        Ok(settings) => settings,
+    let found = settings(record).and_then(|s| Ok((s, push_url(&record.repo, &record.remote)?)));
+    let (settings, url) = match found {
+        Ok(found) => found,
         Err(error) => return block(record, error),
     };
-    if record.remote.is_empty() || record.base_branch.is_empty() {
-        return block(record, "the base branch had no upstream at start".into());
-    }
-    let visibility = gh_json(record, config, &["repo", "view", "--json", "visibility"])?;
+    let visibility = gh_json(
+        record,
+        config,
+        &url,
+        &["repo", "view", "--json", "visibility"],
+    )?;
     let visibility = &visibility["visibility"];
     if visibility != "PRIVATE" && settings["public"] != true {
         return block(
@@ -849,62 +912,55 @@ fn pr(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Result<(
         "-c",
         "exec 2>&1; exec git push \"$@\"",
         "sh",
-        &record.remote,
+        &url,
         &refspec,
     ];
     let seconds = settings["check_seconds"].as_u64().unwrap_or(600);
-    let mut output = String::new();
-    let argv = push.map(String::from);
-    let outcome = ai::supervise(&argv, &record.worktree, seconds, log, |line| {
-        output.extend(line.map(|line| format!("{line}\n")));
-        None
-    })?;
-    if outcome.exit != Some(0) || outcome.stopped.is_some() {
-        let why = outcome
-            .stopped
-            .unwrap_or(format!("exit {:?}", outcome.exit));
-        return block(record, format!("push refused ({why}):\n{}", tail(&output)));
+    let (output, why, _) = supervised(&push, &record.worktree, seconds, log)?;
+    if let Some(why) = why {
+        let output = tail(&output, 3000);
+        return block(record, format!("push refused ({why}):\n{output}"));
     }
-    let branch = record.branch.clone();
+    let (branch, base) = (record.branch.clone(), record.base_branch.clone());
     let list = [
         "pr",
         "list",
         "--head",
         &branch,
+        "--base",
+        &base,
         "--state",
         "open",
         "--json",
-        "number,url,headRefOid",
+        "number,url,headRefOid,isCrossRepository",
     ];
-    let body = file
-        .with_extension("pr-body.md")
-        .to_string_lossy()
-        .into_owned();
-    let mut found = gh_json(record, config, &list)?;
-    if let Some(number) = found[0]["number"].as_u64() {
-        gh(
-            record,
-            config,
-            &["pr", "edit", &number.to_string(), "--body-file", &body],
-        )?;
-    } else {
+    let ours = |list: Value| {
+        let mut prs = list.as_array().cloned().unwrap_or_default().into_iter();
+        prs.find(|pr| pr["isCrossRepository"] == false)
+            .unwrap_or_default()
+    };
+    let body = file.with_extension("pr-body.md");
+    let body = body.to_string_lossy();
+    let mut found = ours(gh_json(record, config, &url, &list)?);
+    let open = !found.is_null();
+    if !open {
         let title = fs::read_to_string(file.with_extension("pr-title.txt"));
         let title = title.map_err(|e| e.to_string())?;
-        let (base, title) = (&record.base_branch, title.trim());
         let create = [
+            "pr",
+            "create",
             "--head",
             &branch,
             "--base",
-            base,
+            &base,
             "--title",
-            title,
+            title.trim(),
             "--body-file",
             &body,
         ];
-        gh(record, config, &[&["pr", "create"], &create[..]].concat())?;
-        found = gh_json(record, config, &list)?;
+        gh(record, config, &url, &create)?;
+        found = ours(gh_json(record, config, &url, &list)?);
     }
-    let found = found.get(0).cloned().unwrap_or_default();
     record.pr = json!({"number": found["number"], "url": found["url"]});
     if found["number"].is_null() || found["headRefOid"] != head.as_str() {
         let shown = &found["headRefOid"];
@@ -912,6 +968,15 @@ fn pr(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Result<(
             record,
             format!("the PR head is {shown}, not the reviewed commit {head}"),
         );
+    }
+    if open {
+        let number = found["number"].to_string();
+        gh(
+            record,
+            config,
+            &url,
+            &["pr", "edit", &number, "--body-file", &body],
+        )?;
     }
     eprintln!(
         "agentctl: {}: PR {}",
@@ -922,151 +987,196 @@ fn pr(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Result<(
     Ok(())
 }
 
+/// The PR and its checks in one read, and the workflow runs of its head: a run that has not
+/// completed is a pending check. Each check gets a verdict: pass, pending or fail.
+fn read_ci(record: &Record, config: &Config, url: &str) -> Result<(Value, Vec<Value>), String> {
+    let number = record.pr["number"].to_string();
+    let fields = "state,headRefOid,mergeable,baseRefName,statusCheckRollup";
+    let pr = gh_json(
+        record,
+        config,
+        url,
+        &["pr", "view", &number, "--json", fields],
+    )?;
+    let head = pr["headRefOid"].as_str().unwrap_or_default();
+    let fields = "databaseId,status,conclusion";
+    let runs = gh_json(
+        record,
+        config,
+        url,
+        &["run", "list", "--commit", head, "--json", fields],
+    )?;
+    let rollup = pr["statusCheckRollup"].as_array().into_iter().flatten();
+    let mut checks: Vec<Value> = rollup
+        .map(|c| {
+            let done = c["status"].as_str().is_none_or(|s| s == "COMPLETED");
+            let result = c["conclusion"].as_str().filter(|s| !s.is_empty());
+            let verdict = match result.or(c["state"].as_str()) {
+                _ if !done => "pending",
+                Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => "pass",
+                Some("PENDING" | "EXPECTED") => "pending",
+                _ => "fail",
+            };
+            let (name, link) = (c.get("name"), c.get("detailsUrl"));
+            json!({"name": name.unwrap_or(&c["context"]), "verdict": verdict,
+                   "link": link.unwrap_or(&c["targetUrl"])})
+        })
+        .collect();
+    let runs = runs.as_array().into_iter().flatten();
+    checks.extend(
+        runs.filter(|r| r["status"] != "completed")
+            .map(|r| json!({"name": format!("run {}", r["databaseId"]), "verdict": "pending"})),
+    );
+    Ok((pr, checks))
+}
+
+fn named<'a>(checks: &'a [Value], verdict: &str) -> Vec<&'a str> {
+    let picked = checks.iter().filter(|c| c["verdict"] == verdict);
+    picked.filter_map(|c| c["name"].as_str()).collect()
+}
+
+/// Every check passed, and there is one unless CI is off.
+fn green(checks: &[Value], off: bool) -> bool {
+    checks.iter().all(|c| c["verdict"] == "pass") && (off || !checks.is_empty())
+}
+
 /// Waits for the checks of the PR head; no AI runs while it waits. A failure with a log goes to
-/// the implementer as a fix.
+/// the implementer as a fix. A `gh` error is tried again until the time limit.
 fn ci(record: &mut Record, config: &Config) -> Result<(), String> {
-    let off = match settings(record) {
-        Ok(settings) => settings["ci"] == false,
+    let found = settings(record).and_then(|s| Ok((s, push_url(&record.repo, &record.remote)?)));
+    let (off, url) = match found {
+        Ok((settings, url)) => (settings["ci"] == false, url),
         Err(error) => return block(record, error),
     };
-    let (number, head) = (
-        record.pr["number"].to_string(),
-        record.head.clone().unwrap_or_default(),
-    );
+    let head = record.head.clone().unwrap_or_default();
     let (start, appear) = (Instant::now(), config.ci_seconds.min(120));
     loop {
-        let pr = gh_json(
-            record,
-            config,
-            &["pr", "view", &number, "--json", "headRefOid"],
-        )?;
-        if pr["headRefOid"] != head.as_str() {
-            let moved = &pr["headRefOid"];
-            return block(
-                record,
-                format!("the PR head moved to {moved}; reviewed: {head}"),
-            );
-        }
-        let listed = gh_json(
-            record,
-            config,
-            &["pr", "checks", &number, "--json", "name,bucket,link"],
-        );
-        let checks = listed
-            .as_ref()
-            .map_or(Vec::new(), |l| l.as_array().cloned().unwrap_or_default());
-        let named = |pick: fn(&str) -> bool| -> Vec<&Value> {
-            checks
-                .iter()
-                .filter(|c| pick(c["bucket"].as_str().unwrap_or_default()))
-                .collect()
-        };
-        let pending = named(|b| b == "pending");
-        let failed = named(|b| !["pass", "skipping", "pending"].contains(&b));
+        let read = read_ci(record, config, &url);
         let waited = start.elapsed().as_secs();
-        record.ci = json!({"head": head, "passed": false, "checks": checks});
-        if checks.is_empty() && !off && waited >= appear {
-            let error = listed.err().unwrap_or_default();
-            return block(
-                record,
-                format!("no checks appeared within {appear} s. {error}"),
-            );
-        } else if checks.is_empty() && off
-            || !checks.is_empty() && pending.is_empty() && failed.is_empty()
-        {
-            record.ci["passed"] = json!(true);
-            record.phase = "merge".into();
-            return Ok(());
-        } else if !checks.is_empty() && pending.is_empty() {
-            let names: Vec<&str> = failed.iter().filter_map(|c| c["name"].as_str()).collect();
-            let runs: std::collections::BTreeSet<&str> = failed
-                .iter()
-                .filter_map(|c| {
-                    c["link"]
-                        .as_str()?
-                        .split("/actions/runs/")
-                        .nth(1)?
-                        .split('/')
-                        .next()
-                })
-                .collect();
-            let log: String = runs
-                .iter()
-                .filter_map(|id| gh(record, config, &["run", "view", id, "--log-failed"]).ok())
-                .collect();
-            let names = names.join(", ");
-            if log.trim().is_empty() {
+        match read {
+            Err(error) if waited >= config.ci_seconds => return block(record, error),
+            Err(error) => eprintln!("agentctl: {}: {error}; trying again", record.ticket),
+            Ok((pr, _)) if pr["headRefOid"] != head.as_str() => {
+                let moved = &pr["headRefOid"];
                 return block(
                     record,
-                    format!("CI failed without a log (did the job start?): {names}"),
+                    format!("the PR head moved to {moved}; reviewed: {head}"),
                 );
             }
-            fail(
-                record,
-                format!("CI failed at {head}: {names}. Log tail:\n{}", tail(&log)),
-            );
-            return Ok(());
-        } else if waited >= config.ci_seconds {
-            let names: Vec<&str> = pending.iter().filter_map(|c| c["name"].as_str()).collect();
-            let limit = config.ci_seconds;
-            return block(
-                record,
-                format!("CI did not finish in {limit} s: {}", names.join(", ")),
-            );
+            Ok((_, checks)) => {
+                record.ci = json!({"head": head, "passed": false, "checks": checks});
+                let (pending, failed) = (named(&checks, "pending"), named(&checks, "fail"));
+                if green(&checks, off) {
+                    record.ci["passed"] = json!(true);
+                    record.phase = "merge".into();
+                    return Ok(());
+                } else if checks.is_empty() && waited >= appear {
+                    return block(record, format!("no checks appeared within {appear} s"));
+                } else if !checks.is_empty() && pending.is_empty() {
+                    let links = checks.iter().filter(|c| c["verdict"] == "fail");
+                    let runs: std::collections::BTreeSet<&str> = links
+                        .filter_map(|c| {
+                            let link = c["link"].as_str()?;
+                            link.split("/actions/runs/").nth(1)?.split('/').next()
+                        })
+                        .collect();
+                    let log: String = runs
+                        .iter()
+                        .filter_map(|id| {
+                            gh(record, config, &url, &["run", "view", id, "--log-failed"]).ok()
+                        })
+                        .collect();
+                    let names = failed.join(", ");
+                    if log.trim().is_empty() {
+                        return block(
+                            record,
+                            format!("CI failed without a log (did the job start?): {names}"),
+                        );
+                    }
+                    let log = tail(&log, 3000);
+                    fail(
+                        record,
+                        format!("CI failed at {head}: {names}. Log tail:\n{log}"),
+                    );
+                    return Ok(());
+                } else if waited >= config.ci_seconds {
+                    let limit = config.ci_seconds;
+                    let names = pending.join(", ");
+                    return block(record, format!("CI did not finish in {limit} s: {names}"));
+                }
+            }
         }
-        sleep(Duration::from_secs(15));
+        sleep(Duration::from_secs(config.poll_seconds));
     }
 }
 
-/// The PR in phase merge: `waiting for merge` (with a note when it conflicts), `merged` at the
-/// reviewed commit, or `blocked` with the reason.
+/// The PR in phase merge, read as in phase ci: `waiting for merge` (with a note when it
+/// conflicts), `ci` when its checks are no longer green, `merged` at the reviewed commit into the
+/// recorded base, or `blocked` with the reason.
 fn pr_state(record: &Record, config: &Config) -> Result<(&'static str, Option<String>), String> {
-    let number = record.pr["number"].to_string();
-    let fields = "state,headRefOid,mergeable";
-    let pr = gh_json(record, config, &["pr", "view", &number, "--json", fields])?;
+    let off = settings(record)?["ci"] == false;
+    let url = push_url(&record.repo, &record.remote)?;
+    let (pr, checks) = read_ci(record, config, &url)?;
     let head = record.head.as_deref().unwrap_or_default();
-    Ok(match pr["state"].as_str() {
-        Some("OPEN") => {
+    let (at, base) = (&pr["headRefOid"], &pr["baseRefName"]);
+    let blocked = |reason: String| ("blocked", Some(reason));
+    Ok(match (pr["state"].as_str(), at == head) {
+        (Some("OPEN"), false) => blocked(format!("the PR head moved to {at}; reviewed: {head}")),
+        (Some("OPEN"), _) if !green(&checks, off) => {
+            let names = [named(&checks, "pending"), named(&checks, "fail")].concat();
+            let note = format!("the checks are no longer green: {}", names.join(", "));
+            ("ci", Some(note))
+        }
+        (Some("OPEN"), _) => {
             let conflict = pr["mergeable"] == "CONFLICTING";
             (
                 "waiting for merge",
                 conflict.then(|| "the PR conflicts with its base".into()),
             )
         }
-        Some("MERGED") if pr["headRefOid"] == head => ("merged", None),
-        Some("MERGED") => (
-            "blocked",
-            Some(format!(
-                "the PR was merged at {}, not at the reviewed commit {head}; nothing closed",
-                pr["headRefOid"]
-            )),
-        ),
-        _ => (
-            "blocked",
-            Some(format!("the PR is {}, not merged", pr["state"])),
-        ),
+        (Some("MERGED"), false) => blocked(format!(
+            "the PR was merged at {at}, not at the reviewed commit {head}; nothing closed"
+        )),
+        (Some("MERGED"), _) if base != record.base_branch.as_str() => blocked(format!(
+            "the PR was merged into {base}, not into {}; nothing closed",
+            record.base_branch
+        )),
+        (Some("MERGED"), _) => ("merged", None),
+        _ => blocked(format!("the PR is {}, not merged", pr["state"])),
     })
 }
 
-/// After the merge: ticket `completed`, clean worktree removed, local branch deleted when its
-/// tip is the merged head. Each step is safe to repeat; the remote branch stays.
+/// After the merge: ticket `completed` unless a person canceled it or changed its items, the
+/// worktree removed when it is ours, at the merged head and clean (ignored files go with it), the
+/// local branch deleted when its tip is the merged head. Each step is safe to repeat; the remote
+/// branch stays.
 fn close(record: &mut Record) -> Result<(), String> {
-    set_state(&record.ticket_path, "completed")?;
+    let (_, ticket) = read_ticket(&record.ticket_path)?;
+    let id = &record.ticket;
+    if ticket.state == "canceled" {
+        eprintln!("agentctl: {id}: the ticket is canceled; its file is left as it is");
+    } else if ticket.criteria != record.criteria {
+        eprintln!("agentctl: {id}: {CHANGED}; the ticket file is left as it is");
+    } else if ticket.state != "completed" {
+        set_state(&record.ticket_path, "completed")?;
+    }
     if record.worktree.exists() {
-        let dirty = git(
-            &record.worktree,
-            &["status", "--porcelain", "--untracked-files=all"],
-        )?;
-        if !dirty.is_empty() {
-            return block(
-                record,
-                format!("the worktree is kept: uncommitted changes:\n{dirty}"),
-            );
+        let now = git(&record.worktree, &["rev-parse", "HEAD"]).ok();
+        let status = ["status", "--porcelain", "--untracked-files=all"];
+        let kept = foreign(record)
+            .or_else(|| {
+                (now != record.head).then(|| format!("its HEAD {now:?} is not the merged commit"))
+            })
+            .or_else(|| match git(&record.worktree, &status) {
+                Ok(dirty) if dirty.is_empty() => None,
+                Ok(dirty) => Some(format!("uncommitted changes:\n{dirty}")),
+                Err(error) => Some(error),
+            });
+        if let Some(reason) = kept {
+            return block(record, format!("the worktree is kept: {reason}"));
         }
-        git(
-            &record.repo,
-            &["worktree", "remove", &record.worktree.to_string_lossy()],
-        )?;
+        let worktree = record.worktree.to_string_lossy();
+        git(&record.repo, &["worktree", "remove", &worktree])?;
     }
     let (branch, head) = (
         format!("refs/heads/{}", record.branch),
@@ -1079,8 +1189,10 @@ fn close(record: &mut Record) -> Result<(), String> {
                 format!("{branch} is kept: its tip {tip} is not the merged {head}"),
             );
         }
-        // Deletes only while the tip is still the merged head; a squash merge refuses `branch -d`.
-        git(&record.repo, &["update-ref", "-d", &branch, &head])?;
+        // Git refuses while a worktree uses the branch; a squash merge refuses `branch -d`.
+        if let Err(error) = git(&record.repo, &["branch", "-D", &record.branch]) {
+            return block(record, error);
+        }
     }
     record.phase = "done".into();
     Ok(())

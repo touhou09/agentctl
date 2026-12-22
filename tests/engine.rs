@@ -39,36 +39,56 @@ printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"
   '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":40,"output_tokens":7}}'
 "#;
 
-// Answers like gh 2.87 (`pr checks --json` prints the checks and exits 1 on a failure). Logs each
-// call, counts each subcommand, and sources `$FAKE/<sub>-<n>.sh` if it exists. The PR is
-// `$FAKE/pr-state` (OPEN, CLOSED or MERGED); its head is the remote branch.
+// Answers like gh 2.87, for the bare repository that `-R <url>` (or `repo view <url>`) names, and
+// fails without one. Logs each call, counts each subcommand, and sources `$FAKE/<sub>.sh` and
+// `$FAKE/<sub>-<n>.sh` if they exist. The PR is `$FAKE/pr-state` (OPEN, CLOSED or MERGED); its
+// head is the branch in that repository. The k-th head of the branch has the checks in
+// `$FAKE/checks-<k>.json`, else `$FAKE/checks.json`, else one passed check. `run list` knows the
+// runs of the head only. `pr list` also gives a PR of a fork with the same branch name.
 const FAKE_GH: &str = r#"#!/bin/sh
 echo "$*" >> "$FAKE/gh.log"
 sub="$1-$2"; n=$(($(cat "$FAKE/$sub.n" 2>/dev/null || echo 0) + 1)); echo $n > "$FAKE/$sub.n"
-while [ $# -gt 0 ]; do case "$1" in --body-file) body=$2;; --base) base=$2;; esac; shift; done
-tip=$(git --git-dir="$FAKE/../remote.git" rev-parse -q --verify refs/heads/agentctl/demo-1)
+R=$3; [ "$R" = -R ] && R=$4
+[ -d "$R/refs" ] || { echo "fake gh: no repository at '$R'" >&2; exit 1; }
+while [ $# -gt 0 ]; do case "$1" in --body-file) body=$2;; --base) base=$2;; --commit) commit=$2;; esac; shift; done
+tip=$(git --git-dir="$R" rev-parse -q --verify refs/heads/agentctl/demo-1)
+[ -z "$tip" ] || grep -qx "$tip" "$FAKE/tips" 2>/dev/null || echo "$tip" >> "$FAKE/tips"
+k=$(grep -nx "$tip" "$FAKE/tips" 2>/dev/null | cut -d: -f1)
+first() { for f; do [ -f "$f" ] && { cat "$f"; return; }; done; return 1; }
+CHECKS=$(first "$FAKE/checks-$k.json" "$FAKE/checks.json" || echo '[{"__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.invalid/o/r/actions/runs/7/job/8","workflowName":"ci"}]')
+RUNS='[{"databaseId":7,"status":"completed","conclusion":"success"}]'
 STATE=$(cat "$FAKE/pr-state" 2>/dev/null); MERGED=$(cat "$FAKE/merged-head" 2>/dev/null || echo "$tip")
-VISIBILITY=$(cat "$FAKE/visibility" 2>/dev/null || echo PRIVATE); MERGEABLE=MERGEABLE
-CHECKS=$(cat "$FAKE/checks.json" 2>/dev/null || echo '[{"name":"test","bucket":"pass","link":"https://github.invalid/o/r/actions/runs/7/job/8"}]')
-LOG=$(printf 'test\tRun tests\terror: greet printed hi')
+BASE=$(cat "$FAKE/pr-base" 2>/dev/null); VISIBILITY=$(cat "$FAKE/visibility" 2>/dev/null || echo PRIVATE)
+MERGEABLE=MERGEABLE; LOG=$(printf 'test\tRun tests\terror: greet printed hi')
 url=https://github.invalid/o/r/pull/1
-if [ -f "$FAKE/$sub-$n.sh" ]; then . "$FAKE/$sub-$n.sh"; fi
+for hook in "$FAKE/$sub.sh" "$FAKE/$sub-$n.sh"; do if [ -f "$hook" ]; then . "$hook"; fi; done
 case $sub in
 repo-view) echo "{\"visibility\":\"$VISIBILITY\"}";;
-pr-list) if [ "$STATE" = OPEN ]; then echo "[{\"headRefOid\":\"$tip\",\"number\":1,\"url\":\"$url\"}]"; else echo '[]'; fi;;
+pr-list) ours=; [ "$STATE" = OPEN ] && [ "$base" = "$BASE" ] && ours=",{\"headRefOid\":\"$tip\",\"isCrossRepository\":false,\"number\":1,\"url\":\"$url\"}"
+  echo "[{\"headRefOid\":\"f00d\",\"isCrossRepository\":true,\"number\":9,\"url\":\"https://github.invalid/fork/r/pull/9\"}$ours]";;
 pr-create) echo OPEN > "$FAKE/pr-state"; echo "$base" > "$FAKE/pr-base"; cp "$body" "$FAKE/pr-body.md"; echo "$url";;
 pr-edit) cp "$body" "$FAKE/pr-body.md"; echo "$url";;
 pr-view) [ "$STATE" = MERGED ] && tip=$MERGED
-  echo "{\"headRefOid\":\"$tip\",\"mergeable\":\"$MERGEABLE\",\"state\":\"$STATE\",\"url\":\"$url\"}";;
-pr-checks) [ -n "$CHECKS" ] || { echo "no checks reported on the 'agentctl/demo-1' branch" >&2; exit 1; }
-  echo "$CHECKS"; case $CHECKS in *fail*) exit 1;; esac;;
+  echo "{\"baseRefName\":\"$BASE\",\"headRefOid\":\"$tip\",\"mergeable\":\"$MERGEABLE\",\"state\":\"$STATE\",\"statusCheckRollup\":$CHECKS}";;
+run-list) if [ "$commit" = "$tip" ]; then echo "$RUNS"; else echo '[]'; fi;;
 run-view) printf '%s\n' "$LOG";;
 *) echo "fake gh: unknown $sub" >&2; exit 1;;
 esac
 "#;
 
-const FAILED: &str =
-    r#"[{"name":"test","bucket":"fail","link":"https://github.invalid/o/r/actions/runs/7/job/8"}]"#;
+/// A check run as `gh pr view --json statusCheckRollup` gives it.
+fn check(name: &str, status: &str, conclusion: &str) -> String {
+    format!(
+        r#"{{"__typename":"CheckRun","name":"{name}","status":"{status}","conclusion":"{conclusion}","detailsUrl":"https://github.invalid/o/r/actions/runs/7/job/8","workflowName":"ci"}}"#
+    )
+}
+
+fn failed() -> String {
+    format!("[{}]", check("test", "COMPLETED", "FAILURE"))
+}
+
+const RUNNING: &str = r#"RUNS='[{"databaseId":7,"status":"in_progress","conclusion":""}]'"#;
+const GH_DOWN: &str = "echo 'HTTP 502: Bad Gateway' >&2; exit 1\n";
 
 const TICKET: &str = "---\nid: DEMO-1\ntitle: \"Add a greeting\"\nstate: todo\n---\n\
 Say hello.\n\n## Acceptance\n\n- greet prints hello\n- [ ] greet exits 0\n\n## Notes\n\n- not a criterion\n";
@@ -120,7 +140,7 @@ impl Lab {
         lab.git(&lab.repo, &["push", "-q", "-u", "origin", "main"]);
         let config = format!(
             r#"{{"tickets": "{}", "implementer": {{{implementer} "command": "{}"}},
-                "reviewer": {{"command": "{}"}}, "gh": "{}"}}"#,
+                "reviewer": {{"command": "{}"}}, "gh": "{}", "poll_seconds": 0}}"#,
             lab.root.join("tickets").display(),
             lab.fake.join("claude").display(),
             lab.fake.join("codex").display(),
@@ -222,6 +242,12 @@ impl Lab {
 
     fn status(&self) -> Value {
         parsed(&self.agentctl("status").output().unwrap())
+    }
+
+    /// Waits until the supervisors of a killed engine have stopped and let the lock go.
+    fn wait_for_the_lock(&self) {
+        let lock = self.repo.join(".git/agentctl/DEMO-1.lock");
+        wait_until(|| !lock.exists() || fs::File::open(&lock).is_ok_and(|f| f.try_lock().is_ok()));
     }
 
     fn pid(&self, name: &str) -> String {
@@ -832,15 +858,19 @@ fn retry_resets_the_fixes_and_reads_the_items_again() {
 fn a_killed_run_between_push_and_create_makes_one_pr() {
     let lab = Lab::new("one-pr", "");
     // Killed after the push, before the PR; then killed after the PR, before the record.
-    lab.gh("pr-list-1.sh", "kill -9 $PPID; exit 0\n");
-    lab.gh(
-        "pr-create-1.sh",
-        "echo OPEN > \"$FAKE/pr-state\"; kill -9 $PPID; exit 0\n",
-    );
+    let stop = "touch \"$FAKE/kill\"; sleep 30\n";
+    lab.gh("pr-list-1.sh", stop);
+    let create = "echo OPEN > \"$FAKE/pr-state\"; echo \"$base\" > \"$FAKE/pr-base\"; ";
+    lab.gh("pr-create-1.sh", &format!("{create}{stop}"));
     for _ in 0..2 {
-        let output = lab.agentctl("run").output().unwrap();
-        assert_eq!(output.status.code(), None, "{output:?}");
+        lab.wait_for_the_lock();
+        let mut engine = lab.agentctl("run").spawn().unwrap();
+        wait_until(|| lab.fake.join("kill").exists());
+        engine.kill().unwrap();
+        engine.wait().unwrap();
+        fs::remove_file(lab.fake.join("kill")).unwrap();
     }
+    lab.wait_for_the_lock();
     let (code, record) = lab.run();
     assert_eq!(code, 0, "{record:#}");
     assert_ready(&lab, &record);
@@ -850,7 +880,7 @@ fn a_killed_run_between_push_and_create_makes_one_pr() {
 #[test]
 fn a_ci_failure_goes_to_the_implementer_and_the_fix_goes_to_the_same_pr() {
     let lab = Lab::new("ci-fix", "");
-    lab.gh("pr-checks-1.sh", &format!("CHECKS='{FAILED}'\n"));
+    lab.gh("checks-1.json", &failed());
     let (code, record) = lab.run();
     assert_eq!(code, 0, "{record:#}");
     assert_ready(&lab, &record);
@@ -869,7 +899,7 @@ fn a_ci_failure_goes_to_the_implementer_and_the_fix_goes_to_the_same_pr() {
 #[test]
 fn a_ci_failure_without_a_log_blocks_without_a_fix() {
     let lab = Lab::new("ci-no-log", "");
-    lab.gh("checks.json", FAILED);
+    lab.gh("checks.json", &failed());
     lab.gh("run-view-1.sh", "LOG=''\n");
     let (code, record) = lab.run();
     assert_eq!(code, 1);
@@ -881,14 +911,14 @@ fn a_ci_failure_without_a_log_blocks_without_a_fix() {
 fn no_checks_block_unless_ci_is_off() {
     let lab = Lab::new("no-checks", "");
     lab.config(r#""ci_seconds": 0,"#);
-    lab.gh("checks.json", "");
+    lab.gh("checks.json", "[]");
     let (code, record) = lab.run();
     assert_eq!(code, 1);
     assert!(blocked(&record).contains("no checks"), "{record:#}");
 
     let lab = Lab::new("ci-off", "");
     lab.settings(r#""ci": false"#);
-    lab.gh("checks.json", "");
+    lab.gh("checks.json", "[]");
     let (code, record) = lab.run();
     assert_eq!(code, 0, "{record:#}");
     assert_ready(&lab, &record);
@@ -971,4 +1001,315 @@ fn a_dirty_worktree_is_kept_at_close() {
     assert_eq!(code, 0, "{record:#}");
     assert_eq!(record["state"], "done");
     assert!(!lab.worktree().exists());
+}
+
+/// A: the push URL names the repository of the push and of every `gh` call; the PR is ours, on
+/// the base branch, and its head is checked before its body changes.
+#[test]
+fn one_repository_url_for_the_push_the_pr_and_ci() {
+    let lab = Lab::new("fork", "");
+    let fork = lab.root.join("fork.git").to_string_lossy().into_owned();
+    lab.git(&lab.root, &["init", "-q", "--bare", "-b", "main", &fork]);
+    lab.git(&lab.repo, &["remote", "set-url", "--push", "origin", &fork]);
+    lab.gh("checks-1.json", &failed());
+    lab.gh(
+        "pr-list-3.sh",
+        "tip=0123456789012345678901234567890123456789\n",
+    );
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("not the reviewed commit"),
+        "{record:#}"
+    );
+    assert_eq!((lab.count("pr-edit"), lab.pushed().as_str()), (0, ""));
+
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_eq!(record["state"], "waiting for merge");
+    assert_eq!(
+        (record["pr"]["number"].as_u64(), lab.count("pr-edit")),
+        (Some(1), 1)
+    );
+    let tip = lab.git(
+        &lab.root,
+        &["--git-dir", &fork, "rev-parse", "agentctl/demo-1"],
+    );
+    assert_eq!(record["head"], tip);
+    let log = fs::read_to_string(lab.fake.join("gh.log")).unwrap();
+    assert!(log.lines().all(|line| line.contains(&fork)), "{log}");
+}
+
+/// B: pending, then green; a run that goes on holds the merge until its late job has a check.
+#[test]
+fn ci_waits_for_pending_checks_and_a_late_job_up_to_its_time_limit() {
+    let lab = Lab::new("ci-wait", "");
+    let deploy = |state: &str| {
+        format!(
+            r#"{{"__typename":"StatusContext","context":"deploy","state":"{state}","targetUrl":"https://github.invalid/d"}}"#
+        )
+    };
+    let (pass, late) = (
+        check("test", "COMPLETED", "SUCCESS"),
+        check("late", "COMPLETED", "SKIPPED"),
+    );
+    let running = check("test", "IN_PROGRESS", "");
+    let pending = deploy("PENDING");
+    lab.gh("pr-view-1.sh", &format!("CHECKS='[{running},{pending}]'\n"));
+    let green = deploy("SUCCESS");
+    lab.gh("pr-view-2.sh", &format!("CHECKS='[{pass},{green}]'\n"));
+    lab.gh(
+        "pr-view-3.sh",
+        &format!("CHECKS='[{pass},{green},{late}]'\n"),
+    );
+    for n in 1..=2 {
+        lab.gh(&format!("run-list-{n}.sh"), RUNNING);
+    }
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_ready(&lab, &record);
+    let checks = record["ci"]["checks"].as_array().unwrap();
+    let names: Vec<&str> = checks.iter().filter_map(|c| c["name"].as_str()).collect();
+    assert_eq!(names, ["test", "deploy", "late"]);
+    assert_eq!(lab.count("run-list"), 4);
+
+    let lab = Lab::new("ci-time", "");
+    lab.config(r#""ci_seconds": 1,"#);
+    lab.gh("run-list.sh", RUNNING);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("did not finish in 1 s"),
+        "{record:#}"
+    );
+    assert_eq!(record["phase"], "ci");
+}
+
+/// B: a `gh` error does not end the wait; at the time limit the run stops with it.
+#[test]
+fn a_gh_error_while_waiting_is_tried_again_until_the_time_limit() {
+    let lab = Lab::new("gh-retry", "");
+    lab.gh("pr-view-1.sh", GH_DOWN);
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_ready(&lab, &record);
+
+    let lab = Lab::new("gh-down", "");
+    lab.config(r#""ci_seconds": 1,"#);
+    lab.gh("pr-view.sh", GH_DOWN);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("HTTP 502"), "{record:#}");
+    assert!(lab.count("pr-view") > 1);
+}
+
+/// B: in phase merge the PR is read again: its head, its checks, and the base of the merge.
+#[test]
+fn the_merge_phase_reads_the_head_the_checks_and_the_base_again() {
+    let lab = Lab::new("merge-read", "");
+    assert_eq!(lab.run().0, 0);
+    // A person reruns a job: its check is queued again.
+    lab.gh("checks.json", &format!("[{}]", check("test", "QUEUED", "")));
+    let status = lab.status();
+    assert_eq!(status["state"], "ci", "{status:#}");
+    assert!(status["note"].as_str().unwrap().contains("no longer green"));
+    lab.config(r#""ci_seconds": 1,"#);
+    let (code, record) = lab.run();
+    assert_eq!((code, record["phase"].as_str()), (1, Some("ci")));
+    assert!(blocked(&record).contains("did not finish"), "{record:#}");
+    fs::remove_file(lab.fake.join("checks.json")).unwrap();
+    assert_eq!(lab.run().1["state"], "waiting for merge");
+
+    lab.gh(
+        "pr-view.sh",
+        "tip=0123456789012345678901234567890123456789\n",
+    );
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("0123456789"), "{record:#}");
+    fs::remove_file(lab.fake.join("pr-view.sh")).unwrap();
+
+    lab.gh("pr-state", "MERGED");
+    lab.gh("pr-base", "release");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("release"), "{record:#}");
+    assert!(lab.worktree().exists());
+    lab.gh("pr-base", "main");
+    assert_eq!(lab.run().1["state"], "done");
+}
+
+/// C
+#[test]
+fn status_that_cannot_read_the_pr_says_unknown() {
+    let lab = Lab::new("status-unknown", "");
+    assert_eq!(lab.run().0, 0);
+    lab.gh("pr-view.sh", GH_DOWN);
+    let output = lab.agentctl("status").output().unwrap();
+    let status = parsed(&output);
+    assert_eq!(output.status.code(), Some(1), "{status:#}");
+    assert_eq!(status["state"], "unknown");
+    assert!(status["note"].as_str().unwrap().contains("HTTP 502"));
+}
+
+/// D: the worktree goes only when it is ours, at the merged head, and clean; a canceled ticket
+/// stays as it is.
+#[test]
+fn close_keeps_a_moved_worktree_and_leaves_a_canceled_ticket() {
+    let lab = Lab::new("close-guards", "");
+    assert_eq!(lab.run().0, 0);
+    lab.gh("pr-state", "MERGED");
+    let wt = lab.worktree();
+    lab.git(&wt, &["checkout", "-q", "-b", "other"]);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("refs/heads/other"), "{record:#}");
+    assert!(wt.exists());
+
+    lab.git(&wt, &["checkout", "-q", "agentctl/demo-1"]);
+    lab.git(&wt, &["commit", "-q", "--allow-empty", "-m", "late"]);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("not the merged"), "{record:#}");
+    assert!(wt.exists());
+
+    lab.git(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    let canceled = TICKET.replace("state: todo", "state: canceled");
+    fs::write(lab.ticket(), &canceled).unwrap();
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(parsed(&output)["state"], "done");
+    assert!(stderr(&output).contains("canceled"), "{output:?}");
+    assert_eq!(fs::read_to_string(lab.ticket()).unwrap(), canceled);
+    assert!(!wt.exists());
+}
+
+/// D: Git refuses to delete a branch that a worktree uses; changed items keep the ticket as it is.
+#[test]
+fn close_leaves_changed_items_and_a_branch_that_a_worktree_uses() {
+    let lab = Lab::new("close-branch", "");
+    assert_eq!(lab.run().0, 0);
+    lab.gh("pr-state", "MERGED");
+    let wt = lab.worktree().to_string_lossy().into_owned();
+    lab.git(&lab.repo, &["worktree", "remove", &wt]);
+    lab.git(&lab.repo, &["checkout", "-q", "agentctl/demo-1"]);
+    let text = fs::read_to_string(lab.ticket()).unwrap();
+    let changed = text.replace("- [ ] greet exits 0", "- [ ] greet exits 0 at once");
+    fs::write(lab.ticket(), &changed).unwrap();
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(stderr(&output).contains("acceptance items"), "{output:?}");
+    let tip = ["rev-parse", "-q", "--verify", "refs/heads/agentctl/demo-1"];
+    assert!(lab.command("git").args(tip).status().unwrap().success());
+
+    lab.git(&lab.repo, &["checkout", "-q", "main"]);
+    assert_eq!(lab.run().1["state"], "done");
+    assert!(!lab.command("git").args(tip).status().unwrap().success());
+    assert_eq!(fs::read_to_string(lab.ticket()).unwrap(), changed);
+}
+
+/// E
+#[test]
+fn writing_the_ticket_keeps_its_permissions() {
+    let lab = Lab::new("mode", "");
+    fs::set_permissions(lab.ticket(), fs::Permissions::from_mode(0o600)).unwrap();
+    lab.gh("visibility", "PUBLIC");
+    assert_eq!(lab.run().0, 1);
+    assert!(
+        fs::read_to_string(lab.ticket())
+            .unwrap()
+            .contains("started")
+    );
+    let mode = fs::metadata(lab.ticket()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+/// F: refused before any write and any AI run.
+#[test]
+fn a_base_without_an_upstream_or_one_push_url_is_refused() {
+    let lab = Lab::new("no-upstream", "");
+    lab.git(&lab.repo, &["branch", "--unset-upstream"]);
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("no upstream"), "{output:?}");
+
+    lab.git(&lab.repo, &["branch", "--set-upstream-to", "origin/main"]);
+    let remote = lab.remote().to_string_lossy().into_owned();
+    for url in [remote.as_str(), "/elsewhere.git"] {
+        lab.git(
+            &lab.repo,
+            &["remote", "set-url", "--add", "--push", "origin", url],
+        );
+    }
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("push URL"), "{output:?}");
+    assert!(!lab.worktree().exists() && lab.count("impl") == 0);
+    assert_eq!(fs::read_to_string(lab.ticket()).unwrap(), TICKET);
+    assert!(!lab.repo.join(".git/agentctl/DEMO-1.json").exists());
+}
+
+/// G: `gh` runs under the supervisor, which stops what it started.
+#[test]
+fn a_gh_call_leaves_no_process() {
+    let lab = Lab::new("gh-children", "");
+    let hook = "sleep 30 >/dev/null 2>&1 & echo $! > \"$FAKE/sleep.pid\"\n";
+    lab.gh("pr-list-1.sh", hook);
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    let sleeper = lab.pid("sleep");
+    wait_until(|| !alive(&sleeper));
+}
+
+/// H
+#[test]
+fn pass_with_any_list_item_is_invalid_and_changes_count_each_item() {
+    let lab = Lab::new("list-items", "");
+    let invalid = ["PASS\\n* rename", "PASS\\n1. rename", "PASS\\n2) rename"];
+    for (n, verdict) in invalid.iter().enumerate() {
+        lab.hook(
+            &format!("review-{}", n + 1),
+            &format!("VERDICT='{verdict}'\n"),
+        );
+        let (code, record) = lab.run();
+        assert_eq!(code, 1);
+        assert_eq!(
+            record["review"]["verdict"], "invalid",
+            "{verdict}: {record:#}"
+        );
+    }
+    lab.hook("review-4", "VERDICT='CHANGES\\n3. print hello, not hi'\n");
+    lab.hook(
+        "review-5",
+        "VERDICT='PASS\\nThe change meets both items.'\n",
+    );
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_eq!(record["fixes"], 1);
+    let prompt = fs::read_to_string(lab.fake.join("impl-2.prompt")).unwrap();
+    assert!(prompt.contains("3. print hello, not hi"), "{prompt}");
+}
+
+/// I: a fix without a commit stops; the next run checks the same commit again.
+#[test]
+fn a_fix_without_a_commit_blocks_and_checks_the_same_commit_again() {
+    let lab = Lab::new("no-commit", "");
+    lab.gh("checks-1.json", &failed());
+    lab.hook("impl-2", "git reset -q --hard HEAD~1\n");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("the fix made no commit"),
+        "{record:#}"
+    );
+    assert!(blocked(&record).contains("test a2 passed"), "{record:#}");
+    assert_eq!(record["phase"], "check");
+    let first = record["head"].clone();
+
+    // A person reran the flaky job, and it passed.
+    fs::remove_file(lab.fake.join("checks-1.json")).unwrap();
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_ready(&lab, &record);
+    assert_eq!((record["head"].clone(), lab.count("impl")), (first, 2));
 }
