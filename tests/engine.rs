@@ -1632,3 +1632,55 @@ fn an_unknown_auto_merge_or_one_without_ci_is_refused_before_any_write() {
         );
     }
 }
+
+/// With `auto_merge`, a ticket that a person canceled or whose items they changed while CI ran
+/// is not merged: `blocked`, until they set it back and `run` again.
+#[test]
+fn auto_merge_does_not_merge_a_canceled_or_changed_ticket() {
+    for (name, change, back) in [
+        (
+            "auto-merge-canceled",
+            r"s/^state: .*/state: canceled/",
+            r#"s/^state: .*/state: "started"/"#,
+        ),
+        (
+            "auto-merge-changed",
+            r"s/greet exits 0$/greet exits 0 at once/",
+            r"s/ at once$//",
+        ),
+    ] {
+        let lab = Lab::new(name, "");
+        lab.settings(r#""auto_merge": "squash""#);
+        let edit = |rule: &str| {
+            let mut perl = lab.command("perl");
+            perl.args(["-pi", "-e", rule]).arg(lab.ticket());
+            assert!(perl.status().unwrap().success());
+        };
+        let ticket = lab.ticket().display().to_string();
+        lab.gh(
+            "pr-view-1.sh",
+            &format!("perl -pi -e '{change}' '{ticket}'\n"),
+        );
+        for _ in 0..2 {
+            let (code, record) = lab.run();
+            assert_eq!((code, record["phase"].as_str()), (1, Some("merge")));
+            let reason = blocked(&record);
+            assert!(reason.contains(&name[11..]), "{record:#}");
+            assert!(reason.contains("agentctl run DEMO-1"), "{record:#}");
+            assert_eq!(lab.count("pr-merge"), 0);
+        }
+        edit(back);
+        let (code, record) = lab.run();
+        assert_eq!(
+            (code, record["state"].as_str()),
+            (0, Some("done")),
+            "{record:#}"
+        );
+        assert_eq!(lab.count("pr-merge"), 1);
+        assert!(
+            fs::read_to_string(lab.ticket())
+                .unwrap()
+                .contains("state: \"completed\"")
+        );
+    }
+}

@@ -97,6 +97,11 @@ never enables GitHub's auto-merge (`--auto`).
    the command, the engine reads the PR again; its state decides, not the exit code. Merged at
    `head`: close, below. Still open: `blocked` with the answer of `gh`; `run` tries again. After a
    kill, `run` reads the PR again, so a merged PR is closed and never merged twice.
+   Just before `gh pr merge` the engine reads the ticket again: when it cannot be read, is
+   `completed` or `canceled`, or its acceptance items changed since start, no merge and
+   `blocked`; set the ticket back, then `run` merges.
+   A branch that requires a merge queue is not supported: `gh pr merge` only adds the PR to the
+   queue, so the engine stops at `blocked`, and a `run` after the merge closes.
    Merged at another commit than `head`, or into another base branch: `blocked`, nothing
    closed. Merged at `head`: read the ticket; set its `state` to `completed`, but leave the file
    as it is (and say so on stderr) when a person canceled it or changed its acceptance items;

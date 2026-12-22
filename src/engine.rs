@@ -1228,8 +1228,22 @@ fn pr_state(record: &Record, config: &Config) -> Result<(&'static str, Option<St
 }
 
 /// `gh pr merge` at the reviewed head, then the PR read again: its state decides, not the exit
-/// code. Merged: close. Still open: `blocked` with the answer of `gh`.
+/// code. Merged: close. Still open: `blocked` with the answer of `gh`. No merge, `blocked`, when
+/// the ticket cannot be read, is `completed` or `canceled`, or its items changed since start.
 fn merge(record: &mut Record, config: &Config, way: &str) -> Result<(), String> {
+    let stop = match read_ticket(&record.ticket_path) {
+        Err(error) => Some(error),
+        Ok((_, t)) if ["completed", "canceled"].contains(&t.state.as_str()) => {
+            Some(format!("the ticket is {}", t.state))
+        }
+        Ok((_, t)) if t.criteria != record.criteria => Some(CHANGED.to_owned()),
+        Ok(_) => None,
+    };
+    if let Some(reason) = stop {
+        let id = &record.ticket;
+        let way = format!("set the ticket back, then `agentctl run {id}`");
+        return block(record, format!("{reason}; the PR is not merged; {way}"));
+    }
     let url = push_url(&record.repo, &record.remote)?;
     let (number, head) = (record.pr["number"].to_string(), record.head.clone());
     let (flag, head) = (format!("--{way}"), head.unwrap_or_default());
