@@ -10,7 +10,7 @@ exit code, a field of the record, a file, or a process that must be gone. A new 
 fix starts with a test that fails for the expected reason.
 
 The engine tests in `tests/engine.rs` run the built `agentctl` binary in temporary
-repositories, with fake `claude`, `codex` and `gh` scripts and a local bare repository as the remote; no test reaches the network. A fake proves the engine around it, not
+repositories, with fake `claude`, `codex` and `gh` scripts and a local bare repository as the remote; no test reaches the network. `GIT_CEILING_DIRECTORIES` (the resolved temporary directory of the tests) keeps git inside each lab, so a test never commits to this repository. A fake proves the engine around it, not
 the real tool: a change to how the engine starts or reads an AI also needs one real run on a
 practice repository.
 

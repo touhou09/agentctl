@@ -38,6 +38,11 @@ impl Fixture {
         command
             .current_dir(&self.repo)
             .env("CI_LOG", self.root.join("ci.log"))
+            // Git stops at the lab and never finds the repository around the target directory.
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap(),
+            )
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Fixture")

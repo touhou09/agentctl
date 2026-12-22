@@ -214,6 +214,11 @@ impl Lab {
             .env("AGENTCTL_ENGINE_CONFIG", self.root.join("engine.json"))
             .env("FAKE", &self.fake)
             .env("CODEX_HOME", self.root.join("codex"))
+            // Git stops at the lab and never finds the repository around the target directory.
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap(),
+            )
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Fixture")
@@ -1499,4 +1504,22 @@ fn a_deleted_upstream_branch_is_refused() {
         "{output:?}"
     );
     assert!(!lab.worktree().exists() && lab.count("impl") == 0);
+}
+
+/// Git never leaves a lab: a lab directory without `.git` is in no repository, and the engine
+/// passes the ceiling on to the implementer.
+#[test]
+fn git_does_not_leave_the_lab() {
+    let lab = Lab::new("ceiling", "");
+    let mut git = lab.command("git");
+    git.current_dir(&lab.root)
+        .args(["rev-parse", "--show-toplevel"]);
+    let output = git.output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let save = "printf '%s' \"$GIT_CEILING_DIRECTORIES\" > \"$FAKE/ceiling\"\n";
+    lab.hook("impl-1", save);
+    assert_eq!(lab.run().0, 0);
+    let ceiling = fs::read_to_string(lab.fake.join("ceiling")).unwrap();
+    let target = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    assert_eq!(Path::new(&ceiling), target);
 }
