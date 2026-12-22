@@ -37,7 +37,7 @@ practice repository.
 | Push and disclosure | `a_refused_push_blocks_with_the_reason`, `a_public_repository_blocks_before_the_push` |
 | Merge and close guards | `a_merge_of_another_head_or_a_closed_pr_blocks`, `a_dirty_worktree_is_kept_at_close`, `the_merge_phase_reads_the_head_the_checks_and_the_base_again`, `close_keeps_a_moved_worktree_and_leaves_a_canceled_ticket`, `close_leaves_changed_items_and_a_branch_that_a_worktree_uses` |
 | One repository URL, the PR of this repository and base | `one_repository_url_for_the_push_the_pr_and_ci`, `a_base_without_an_upstream_or_one_push_url_is_refused` |
-| CI read: pending, late jobs, time limit, `gh` errors | `ci_waits_for_pending_checks_and_a_late_job_up_to_its_time_limit`, `a_gh_error_while_waiting_is_tried_again_until_the_time_limit`, `a_gh_call_leaves_no_process` |
+| CI read: pending, late jobs, time limit, `gh` errors | `ci_waits_for_pending_checks_and_a_late_job_up_to_its_time_limit`, `a_gh_error_while_waiting_is_tried_again_until_the_time_limit`, `a_failed_run_without_a_check_holds_the_merge`, `a_gh_call_leaves_no_process` |
 | `status` without the PR | `status_that_cannot_read_the_pr_says_unknown` |
 | A fix without a commit | `a_fix_without_a_commit_blocks_and_checks_the_same_commit_again` |
 | Local CI and the pre-push hook | `tests/local_ci.rs` |

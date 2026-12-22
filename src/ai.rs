@@ -33,6 +33,7 @@ sub stop {
   kill "TERM", -$pid, @tree; select(undef, undef, undef, 0.5); kill "KILL", -$pid, @tree; exit 143
 }
 $SIG{$_} = \&stop for qw(INT TERM HUP);
+$SIG{CHLD} = sub {}; # wakes the select below when the command ends
 while (1) {
   if (waitpid($pid, WNOHANG) == $pid) {
     my $status = $?;

@@ -988,7 +988,8 @@ fn pr(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Result<(
 }
 
 /// The PR and its checks in one read, and the workflow runs of its head: a run that has not
-/// completed is a pending check. Each check gets a verdict: pass, pending or fail.
+/// completed is a pending check, and one that ended without success a failed one. Each check
+/// gets a verdict: pass, pending or fail.
 fn read_ci(record: &Record, config: &Config, url: &str) -> Result<(Value, Vec<Value>), String> {
     let number = record.pr["number"].to_string();
     let fields = "state,headRefOid,mergeable,baseRefName,statusCheckRollup";
@@ -999,7 +1000,7 @@ fn read_ci(record: &Record, config: &Config, url: &str) -> Result<(Value, Vec<Va
         &["pr", "view", &number, "--json", fields],
     )?;
     let head = pr["headRefOid"].as_str().unwrap_or_default();
-    let fields = "databaseId,status,conclusion";
+    let fields = "databaseId,status,conclusion,url";
     let runs = gh_json(
         record,
         config,
@@ -1022,11 +1023,17 @@ fn read_ci(record: &Record, config: &Config, url: &str) -> Result<(Value, Vec<Va
                    "link": link.unwrap_or(&c["targetUrl"])})
         })
         .collect();
+    // A run that ended without success may have no check, as on `startup_failure`.
     let runs = runs.as_array().into_iter().flatten();
-    checks.extend(
-        runs.filter(|r| r["status"] != "completed")
-            .map(|r| json!({"name": format!("run {}", r["databaseId"]), "verdict": "pending"})),
-    );
+    checks.extend(runs.filter_map(|r| {
+        let verdict = match (r["status"].as_str(), r["conclusion"].as_str()) {
+            (Some("completed"), Some("success" | "neutral" | "skipped")) => return None,
+            (Some("completed"), _) => "fail",
+            _ => "pending",
+        };
+        let name = format!("run {}", r["databaseId"]);
+        Some(json!({"name": name, "verdict": verdict, "link": r["url"]}))
+    }));
     Ok((pr, checks))
 }
 

@@ -64,7 +64,9 @@ The engine never merges, approves, or enables auto-merge.
    workflow runs of its head (`gh run list --commit`). A check passes with `SUCCESS`, `NEUTRAL`
    or `SKIPPED`; it is pending while its status is not `COMPLETED` or its state is `PENDING`
    or `EXPECTED`; anything else fails. A run that has not completed is a pending check, so a
-   late job holds the merge. All passed: phase `merge`, print the link, exit 0. A failure goes
+   late job holds the merge. A run that completed without `success`, `neutral` or `skipped`
+   is a failed check, also without a check of its own (`startup_failure`, a superseded
+   `cancelled` run). All passed: phase `merge`, print the link, exit 0. A failure goes
    to the implementer as a fix, with the failed names and the tail of
    `gh run view --log-failed` (3,000 characters); then check, review and push again to the
    same PR. A moved PR head, a failure without a log (the job never started) and no checks
@@ -141,7 +143,9 @@ Repository file `.agentctl.json`, read at the base commit: `{"checks": ["cargo t
   or over the time limit, the engine stops the AI's process group and sets `blocked`. With no
   budget left, it sets `blocked` before it starts an AI. Without a codex session file the
   tokens are unknown (null) and do not count toward the budget.
-- Each child runs under a small `perl` supervisor in its own process group. The supervisor
+- Each child runs under a small `perl` supervisor in its own process group. A `CHLD` handler
+  wakes the supervisor when the child ends, so a short call such as `gh` does not wait for the
+  next poll (0.2 s). The supervisor
   stops the group on Ctrl+C, on `TERM`, and when the engine dies. A stop first collects the
   live descendants by parent PID (`ps`), so it also stops those in other process groups.
   Limit: after a normal end, an orphan that made its own session has no parent link left, and

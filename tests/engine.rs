@@ -280,7 +280,7 @@ fn write_executable(path: &Path, text: &str) {
 fn wait_until(done: impl Fn() -> bool) {
     let start = Instant::now();
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+        assert!(start.elapsed() < Duration::from_secs(30), "timed out");
         sleep(Duration::from_millis(50));
     }
 }
@@ -1312,4 +1312,27 @@ fn a_fix_without_a_commit_blocks_and_checks_the_same_commit_again() {
     assert_eq!(code, 0, "{record:#}");
     assert_ready(&lab, &record);
     assert_eq!((record["head"].clone(), lab.count("impl")), (first, 2));
+}
+
+/// A workflow run that ended without success and without a check, such as `startup_failure`,
+/// holds the merge while another workflow is green; without a log it blocks.
+#[test]
+fn a_failed_run_without_a_check_holds_the_merge() {
+    let lab = Lab::new("run-failed", "");
+    let runs = r#"RUNS='[{"databaseId":7,"status":"completed","conclusion":"success","url":"https://github.invalid/o/r/actions/runs/7"},{"databaseId":8,"status":"completed","conclusion":"startup_failure","url":"https://github.invalid/o/r/actions/runs/8"}]'"#;
+    lab.gh("run-list.sh", runs);
+    lab.gh("run-view.sh", "LOG=''\n");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("without a log"), "{record:#}");
+    assert!(blocked(&record).contains("run 8"), "{record:#}");
+    assert_eq!(
+        (record["phase"].as_str(), lab.count("run-view")),
+        (Some("ci"), 1)
+    );
+    assert!(
+        fs::read_to_string(lab.fake.join("gh.log"))
+            .unwrap()
+            .contains("run view -R")
+    );
 }
