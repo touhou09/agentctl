@@ -14,6 +14,7 @@ agentctl fixture preview-request <project_id> <ticket_id> <request_id> <kind>\n\
 agentctl mcp --stdio --fixture\n\
 agentctl ticket projects\n\
 agentctl ticket list <project> [--state <state>]... [--label <label>]... [--since <time>] [--limit <1-500>]\n\
+agentctl ticket ready <project> [--under <id>] [--limit <1-500>]\n\
 agentctl ticket get <id>... [--meta] [--comments]\n\
 agentctl ticket children <id> [--limit <1-500>]\n\
 A flag of a ticket command can come before or after its other arguments.\n";

@@ -7,6 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -198,6 +199,85 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
             let mut list = listing(&matched, limit);
             list.insert("project".into(), json!(project));
             list.insert("states".into(), Value::Object(counts));
+            Ok(vec![Value::Object(list)])
+        }
+        "ready" => {
+            let args = Args::parse(rest, &["--under", "--limit"], &[], &[])?;
+            let [project] = args.positional(1)?[..] else {
+                return usage();
+            };
+            let under = args.one("--under");
+            if !is_name(project) || under.is_some_and(|id| ticket_key(id).is_none()) {
+                return usage();
+            }
+            let limit = args.limit()?;
+            let store = store()?;
+            let projects = store.projects()?;
+            // A parent, a child and a linked ticket can be in another project.
+            let mut tickets = store.tickets(&projects, project)?;
+            let own = tickets.len();
+            for other in projects.iter().filter(|other| *other != project) {
+                tickets.extend(store.tickets(&projects, other)?);
+            }
+            let by_id: HashMap<&str, &Summary> = tickets
+                .iter()
+                .map(|ticket| (ticket.id.as_str(), ticket))
+                .collect();
+            let parents: HashSet<&str> = tickets
+                .iter()
+                .filter_map(|ticket| ticket.parent.as_deref())
+                .collect();
+            let completed = |id: &String| {
+                by_id
+                    .get(id.as_str())
+                    .is_some_and(|ticket| ticket.state == "completed")
+            };
+            // Whether the ticket is below `--under`, and whether it and each ticket above it are
+            // free: each link goes to a completed ticket, and each parent has a file and is open.
+            let place = |ticket: &Summary| {
+                let (mut inside, mut free) = (under.is_none(), true);
+                let (mut current, mut seen) = (ticket, vec![ticket.id.as_str()]);
+                loop {
+                    free &= current.links.iter().all(completed);
+                    let Some(parent) = current.parent.as_deref().filter(|id| !id.is_empty()) else {
+                        break;
+                    };
+                    inside |= under == Some(parent);
+                    match by_id.get(parent) {
+                        // A closed parent holds the ticket, and the tickets above it still count
+                        // for `--under`.
+                        Some(next) if !seen.contains(&parent) => {
+                            free &= !matches!(next.state.as_str(), "completed" | "canceled");
+                            seen.push(parent);
+                            current = next;
+                        }
+                        _ => {
+                            free = false;
+                            break;
+                        }
+                    }
+                }
+                (inside, free)
+            };
+            let (ready, blocked): (Vec<_>, Vec<_>) = tickets[..own]
+                .iter()
+                .filter(|ticket| matches!(ticket.state.as_str(), "backlog" | "todo"))
+                .filter(|ticket| ticket.works && !parents.contains(ticket.id.as_str()))
+                .map(|ticket| (ticket, place(ticket)))
+                .filter(|(_, (inside, _))| *inside)
+                .partition(|(_, (_, free))| *free);
+            let first: Vec<&Summary> = ready
+                .iter()
+                .take(limit)
+                .map(|(ticket, _)| *ticket)
+                .collect();
+            let mut list = listing(&first, limit);
+            list.insert("matched".into(), json!(ready.len()));
+            list.insert("blocked".into(), json!(blocked.len()));
+            list.insert("project".into(), json!(project));
+            if let Some(under) = under {
+                list.insert("under".into(), json!(under));
+            }
             Ok(vec![Value::Object(list)])
         }
         "children" => {
@@ -773,6 +853,10 @@ struct Summary {
     title: String,
     labels: Vec<String>,
     parent: Option<String>,
+    /// The tickets in `blocked_by` and `depends_on`.
+    links: Vec<String>,
+    /// Whether the level lets the ticket hold work of its own: `task`, `subtask` or no level.
+    works: bool,
     created_at: String,
 }
 
@@ -800,6 +884,14 @@ fn listing(matched: &[&Summary], limit: usize) -> Map<String, Value> {
     list.insert("columns".into(), json!(["id", "state", "title"]));
     list.insert("rows".into(), Value::Array(rows));
     list
+}
+
+/// `[[ABC-1]]`, the form of a link in Obsidian, gives `ABC-1`.
+fn unlink(link: &str) -> &str {
+    let inner = link
+        .strip_prefix("[[")
+        .and_then(|link| link.strip_suffix("]]"));
+    inner.unwrap_or(link)
 }
 
 struct Store {
@@ -915,12 +1007,24 @@ impl Store {
                     Some(Value::String(label)) => vec![label.clone()],
                     _ => Vec::new(),
                 },
-                parent: parent.and_then(Value::as_str).map(|parent| {
-                    let link = parent
-                        .strip_prefix("[[")
-                        .and_then(|link| link.strip_suffix("]]"));
-                    link.unwrap_or(parent).to_owned()
-                }),
+                parent: parent
+                    .and_then(Value::as_str)
+                    .map(|parent| unlink(parent).to_owned()),
+                links: ["blocked_by", "depends_on"]
+                    .iter()
+                    .filter_map(|field| ticket.value(field))
+                    .flat_map(|links| match links {
+                        Value::Array(links) => links.iter().collect(),
+                        link => vec![link],
+                    })
+                    .filter_map(Value::as_str)
+                    .map(|link| unlink(link).to_owned())
+                    .collect(),
+                works: match ticket.value("level") {
+                    Some(Value::String(level)) => matches!(level.as_str(), "task" | "subtask"),
+                    Some(Value::Null) | None => true,
+                    Some(_) => false,
+                },
                 created_at: ticket.text("created_at"),
             });
         }
