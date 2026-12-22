@@ -21,7 +21,8 @@ echo "change $n" > "change-$n.txt"; git add -A; git commit -qm "change $n"
 EVIDENCE='{\"A1\": \"test a1 passed\", \"A2\": \"test a2 passed\"}'
 if [ -f "$FAKE/impl-$n.sh" ]; then . "$FAKE/impl-$n.sh"; fi
 printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"fake-opus","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":40}}}'
-printf '%s\n' "{\"type\":\"result\",\"result\":\"Done. $EVIDENCE\"}"
+usage='"modelUsage":{"fake-opus":{"inputTokens":10,"outputTokens":400,"cacheReadInputTokens":30,"cacheCreationInputTokens":20}}'
+printf '%s\n' "{\"type\":\"result\",\"result\":\"Done. $EVIDENCE\",$usage}"
 "#;
 
 // Writes a session file with the model and the token use, then answers VERDICT.
@@ -205,7 +206,9 @@ fn a_ticket_goes_to_ready_with_a_record_and_a_pr_draft() {
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0]["role"], "implement");
     assert_eq!(runs[0]["models"][0], "fake-opus");
-    assert_eq!(runs[0]["tokens"]["total"], 100);
+    // The result's count wins over the streamed one, which can miss output tokens.
+    assert_eq!(runs[0]["tokens"]["total"], 460);
+    assert_eq!(runs[0]["tokens"]["output"], 400);
     assert_eq!(runs[1]["models"][0], "fake-astra");
     assert_eq!(runs[1]["tokens"]["total"], 57);
 

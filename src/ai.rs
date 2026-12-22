@@ -221,8 +221,27 @@ pub fn implement(
             }
             Some("result") => {
                 text = event["result"].as_str().unwrap_or_default().to_owned();
+                // The streamed usage of a message can stop before its last output token.
                 if let Some(used) = event["modelUsage"].as_object() {
                     models.extend(used.keys().cloned());
+                    let names = [
+                        "inputTokens",
+                        "cacheCreationInputTokens",
+                        "cacheReadInputTokens",
+                        "outputTokens",
+                    ];
+                    usage = used
+                        .iter()
+                        .map(|(model, u)| {
+                            (
+                                model.clone(),
+                                keys.iter()
+                                    .zip(names)
+                                    .map(|(k, n)| (k.to_string(), u[n].clone()))
+                                    .collect(),
+                            )
+                        })
+                        .collect();
                 }
             }
             _ => (),
@@ -243,7 +262,8 @@ pub fn implement(
     })
 }
 
-/// `codex exec` in a read-only sandbox. Its stdout has no running token count, so the engine
+/// `codex exec` in a read-only sandbox, without the user's configuration: an MCP server from it
+/// can write into the worktree outside the sandbox. Its stdout has no running token count, so the engine
 /// reads the session file that codex keeps under `$CODEX_HOME/sessions`.
 pub fn review(
     agent: &Agent,
@@ -255,6 +275,7 @@ pub fn review(
     let argv = [
         agent.command.as_str(),
         "exec",
+        "--ignore-user-config",
         "-m",
         &agent.model,
         "-s",
