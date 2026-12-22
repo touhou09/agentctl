@@ -1471,3 +1471,141 @@ fn a_heading_inside_fenced_code_stays_in_the_description() {
         "    ~~~\n\n### 2026-01-03T00:00:00Z\n\nActual"
     );
 }
+
+// T14, happy and boundary: which ticket can start next.
+#[test]
+fn ready_lists_the_free_leaf_tickets_that_are_not_started() {
+    let store = Store::new("ready");
+    let put = |number: usize, state: &str, fields: &str| {
+        let text =
+            seeded(number, state, "[]").replace("created_at:", &format!("{fields}created_at:"));
+        store.seed("demo", &format!("DEMO-{number}"), &text);
+    };
+    let under =
+        |parent: usize, level: &str| format!("parent: \"[[DEMO-{parent}]]\"\nlevel: {level}\n");
+    put(1, "started", "level: epic\n");
+    put(2, "backlog", &under(1, "story"));
+    put(3, "todo", &under(2, "task"));
+    // A link of the ticket itself to an open ticket.
+    put(
+        4,
+        "backlog",
+        &(under(2, "task") + "depends_on: [\"[[DEMO-3]]\"]\n"),
+    );
+    // A link of an ancestor to a completed ticket of another project, as one link.
+    put(
+        5,
+        "backlog",
+        &(under(1, "story") + "blocked_by: \"[[OTHER-1]]\"\n"),
+    );
+    // A ticket with a child is no leaf.
+    put(6, "backlog", &under(5, "task"));
+    put(7, "backlog", &under(6, "subtask"));
+    // A link of an ancestor to an open ticket.
+    put(
+        8,
+        "backlog",
+        &(under(1, "story") + "depends_on:\n  - \"[[DEMO-2]]\"\n"),
+    );
+    put(9, "backlog", &under(8, "task"));
+    put(10, "completed", &under(1, "story"));
+    put(11, "backlog", &under(10, "task"));
+    put(12, "canceled", &under(1, "story"));
+    put(13, "todo", &under(12, "task"));
+    put(14, "backlog", "");
+    // A parent without a file, and parents in a loop.
+    put(15, "backlog", "parent: \"[[DEMO-99]]\"\n");
+    put(16, "backlog", "parent: \"[[DEMO-17]]\"\n");
+    put(17, "backlog", "parent: \"[[DEMO-16]]\"\n");
+    put(18, "backlog", "parent: \"[[DEMO-16]]\"\n");
+    // A leaf with the level of a story has no work of its own yet.
+    put(19, "backlog", &under(1, "story"));
+    put(20, "started", &under(2, "task"));
+    put(21, "triage", "");
+    put(22, "backlog", "blocked_by: [\"[[DEMO-12]]\"]\n");
+    put(
+        23,
+        "backlog",
+        &(under(2, "subtask") + "depends_on: [\"[[OTHER-1]]\", \"[[DEMO-10]]\"]\n"),
+    );
+    // Its child is in another project.
+    put(24, "backlog", &under(2, "task"));
+    store.seed(
+        "other",
+        "OTHER-1",
+        &seeded(1, "completed", "[]").replace("DEMO", "OTHER"),
+    );
+    store.seed(
+        "other",
+        "OTHER-2",
+        &seeded(2, "backlog", "[]").replace("DEMO", "OTHER").replace(
+            "created_at:",
+            "parent: \"[[DEMO-24]]\"\nlevel: subtask\ncreated_at:",
+        ),
+    );
+    let before = store.snapshot();
+
+    assert_eq!(
+        store.ok(&["ready", "demo"]),
+        json!({
+            "type": "ticket_list",
+            "project": "demo",
+            "matched": 4,
+            "blocked": 7,
+            "columns": ["id", "state", "title"],
+            "rows": [
+                ["DEMO-3", "todo", "Ticket 3"],
+                ["DEMO-7", "backlog", "Ticket 7"],
+                ["DEMO-14", "backlog", "Ticket 14"],
+                ["DEMO-23", "backlog", "Ticket 23"]
+            ]
+        })
+    );
+    // The oldest tickets come first, because they are next. The counts are for the whole answer.
+    let first = store.ok(&["ready", "demo", "--limit", "2"]);
+    assert_eq!(rows(&first), ["DEMO-3", "DEMO-7"]);
+    assert_eq!(
+        (&first["matched"], &first["blocked"]),
+        (&json!(4), &json!(7))
+    );
+
+    // `--under` keeps the tickets below one ticket, at each depth.
+    let epic = store.ok(&["ready", "demo", "--under", "DEMO-1"]);
+    assert_eq!(rows(&epic), ["DEMO-3", "DEMO-7", "DEMO-23"]);
+    assert_eq!(
+        (&epic["under"], &epic["matched"], &epic["blocked"]),
+        (&json!("DEMO-1"), &json!(3), &json!(4))
+    );
+    let story = store.ok(&["ready", "--under", "DEMO-5", "demo"]);
+    assert_eq!(
+        (rows(&story), &story["blocked"]),
+        (vec!["DEMO-7".to_owned()], &json!(0))
+    );
+    for (parent, blocked) in [("DEMO-99", 1), ("DEMO-16", 1), ("DEMO-14", 0)] {
+        let none = store.ok(&["ready", "demo", "--under", parent]);
+        assert_eq!(
+            (&none["matched"], &none["blocked"]),
+            (&json!(0), &json!(blocked)),
+            "{parent}"
+        );
+    }
+    let other = store.ok(&["ready", "other", "--under", "DEMO-1"]);
+    assert_eq!(rows(&other), ["OTHER-2"]);
+    assert_eq!(rows(&store.ok(&["ready", "other"])), ["OTHER-2"]);
+    assert_eq!(store.snapshot(), before);
+
+    for args in [
+        vec!["ready"],
+        vec!["ready", "../example"],
+        vec!["ready", "demo", "--limit", "0"],
+        vec!["ready", "demo", "--state", "backlog"],
+        vec!["ready", "demo", "--under"],
+        vec!["ready", "demo", "--under", "demo-1"],
+        vec!["ready", "demo", "--under", "DEMO-1", "--under", "DEMO-2"],
+        // An argument outside its form is refused before the folder is read.
+        vec!["ready", "missing", "--limit", "0"],
+    ] {
+        store.refused(&args, "invalid_usage");
+    }
+    store.refused(&["ready", "missing"], "not_found");
+}
