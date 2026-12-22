@@ -35,10 +35,12 @@ target/debug/agentctl ticket list demo --state started --state review
 target/debug/agentctl ticket get DEMO-1 --comments
 target/debug/agentctl ticket children DEMO-1
 target/debug/agentctl ticket ready demo --under DEMO-1 --limit 1
+target/debug/agentctl ticket tree DEMO-1
 ```
 
 - 결과는 JSON 줄입니다. `get`은 티켓마다 한 줄을 내고, 다른 명령은 한 줄을 냅니다. 목록은 기본으로 최근 50개만 보여 줍니다. `matched`는 필터를 적용한 뒤, 행 수를 제한하기 전의 개수입니다. 설명은 앞쪽 64 KiB까지, 댓글 전체(`thread`)는 끝쪽 64 KiB까지만 나오며, 잘린 결과에는 `cut`과 파일 경로 `file`이 붙습니다.
 - `ready`는 지금 시작할 수 있는 티켓을 오래된 순서로 냅니다. 상태가 `backlog`나 `todo`이고, 하위 티켓이 없고, 자신과 상위 티켓들의 `blocked_by`·`depends_on`이 모두 `completed`인 티켓입니다. `--under <id>`는 그 티켓 아래의 것만 남깁니다. `blocked`는 링크나 상위 티켓 때문에 시작하지 못하는 티켓 수입니다.
+- `tree`는 티켓 하나와 그 아래 모든 티켓을 한 번에 냅니다. 행마다 `level`, `parent`, `depends_on`, `blocked_by`가 있고, 트리 밖에 있는 링크 대상의 상태는 `outside`에 있습니다. 행 수 제한이 없으므로 Epic의 계획을 만들 때 프로젝트 전체 목록이 필요 없습니다.
 - 결과 전체는 1 MiB까지이며, 넘으면 `too_large`로 끝납니다.
 - 폴더 안의 심볼릭 링크는 프로젝트나 티켓으로 쓰지 않습니다. 명령은 파일을 읽기 전에 이것을 확인합니다. 확인과 읽기 사이에 폴더를 바꾸는 프로그램이 있을 때의 한계는 [티켓 문서의 Scope](tickets.md#scope)에 있습니다.
 - 티켓 생성과 수정은 이 명령에 없습니다. 지금 폴더에 쓰는 도구를 그대로 쓰십시오.

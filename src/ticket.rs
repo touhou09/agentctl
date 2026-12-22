@@ -238,7 +238,7 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 let (mut inside, mut free) = (under.is_none(), true);
                 let (mut current, mut seen) = (ticket, vec![ticket.id.as_str()]);
                 loop {
-                    free &= current.links.iter().all(completed);
+                    free &= current.links().all(completed);
                     let Some(parent) = current.parent.as_deref().filter(|id| !id.is_empty()) else {
                         break;
                     };
@@ -262,7 +262,7 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
             let (ready, blocked): (Vec<_>, Vec<_>) = tickets[..own]
                 .iter()
                 .filter(|ticket| matches!(ticket.state.as_str(), "backlog" | "todo"))
-                .filter(|ticket| ticket.works && !parents.contains(ticket.id.as_str()))
+                .filter(|ticket| ticket.works() && !parents.contains(ticket.id.as_str()))
                 .map(|ticket| (ticket, place(ticket)))
                 .filter(|(_, (inside, _))| *inside)
                 .partition(|(_, (_, free))| *free);
@@ -279,6 +279,68 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
                 list.insert("under".into(), json!(under));
             }
             Ok(vec![Value::Object(list)])
+        }
+        "tree" => {
+            let [root] = Args::parse(rest, &[], &[], &[])?.positional(1)?[..] else {
+                return usage();
+            };
+            if ticket_key(root).is_none() {
+                return usage();
+            }
+            let store = store()?;
+            let projects = store.projects()?;
+            // The root must have a file: an answer without it would look like an empty tree.
+            store.path(&projects, root)?;
+            let mut tickets = Vec::new();
+            for project in &projects {
+                tickets.extend(store.tickets(&projects, project)?);
+            }
+            tickets.sort_by(|a, b| a.order().cmp(&b.order()));
+            // ponytail: one pass over all tickets for each depth; a parent-to-children map if a
+            // folder gets deep. A loop of parents adds nothing new, so it ends.
+            let mut inside = HashSet::from([root]);
+            let mut grew = true;
+            while grew {
+                grew = false;
+                for ticket in &tickets {
+                    let below = |parent: &str| inside.contains(parent);
+                    if ticket.parent.as_deref().is_some_and(below) {
+                        grew |= inside.insert(&ticket.id);
+                    }
+                }
+            }
+            let states: HashMap<&str, &str> = tickets
+                .iter()
+                .map(|ticket| (ticket.id.as_str(), ticket.state.as_str()))
+                .collect();
+            let (mut rows, mut outside) = (Vec::new(), Map::new());
+            for ticket in tickets
+                .iter()
+                .filter(|ticket| inside.contains(ticket.id.as_str()))
+            {
+                rows.push(json!([
+                    ticket.id,
+                    ticket.state,
+                    ticket.short_title(),
+                    ticket.level,
+                    ticket.parent,
+                    ticket.depends_on,
+                    ticket.blocked_by
+                ]));
+                for link in ticket
+                    .links()
+                    .filter(|link| !inside.contains(link.as_str()))
+                {
+                    outside.insert(link.clone(), json!(states.get(link.as_str())));
+                }
+            }
+            Ok(vec![json!({
+                "type": "ticket_tree",
+                "root": root,
+                "columns": ["id", "state", "title", "level", "parent", "depends_on", "blocked_by"],
+                "rows": rows,
+                "outside": outside,
+            })])
         }
         "children" => {
             let args = Args::parse(rest, &["--limit"], &[], &[])?;
@@ -853,10 +915,9 @@ struct Summary {
     title: String,
     labels: Vec<String>,
     parent: Option<String>,
-    /// The tickets in `blocked_by` and `depends_on`.
-    links: Vec<String>,
-    /// Whether the level lets the ticket hold work of its own: `task`, `subtask` or no level.
-    works: bool,
+    level: Value,
+    depends_on: Vec<String>,
+    blocked_by: Vec<String>,
     created_at: String,
 }
 
@@ -864,19 +925,31 @@ impl Summary {
     fn order(&self) -> (&str, u64, &str) {
         (&self.created_at, self.number, &self.id)
     }
+
+    /// Each ticket that must be completed before this one starts.
+    fn links(&self) -> impl Iterator<Item = &String> {
+        self.blocked_by.iter().chain(&self.depends_on)
+    }
+
+    /// Whether the level lets the ticket hold work of its own: `task`, `subtask` or no level.
+    fn works(&self) -> bool {
+        self.level.is_null() || matches!(self.level.as_str(), Some("task" | "subtask"))
+    }
+
+    fn short_title(&self) -> String {
+        let mut title: String = self.title.chars().take(MAX_TITLE_CHARS).collect();
+        if title.len() < self.title.len() {
+            title.push('…');
+        }
+        title
+    }
 }
 
 /// The rows of the `limit` most recently created tickets, oldest first.
 fn listing(matched: &[&Summary], limit: usize) -> Map<String, Value> {
     let rows: Vec<Value> = matched[matched.len().saturating_sub(limit)..]
         .iter()
-        .map(|ticket| {
-            let mut title: String = ticket.title.chars().take(MAX_TITLE_CHARS).collect();
-            if title.len() < ticket.title.len() {
-                title.push('…');
-            }
-            json!([ticket.id, ticket.state, title])
-        })
+        .map(|ticket| json!([ticket.id, ticket.state, ticket.short_title()]))
         .collect();
     let mut list = Map::new();
     list.insert("type".into(), json!("ticket_list"));
@@ -987,6 +1060,16 @@ impl Store {
                 continue;
             };
             let ticket = self.read(&folder.join(&name))?;
+            // A field of links is a list of links or one link.
+            let links = |field: &str| -> Vec<String> {
+                let links = match ticket.value(field) {
+                    Some(Value::Array(links)) => links.iter().collect(),
+                    Some(link) => vec![link],
+                    None => Vec::new(),
+                };
+                let links = links.into_iter().filter_map(Value::as_str);
+                links.map(|link| unlink(link).to_owned()).collect()
+            };
             // A parent is one link. Some writers store it as a list of one link.
             let parent = match ticket.value("parent") {
                 Some(Value::Array(links)) if links.len() == 1 => links.first(),
@@ -1010,21 +1093,9 @@ impl Store {
                 parent: parent
                     .and_then(Value::as_str)
                     .map(|parent| unlink(parent).to_owned()),
-                links: ["blocked_by", "depends_on"]
-                    .iter()
-                    .filter_map(|field| ticket.value(field))
-                    .flat_map(|links| match links {
-                        Value::Array(links) => links.iter().collect(),
-                        link => vec![link],
-                    })
-                    .filter_map(Value::as_str)
-                    .map(|link| unlink(link).to_owned())
-                    .collect(),
-                works: match ticket.value("level") {
-                    Some(Value::String(level)) => matches!(level.as_str(), "task" | "subtask"),
-                    Some(Value::Null) | None => true,
-                    Some(_) => false,
-                },
+                level: ticket.value("level").cloned().unwrap_or(Value::Null),
+                depends_on: links("depends_on"),
+                blocked_by: links("blocked_by"),
                 created_at: ticket.text("created_at"),
             });
         }
