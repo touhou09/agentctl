@@ -4,7 +4,7 @@ A Rust CLI for coordinating development workflows with Orca and Obsidian Kanban.
 
 ## Develop one Epic locally
 
-`agentctl dev` takes one Epic through a checked plan, failing tests, code and `scripts/ci.sh` in one worktree. It returns a short brief for the next action and stops for the owner. `agentctl dev derive` makes the plan from the Epic, and `agentctl dev dispatch` starts one implementer through the local Orca CLI when you ask for it. It never pushes or merges. A conversational model can write the plan instead: you import its JSON, or a local MCP client submits it, and you confirm the exact plan in a terminal. The [plan quickstart (Korean)](docs/plan-quickstart.ko.md) has the steps, and the [schema](schemas/agentctl-plan-v1.schema.json) is versioned. The [Korean guide](docs/dev-mvp.ko.md) has the commands and the limits.
+`agentctl dev` takes one Epic through a checked plan, failing tests, code and `scripts/ci.sh` in one worktree. It returns a short brief for the next action and stops for the owner. `agentctl dev derive` makes the plan from the Epic, and `agentctl dev dispatch` starts one implementer through the local Orca CLI when you ask for it. After the owner approves a revision, `agentctl dev pr open` pushes it and opens one pull request. It never merges. A conversational model can write the plan instead: you import its JSON, or a local MCP client submits it, and you confirm the exact plan in a terminal. The [plan quickstart (Korean)](docs/plan-quickstart.ko.md) has the steps, and the [schema](schemas/agentctl-plan-v1.schema.json) is versioned. The [Korean guide](docs/dev-mvp.ko.md) has the commands and the limits.
 
 ## Try the fixture interface
 

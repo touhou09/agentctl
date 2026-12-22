@@ -11,6 +11,8 @@
 | 로컬 stdio MCP로 위 두 가지 호출 | 승인, 머지, 배포, 원격 접속 |
 | 로컬 Markdown 티켓 폴더의 조회 | MCP로 티켓 읽기 |
 
+이 표는 위의 합성 명령에 대한 것입니다. [`agentctl dev`](dev-mvp.ko.md)는 다릅니다. `agentctl dev pr open`은 오너가 승인한 revision을 push하고 PR 하나를 엽니다. 머지는 하지 않습니다.
+
 ## 실행하기
 
 Rust와 Cargo가 필요합니다.
