@@ -99,13 +99,16 @@
       "type": "object",
       "description": "Epic > Story > Task > Subtask. The same object that `agentctl dev plan` accepts.",
       "additionalProperties": false,
+      "if": {"required": ["autonomy"], "properties": {"autonomy": {"type": "object"}}},
+      "then": {"required": ["token_limit"], "properties": {"token_limit": {"type": "integer"}}},
       "properties": {
         "autonomy": {
-          "type": "object", "additionalProperties": false,
+          "type": ["object", "null"], "additionalProperties": false,
+          "description": "Needs token_limit. Null is the same as no field.",
           "required": ["guard_candidates"],
           "properties": {"guard_candidates": {"type":"array", "uniqueItems":true, "items":{"type":"string"}}}
         },
-        "token_limit": {"type": "integer", "minimum": 1, "description": "Enable supervised dispatch with a token budget including cache."},
+        "token_limit": {"type": ["integer", "null"], "minimum": 2, "description": "Enable supervised dispatch with a token budget including cache. App Epics only. Null is the same as no field."},
         "stories": {
           "type": "array",
           "description": "At least one Story",
@@ -211,12 +214,12 @@
                           },
                           "test_file": {
                             "type": "string",
-                            "pattern": "^(src-tauri/)?tests/[A-Za-z0-9_][A-Za-z0-9._-]*\\.rs$",
-                            "description": "Used by this Subtask only"
+                            "pattern": "^((src-tauri/)?tests/[A-Za-z0-9_][A-Za-z0-9._-]*\\.rs|([^\\s\\\\/][^\\s\\\\]*/)?[^\\s\\\\/]*\\.test\\.mjs)$",
+                            "description": "Used by this Subtask only. Rust: tests/<name>.rs, or src-tauri/tests/<name>.rs in an app. Node: [<dir>/]<name>.test.mjs."
                           },
                           "tests": {
                             "type": "array",
-                            "description": "Exact names of the Rust tests",
+                            "description": "Exact test names: Rust test functions, or Node test names",
                             "items": {
                               "type": "string",
                               "pattern": "^[A-Za-z_][A-Za-z0-9_:]*$"

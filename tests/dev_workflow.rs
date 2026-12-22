@@ -202,6 +202,13 @@ impl Fixture {
         self.git(&["commit", "-q", "-m", path]);
     }
 
+    /// Commits an executable file: Git mode `100755`.
+    fn commit_script(&self, path: &str, content: &str) {
+        self.write(path, content);
+        fs::set_permissions(self.repo.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+        self.commit(path, content);
+    }
+
     fn append(&self, line: &str) {
         let old = fs::read_to_string(self.repo.join("src/lib.rs")).unwrap();
         self.commit("src/lib.rs", &format!("{old}{line}\n"));
@@ -1677,14 +1684,106 @@ fn the_tauri_profile_needs_both_tracked_files_and_no_root_crate() {
     f.commit("src-tauri/Cargo.toml", "[package]\nname = \"any\"\n");
     f.refused(&["start", "../epic.md"], "no_trusted_checks");
     // Any package name: only the tracked files select the profile.
-    f.commit("scripts/check.sh", "#!/bin/sh\nexit 0\n");
+    f.commit_script("scripts/check.sh", "#!/bin/sh\nexit 0\n");
     f.ok(&["start", "../epic.md"]);
     assert_eq!(f.ok(&["status"])["profile"], "tauri-app");
 
     // A Cargo package at the root keeps the Rust profile.
     let f = Fixture::new("root_crate_and_tauri");
     f.write("src-tauri/Cargo.toml", "[package]\nname = \"any\"\n");
+    f.commit_script("scripts/check.sh", "#!/bin/sh\nexit 0\n");
+    f.ok(&["start", "../epic.md"]);
+    assert_eq!(f.ok(&["status"])["profile"], "rust");
+}
+
+/// A state from another build stops. It is not read as a Rust Epic.
+#[test]
+fn an_unknown_epic_field_stops_with_invalid_state() {
+    let f = Fixture::new("unknown_epic_field");
+    f.ok(&["start", "../epic.md"]);
+    let file = f.repo.join(".git/agentctl/state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    state["epic"]["retired_profile"] = json!(true);
+    fs::write(&file, state.to_string()).unwrap();
+    let out = f.dev(&["status"]).output().unwrap();
+    refusal(&out, "invalid_state");
+    let message = String::from_utf8_lossy(&out.stderr);
+    assert!(message.contains("build that started it"), "{message}");
+}
+
+/// Without a current permit, a supervised step stops. The test shortens the wait.
+#[test]
+fn a_supervised_step_without_a_permit_stops_with_supervisor_required() {
+    let f = Fixture::planned("no_permit");
+    let file = f.repo.join(".git/agentctl/state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    state["plan"]["token_limit"] = json!(1000);
+    state["confirmation"] = json!({"proposal":"fixture","at":1});
+    state["dispatches"] = json!([{"dispatch_id":"ctx_1","request":"r","plan_digest":"fixture","agent":"claude","model":"x","effort":"high","requested_by":"term_me","requested_at":1,"state":"verified","void":false}]);
+    fs::write(&file, state.to_string()).unwrap();
+    f.commit("tests/greets.rs", "fn greets() {}\n");
+    let start = Instant::now();
+    let out = f
+        .dev(&["check", ME])
+        .env("AGENTCTL_PERMIT_WAIT", "1")
+        .output()
+        .unwrap();
+    refusal(&out, "supervisor_required");
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(f.cargo_log().is_empty());
+}
+
+/// A check runs from the base. A link can lead into code that a step changes, so only the
+/// Git mode counts: a regular manifest and a `100755` script.
+#[test]
+fn checks_run_only_from_tracked_regular_files_and_executable_scripts() {
+    let f = Fixture::new("check_modes");
+    f.git(&["rm", "-q", "Cargo.toml"]);
+    f.write("src-tauri/Cargo.toml", "[package]\nname = \"any\"\n");
+    f.write("src-tauri/src/app-ci.sh", "");
+    write_executable(
+        &f.repo.join("src-tauri/src/app-ci.sh"),
+        "#!/bin/sh\nexit 0\n",
+    );
+    std::os::unix::fs::symlink(
+        "../src-tauri/src/app-ci.sh",
+        f.repo.join("scripts/check.sh"),
+    )
+    .unwrap();
+    f.commit("src-tauri/src/lib.rs", "// app\n");
+    assert!(
+        f.git(&["ls-files", "-s", "scripts/check.sh"])
+            .starts_with("120000")
+    );
+    f.refused(&["start", "../epic.md"], "no_trusted_checks");
+    fs::remove_file(f.repo.join("scripts/check.sh")).unwrap();
     f.commit("scripts/check.sh", "#!/bin/sh\nexit 0\n");
+    f.refused(&["start", "../epic.md"], "no_trusted_checks");
+    fs::remove_file(f.repo.join("scripts/check.sh")).unwrap();
+    f.commit("scripts/check.sh/readme", "a directory\n");
+    f.refused(&["start", "../epic.md"], "no_trusted_checks");
+    fs::remove_dir_all(f.repo.join("scripts/check.sh")).unwrap();
+    f.commit_script("scripts/check.sh", "#!/bin/sh\nexit 0\n");
+    fs::remove_file(f.repo.join("src-tauri/Cargo.toml")).unwrap();
+    std::os::unix::fs::symlink("src/Cargo.toml", f.repo.join("src-tauri/Cargo.toml")).unwrap();
+    f.commit("src-tauri/src/Cargo.toml", "[package]\nname = \"any\"\n");
+    f.refused(&["start", "../epic.md"], "no_trusted_checks");
+    fs::remove_file(f.repo.join("src-tauri/Cargo.toml")).unwrap();
+    f.commit("src-tauri/Cargo.toml", "[package]\nname = \"any\"\n");
+    f.ok(&["start", "../epic.md"]);
+    assert_eq!(f.ok(&["status"])["profile"], "tauri-app");
+
+    // The Rust profile runs scripts/ci.sh directly: the same rule holds.
+    let f = Fixture::new("ci_link");
+    fs::remove_file(f.repo.join("scripts/ci.sh")).unwrap();
+    write_executable(&f.repo.join("src/ci.sh"), "#!/bin/sh\nexit 0\n");
+    std::os::unix::fs::symlink("../src/ci.sh", f.repo.join("scripts/ci.sh")).unwrap();
+    f.commit("src/lib.rs", "// linked\n");
+    f.refused(&["start", "../epic.md"], "no_trusted_checks");
+    fs::remove_file(f.repo.join("scripts/ci.sh")).unwrap();
+    f.commit("scripts/ci.sh", "#!/bin/sh\nexit 0\n");
+    f.refused(&["start", "../epic.md"], "no_trusted_checks");
+    f.commit_script("scripts/ci.sh", "#!/bin/sh\nexit 0\n");
     f.ok(&["start", "../epic.md"]);
     assert_eq!(f.ok(&["status"])["profile"], "rust");
 }
@@ -1702,13 +1801,45 @@ fn the_node_profile_needs_its_engine_and_check_scripts_and_yields_to_tauri() {
     f.refused(&["start", "../epic.md"], "no_trusted_checks");
     f.commit("package.json", &package(json!({"check": "node -e 0"})));
     f.refused(&["start", "../epic.md"], "no_trusted_checks");
-    // A Tauri app with a root package.json is a Tauri app.
+    // npm runs an empty script and exits 0, so it checks nothing.
+    for (check, test) in [(" ", "node --test"), ("node -e 0", ""), ("", " \t")] {
+        f.commit(
+            "package.json",
+            &package(json!({"check": check, "test": test})),
+        );
+        f.refused(&["start", "../epic.md"], "no_trusted_checks");
+    }
+    // A nested manifest without an executable scripts/check.sh is a Node package. Its Rust
+    // code then has no check of its own.
     f.write("src-tauri/Cargo.toml", "[package]\nname = \"any\"\n");
-    f.write("scripts/check.sh", "#!/bin/sh\nexit 0\n");
     f.commit(
         "package.json",
         &package(json!({"check": "node -e 0", "test": "node --test"})),
     );
+    f.commit("scripts/check.sh/readme", "a directory\n");
+    f.ok(&["start", "../epic.md"]);
+    assert_eq!(f.ok(&["status"])["profile"], "node");
+    let f = Fixture::new("node_and_tauri");
+    f.git(&["rm", "-q", "Cargo.toml"]);
+    f.write("tsconfig.json", "{}\n");
+    f.write("src-tauri/Cargo.toml", "[package]\nname = \"any\"\n");
+    f.write(
+        "package.json",
+        &package(json!({"check": "node -e 0", "test": "node --test"})),
+    );
+    f.commit("src-tauri/src/lib.rs", "// no scripts/check.sh\n");
+    f.ok(&["start", "../epic.md"]);
+    assert_eq!(f.ok(&["status"])["profile"], "node");
+    // A Tauri app with a root package.json is a Tauri app.
+    let f = Fixture::new("tauri_and_node");
+    f.git(&["rm", "-q", "Cargo.toml"]);
+    f.write("tsconfig.json", "{}\n");
+    f.write("src-tauri/Cargo.toml", "[package]\nname = \"any\"\n");
+    f.write(
+        "package.json",
+        &package(json!({"check": "node -e 0", "test": "node --test"})),
+    );
+    f.commit_script("scripts/check.sh", "#!/bin/sh\nexit 0\n");
     f.ok(&["start", "../epic.md"]);
     assert_eq!(f.ok(&["status"])["profile"], "tauri-app");
 
@@ -1881,6 +2012,11 @@ fn a_node_package_runs_exact_node_tests_and_its_own_checks() {
     sub["test_file"] = json!(format!("{DIR}/reply.test.mjs"));
     fs::write(f.root.join("plan.json"), p.to_string()).unwrap();
     f.refused(&["plan", ME, "../plan.json"], "invalid_plan");
+    // Naming a test file in `paths` would let GREEN change it. A directory does not.
+    p["stories"][0]["tasks"][0]["subtasks"][0]["paths"] =
+        json!([format!("{DIR}/"), format!("{DIR}/reply.test.mjs")]);
+    fs::write(f.root.join("plan.json"), p.to_string()).unwrap();
+    f.refused(&["plan", ME, "../plan.json"], "invalid_plan");
     p["stories"][0]["tasks"][0]["subtasks"][0]["paths"] = json!([format!("{DIR}/")]);
     f.submit(&p);
 
@@ -1938,6 +2074,18 @@ fn a_node_package_runs_exact_node_tests_and_its_own_checks() {
         "{commands:?}"
     );
     assert!(f.cargo_log().is_empty());
+
+    // Recovery names the tool of this profile.
+    let node = f.root.join("bin/node");
+    write_executable(&node, "#!/bin/sh\nexit 1\n");
+    let then = f.ok(&["status"])["next"]["then"].to_string();
+    assert!(then.contains("node --version"), "{then}");
+    let refused = f.dev(&["check", ME]).output().unwrap();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("node --version"));
+    write_executable(&node, "#!/bin/sh\necho v0.0.1\n");
+    let then = f.ok(&["status"])["next"]["then"].to_string();
+    assert!(then.contains("Node version"), "{then}");
+    fs::remove_file(node).unwrap();
 }
 
 // A ticket of the configured folder becomes the Epic of a start: its ID and title, and one

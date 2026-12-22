@@ -45,11 +45,45 @@ impl Fixture {
         fs::set_permissions(root.join("bin/orca"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(repo.join("Cargo.toml"), "").unwrap();
         fs::write(repo.join("scripts/ci.sh"), "").unwrap();
+        fs::set_permissions(
+            repo.join("scripts/ci.sh"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
         fs::write(root.join("plan.json"), SAMPLE).unwrap();
         let fixture = Self { root, repo };
         fixture.git(&["init", "-q", "-b", "work"]);
         fixture.commit();
         fixture
+    }
+
+    /// A Tauri app: a nested manifest and an executable scripts/check.sh.
+    fn app(name: &str) -> Self {
+        let f = Self::new(name);
+        f.git(&["rm", "-q", "Cargo.toml"]);
+        fs::create_dir_all(f.repo.join("src-tauri")).unwrap();
+        fs::write(
+            f.repo.join("src-tauri/Cargo.toml"),
+            "[package]\nname = \"demo-app\"\n",
+        )
+        .unwrap();
+        let script = f.repo.join("scripts/check.sh");
+        fs::write(&script, "").unwrap();
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
+        f.commit();
+        f
+    }
+
+    /// A Node package for Node 22 or later.
+    fn node(name: &str) -> Self {
+        let f = Self::new(name);
+        f.git(&["rm", "-q", "Cargo.toml", "scripts/ci.sh"]);
+        let package = r#"{"name": "demo-sdk", "engines": {"node": ">=22"},
+            "scripts": {"check": "node -e 0", "test": "node --test"}}"#;
+        fs::write(f.repo.join("package.json"), package).unwrap();
+        fs::write(f.repo.join("tsconfig.json"), "{}").unwrap();
+        f.commit();
+        f
     }
 
     fn command(&self, program: &str) -> Command {
@@ -99,6 +133,34 @@ impl Fixture {
     fn import(&self, plan: &Value) -> Output {
         fs::write(self.root.join("other.json"), plan.to_string()).unwrap();
         self.dev(&["import", "../other.json"]).output().unwrap()
+    }
+
+    /// Confirms a proposal in a pseudo-terminal, as the owner does. Returns what it showed.
+    fn confirm(&self, id: &str) -> String {
+        let mut child = self
+            .command("script")
+            .args([
+                "-q",
+                "/dev/null",
+                env!("CARGO_BIN_EXE_agentctl"),
+                "dev",
+                "confirm",
+                id,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (mut stdin, mut stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let (mut shown, mut byte) = (Vec::new(), [0]);
+        while !shown.ends_with(b"to confirm: ") {
+            stdout.read_exact(&mut byte).expect("a question");
+            shown.push(byte[0]);
+        }
+        writeln!(stdin, "{}", &id[..12]).unwrap();
+        stdout.read_to_end(&mut shown).unwrap();
+        child.wait().unwrap();
+        String::from_utf8_lossy(&shown).into_owned()
     }
 
     /// One complete MCP client session in its own server process.
@@ -601,25 +663,217 @@ fn supervision_is_opt_in_and_restricted_to_app_proposals() {
     refusal(&f.import(&p), "invalid_plan");
     let schema: Value =
         serde_json::from_str(include_str!("../schemas/agentctl-plan-v1.schema.json")).unwrap();
+    // A permit needs `0 < tokens < limit`, so a limit of 1 could never run.
     assert_eq!(
         schema["properties"]["plan"]["properties"]["token_limit"]["minimum"],
-        1
+        2
     );
+}
+
+/// A supervised Epic starts its worker only when its supervisor says that it runs.
+#[test]
+fn a_supervised_dispatch_needs_its_supervisor() {
+    let f = Fixture::app("supervised-dispatch");
+    let id = success(&f.import(&app_plan()))["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let shown = f.confirm(&id);
+    assert!(
+        shown.contains("--supervised") && shown.contains("supervisor_required"),
+        "{shown}"
+    );
+    let dispatch = |extra: &[&str]| {
+        let args = [
+            &["dispatch", &id, "claude", "claude-opus-5-5", "high"],
+            extra,
+        ]
+        .concat();
+        f.dev(&args)
+            .env("ORCA_TERMINAL_HANDLE", "term_me")
+            .env("ORCA_PANE_KEY", "tab:leaf")
+            .output()
+            .unwrap()
+    };
+    refusal(&dispatch(&[]), "supervisor_required");
+    let log = || fs::read_to_string(f.root.join("orca.log")).unwrap_or_default();
+    assert!(!log().contains("worker-start"), "{}", log());
+    dispatch(&["--supervised"]);
+    assert!(log().contains("worker-start"), "{}", log());
+}
+
+/// A JSON Schema check in Node: JSON Schema patterns are ECMA-262 regular expressions. It
+/// knows only the keywords of this schema and stops at any other, so a new one fails here.
+const VALIDATOR: &str = r#"
+const [schema, docs] = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const known = new Set(['$schema', '$id', 'title', 'description', 'default', 'type', 'enum',
+  'properties', 'required', 'additionalProperties', 'items', 'minItems', 'uniqueItems',
+  'minLength', 'maxLength', 'pattern', 'minimum', 'if', 'then']);
+const walk = s => {
+  for (const k of Object.keys(s)) if (!known.has(k)) throw new Error(`keyword ${k}`);
+  Object.values(s.properties ?? {}).forEach(walk);
+  [s.items, s.if, s.then].filter(Boolean).forEach(walk);
+};
+walk(schema);
+const kind = v => v === null ? 'null' : Array.isArray(v) ? 'array'
+  : Number.isInteger(v) ? 'integer' : typeof v;
+const check = (s, v, at) => {
+  const types = [].concat(s.type ?? []);
+  if (types.length && !types.includes(kind(v))) return [`${at}: type`];
+  const out = [];
+  if (s.enum && !s.enum.some(e => JSON.stringify(e) === JSON.stringify(v))) out.push(`${at}: enum`);
+  if (typeof v === 'string') {
+    const n = [...v].length;
+    if (n < (s.minLength ?? 0) || n > (s.maxLength ?? Infinity)) out.push(`${at}: length`);
+    if (s.pattern && !new RegExp(s.pattern, 'u').test(v)) out.push(`${at}: pattern`);
+  }
+  if (typeof v === 'number' && v < (s.minimum ?? -Infinity)) out.push(`${at}: minimum`);
+  if (Array.isArray(v)) {
+    if (v.length < (s.minItems ?? 0)) out.push(`${at}: minItems`);
+    if (s.uniqueItems && new Set(v.map(x => JSON.stringify(x))).size !== v.length) {
+      out.push(`${at}: uniqueItems`);
+    }
+    v.forEach((x, i) => out.push(...check(s.items ?? {}, x, `${at}/${i}`)));
+  }
+  if (kind(v) === 'object') {
+    for (const name of s.required ?? []) if (!(name in v)) out.push(`${at}: needs ${name}`);
+    for (const [name, x] of Object.entries(v)) {
+      if (s.properties?.[name]) out.push(...check(s.properties[name], x, `${at}/${name}`));
+      else if (s.additionalProperties === false) out.push(`${at}: unknown ${name}`);
+    }
+  }
+  if (s.if && check(s.if, v, at).length === 0) out.push(...check(s.then ?? {}, v, at));
+  return out;
+};
+console.log(JSON.stringify(docs.map(d => check(schema, d, ''))));
+"#;
+
+/// The errors of each document against the published schema.
+fn schema_errors(docs: &[Value]) -> Vec<Value> {
+    let mut child = Command::new("node")
+        .args(["-e", VALIDATOR])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+    let input = json!([schema, docs]).to_string();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn app_plan() -> Value {
+    json!({"format":"agentctl.plan/v1","epic":{"id":"APP-2","summary":"local","title":"app","acceptance":[{"id":"u","result":"app starts"}],"scope":["src-tauri/src/"],"out_of_scope":["web/"]},"plan":{"token_limit":100,"stories":[{"id":"s","title":"story","tasks":[{"id":"t","title":"task","subtasks":[{"id":"x","title":"test","acceptance":"app starts","covers":["u"],"test_file":"src-tauri/tests/launch.rs","tests":["starts"],"paths":["src-tauri/src/"]}]}]}]}})
+}
+
+fn node_plan() -> Value {
+    json!({"format": "agentctl.plan/v1",
+        "epic": {"id": "EPIC-ECHO", "title": "Echo reply", "summary": "local only",
+            "acceptance": [{"id": "A1", "result": "the echo module replies"}],
+            "scope": ["examples/echo/"], "out_of_scope": ["docs/"]},
+        "plan": {"stories": [{"id": "S1", "title": "connect", "risks": [], "depends_on": [],
+            "tasks": [{"id": "T1", "title": "reply", "depends_on": [], "subtasks": [
+                {"id": "U1", "title": "reply test", "covers": ["A1"],
+                 "acceptance": "the echo module replies",
+                 "test_file": "examples/echo/reply.test.mjs",
+                 "tests": ["echo_reply"], "paths": ["examples/echo/"],
+                 "depends_on": []}]}]}]}})
+}
+
+/// The published schema and the CLI accept the same plans in each profile.
+#[test]
+fn the_schema_and_the_cli_accept_the_same_plans_in_each_profile() {
+    let (rust, app, node) = (
+        Fixture::new("schema-rust"),
+        Fixture::app("schema-app"),
+        Fixture::node("schema-node"),
+    );
+    let with = |mut doc: Value, pointer: &str, value: Value| {
+        *doc.pointer_mut(pointer).unwrap() = value;
+        doc
+    };
+    let plan = |doc: Value, field: &str, value: Value| {
+        let mut doc = doc;
+        doc["plan"][field] = value;
+        doc
+    };
+    let test_file = "/plan/stories/0/tasks/0/subtasks/0/test_file";
+    let unsupervised = {
+        let mut doc = app_plan();
+        doc["plan"].as_object_mut().unwrap().remove("token_limit");
+        doc
+    };
+    let cases = [
+        (&rust, sample(), true),
+        (&app, app_plan(), true),
+        (&app, unsupervised.clone(), true),
+        (&app, plan(app_plan(), "token_limit", json!(2)), true),
+        (&app, plan(app_plan(), "token_limit", json!(1)), false),
+        (
+            &app,
+            plan(app_plan(), "autonomy", json!({"guard_candidates": ["x"]})),
+            true,
+        ),
+        // Null is the same as no field.
+        (
+            &app,
+            plan(
+                plan(unsupervised.clone(), "token_limit", json!(null)),
+                "autonomy",
+                json!(null),
+            ),
+            true,
+        ),
+        (
+            &app,
+            plan(
+                unsupervised.clone(),
+                "autonomy",
+                json!({"guard_candidates": []}),
+            ),
+            false,
+        ),
+        (
+            &app,
+            plan(
+                plan(unsupervised, "token_limit", json!(null)),
+                "autonomy",
+                json!({"guard_candidates": []}),
+            ),
+            false,
+        ),
+        (&node, node_plan(), true),
+        (
+            &node,
+            with(node_plan(), test_file, json!("reply.test.mjs")),
+            true,
+        ),
+        (
+            &node,
+            with(node_plan(), test_file, json!("examples/echo/reply.mjs")),
+            false,
+        ),
+    ];
+    let errors = schema_errors(&cases.iter().map(|c| c.1.clone()).collect::<Vec<_>>());
+    for ((f, doc, valid), errors) in cases.iter().zip(errors) {
+        fs::write(f.root.join("case.json"), doc.to_string()).unwrap();
+        let cli = f.dev(&["preview", "../case.json"]).output().unwrap();
+        assert_eq!(errors == json!([]), *valid, "schema: {errors} {doc}");
+        assert_eq!(cli.status.success(), *valid, "cli: {cli:?} {doc}");
+    }
 }
 
 #[test]
 fn automation_changes_the_confirmation_id_and_requires_known_candidates() {
-    let f = Fixture::new("automation-id");
-    f.git(&["rm", "-q", "Cargo.toml"]);
-    fs::create_dir_all(f.repo.join("src-tauri")).unwrap();
-    fs::write(
-        f.repo.join("src-tauri/Cargo.toml"),
-        "[package]\nname = \"demo-app\"\n",
-    )
-    .unwrap();
-    fs::write(f.repo.join("scripts/check.sh"), "").unwrap();
-    f.commit();
-    let mut p = json!({"format":"agentctl.plan/v1","epic":{"id":"APP-2","summary":"local","title":"app","acceptance":[{"id":"u","result":"app starts"}],"scope":["src-tauri/src/"],"out_of_scope":["web/"]},"plan":{"token_limit":100,"stories":[{"id":"s","title":"story","tasks":[{"id":"t","title":"task","subtasks":[{"id":"x","title":"test","acceptance":"app starts","covers":["u"],"test_file":"src-tauri/tests/launch.rs","tests":["starts"],"paths":["src-tauri/src/"]}]}]}]}});
+    let f = Fixture::app("automation-id");
+    let mut p = app_plan();
     let original = success(&f.import(&p))["id"].clone();
     assert!(original.is_string());
     p["plan"]["autonomy"] = json!({"guard_candidates":[]});
@@ -634,53 +888,14 @@ fn automation_changes_the_confirmation_id_and_requires_known_candidates() {
 /// A small Node plan is confirmed and dispatched. Only stubs: no agent starts.
 #[test]
 fn a_node_plan_is_confirmed_and_dispatched_in_a_node_package() {
-    let f = Fixture::new("node-plan");
-    f.git(&["rm", "-q", "Cargo.toml", "scripts/ci.sh"]);
-    let package = r#"{"name": "demo-sdk", "engines": {"node": ">=22"},
-        "scripts": {"check": "node -e 0", "test": "node --test"}}"#;
-    fs::write(f.repo.join("package.json"), package).unwrap();
-    fs::write(f.repo.join("tsconfig.json"), "{}").unwrap();
-    f.commit();
-    let plan = json!({"format": "agentctl.plan/v1",
-        "epic": {"id": "EPIC-ECHO", "title": "Echo reply", "summary": "local only",
-            "acceptance": [{"id": "A1", "result": "the echo module replies"}],
-            "scope": ["examples/echo/"], "out_of_scope": ["docs/"]},
-        "plan": {"stories": [{"id": "S1", "title": "connect", "risks": [], "depends_on": [],
-            "tasks": [{"id": "T1", "title": "reply", "depends_on": [], "subtasks": [
-                {"id": "U1", "title": "reply test", "covers": ["A1"],
-                 "acceptance": "the echo module replies",
-                 "test_file": "examples/echo/reply.test.mjs",
-                 "tests": ["echo_reply"], "paths": ["examples/echo/"],
-                 "depends_on": []}]}]}]}});
-    fs::write(f.root.join("echo.json"), plan.to_string()).unwrap();
+    let f = Fixture::node("node-plan");
+    fs::write(f.root.join("echo.json"), node_plan().to_string()).unwrap();
     f.ok(&["preview", "../echo.json"]);
     let id = f.ok(&["import", "../echo.json"])["id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let mut child = f
-        .command("script")
-        .args([
-            "-q",
-            "/dev/null",
-            env!("CARGO_BIN_EXE_agentctl"),
-            "dev",
-            "confirm",
-            &id,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (mut stdin, mut stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
-    let (mut shown, mut byte) = (Vec::new(), [0]);
-    while !shown.ends_with(b"to confirm: ") {
-        stdout.read_exact(&mut byte).expect("a question");
-        shown.push(byte[0]);
-    }
-    writeln!(stdin, "{}", &id[..12]).unwrap();
-    stdout.read_to_end(&mut shown).unwrap();
-    child.wait().unwrap();
+    f.confirm(&id);
     let status = f.ok(&["status"]);
     assert_eq!(status["profile"], "node", "{status}");
     assert_eq!(status["confirmation"]["proposal"], id.as_str());

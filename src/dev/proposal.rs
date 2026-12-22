@@ -502,7 +502,7 @@ fn outline(document: &Document) -> String {
     }
     lines.push(format!("  may change: {}", epic.scope.join(", ")));
     if let Some(limit) = plan.token_limit {
-        lines.push(format!("  Supervised Epic: one Claude Opus 5.5 high worker, {limit} tokens including cache. The controller updates tickets and stops the worker on exceptions. No merge."));
+        lines.push(format!("  Supervised Epic: one Claude Opus 5.5 high worker, {limit} tokens including cache. agentctl has no supervisor: yours starts it with dispatch ... --supervised and grants each step in epic-permit.json. A step without a permit stops with supervisor_required. No merge."));
     }
     if let Some(policy) = &plan.autonomy {
         lines.push(format!("  Preapprove one replacement after verified failure within this same budget, defer missing local resources, accept passing test-only guards for {:?}. No automatic restart after a stop.", policy.guard_candidates));

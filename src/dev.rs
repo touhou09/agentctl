@@ -24,7 +24,7 @@ agentctl dev start --ticket <id> [--scope <path>]...\n\
 agentctl dev claim <identity> [--take-over <identity>]\n\
 agentctl dev defer <identity> <subtask> <device|dependency|capacity>\n\
 agentctl dev derive\n\
-agentctl dev dispatch <plan_digest> <agent> <model> <effort>\n\
+agentctl dev dispatch <plan_digest> <agent> <model> <effort> [--supervised]\n\
 agentctl dev plan <identity> <plan.json>\n\
 agentctl dev amend-guard <proposal> <dispatch> <target> <revision> <delegate> <decision>\n\
 agentctl dev replace-stopped <dispatch> <revision> <delegate> <decision>\n\
@@ -123,7 +123,9 @@ struct State {
     deferral_epoch: u64,
 }
 
+/// A field that this build does not know stops the Epic: no field is silently dropped.
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Epic {
     #[serde(default)]
     tauri_app: bool,
@@ -149,6 +151,13 @@ struct Epic {
     risks: Vec<(String, Risk)>,
     #[serde(default)]
     open_questions: Vec<String>,
+}
+
+impl Epic {
+    /// The toolchain that the checks of this Epic run.
+    fn tool(&self) -> &'static str {
+        if self.node { "node" } else { "cargo" }
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -371,9 +380,11 @@ impl Plan {
 
     fn validate(&self, epic: &Epic) -> std::result::Result<(), String> {
         if let Some(limit) = self.token_limit
-            && (limit == 0 || !epic.tauri_app || epic.id.is_empty())
+            && (limit < 2 || !epic.tauri_app || epic.id.is_empty())
         {
-            return Err("A token budget needs an imported app Epic and a positive limit.".into());
+            return Err(
+                "A token budget needs an imported app Epic and a limit of 2 or more.".into(),
+            );
         }
         if let Some(policy) = &self.autonomy {
             let ids = &policy.guard_candidates;
@@ -451,7 +462,7 @@ impl Plan {
             };
             if !own_file || !test_files.insert(&subtask.test_file) {
                 let file = match (epic.node, epic.tauri_app) {
-                    (true, _) => "<dir>/<name>.test.mjs",
+                    (true, _) => "[<dir>/]<name>.test.mjs",
                     (_, true) => "src-tauri/tests/<name>.rs",
                     _ => "tests/<name>.rs",
                 };
@@ -482,13 +493,13 @@ impl Plan {
                 return Err(format!("{id} uses {path:?} outside the scope of the Epic."));
             }
         }
-        // A Node test sits beside its code. The scope check of each step keeps it unchanged.
-        for path in self
-            .items()
-            .flat_map(|item| &item.subtask.paths)
-            .filter(|_| !epic.node)
-        {
-            if test_files.iter().any(|file| covers(path, file)) {
+        // A Node test sits beside its code, so a directory may hold it: the scope check of each
+        // step keeps it unchanged. A path that names the test file would let a step change it.
+        for path in self.items().flat_map(|item| &item.subtask.paths) {
+            if test_files.iter().any(|file| match epic.node {
+                true => path.trim_end_matches('/') == file.as_str(),
+                false => covers(path, file),
+            }) {
                 return Err(format!("{path:?} would let code changes edit a test file."));
             }
         }
@@ -755,20 +766,23 @@ impl Workspace {
         }
     }
 
+    /// True if `file` is a regular file in `revision`; with `executable`, only mode `100755`.
+    /// The Git mode counts, not the file: a link can lead into code that a step may change.
+    fn tracked(&self, revision: &str, file: &str, executable: bool) -> Result<bool> {
+        let entry = self.git(&["ls-tree", revision, "--", file])?;
+        Ok(match entry.as_deref().and_then(|e| e.split(' ').next()) {
+            Some("100755") => true,
+            Some("100644") => !executable,
+            _ => false,
+        })
+    }
+
     /// Only Git-tracked project files select the app checks. Plans cannot supply commands.
     /// A Tauri app: no Cargo project at the root, a nested manifest and its check script.
     fn tauri_app(&self) -> Result<bool> {
-        for (file, wanted) in [
-            ("Cargo.toml", false),
-            (TAURI_MANIFEST, true),
-            (TAURI_CI, true),
-        ] {
-            let found = self.git(&["cat-file", "-e", &format!("HEAD:{file}")])?;
-            if found.is_some() != wanted {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(self.git(&["cat-file", "-e", "HEAD:Cargo.toml"])?.is_none()
+            && self.tracked("HEAD", TAURI_MANIFEST, false)?
+            && self.tracked("HEAD", TAURI_CI, true)?)
     }
 
     /// A Node project: a Git-tracked package.json for Node 22 or later with the `check` and
@@ -777,13 +791,15 @@ impl Workspace {
         if self.git(&["cat-file", "-e", "HEAD:Cargo.toml"])?.is_some() || self.tauri_app()? {
             return Ok(false);
         }
+        // npm runs an empty script and exits 0.
+        let command = |v: &Value| v.as_str().is_some_and(|c| !c.trim().is_empty());
         Ok(self
             .git(&["show", "HEAD:package.json"])?
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .is_some_and(|p| {
                 p["engines"]["node"] == ">=22"
-                    && p["scripts"]["check"].is_string()
-                    && p["scripts"]["test"].is_string()
+                    && command(&p["scripts"]["check"])
+                    && command(&p["scripts"]["test"])
             }))
     }
 
@@ -844,7 +860,10 @@ impl Workspace {
         };
         match serde_json::from_slice::<State>(&bytes) {
             Ok(state) if state.version == 1 => Ok(Some(state)),
-            _ => refuse("invalid_state", "The stored Epic state is not readable."),
+            _ => refuse(
+                "invalid_state",
+                "The stored Epic state is not readable. Finish it with the build that started it.",
+            ),
         }
     }
 
@@ -1092,6 +1111,7 @@ impl State {
                     "action": "claim",
                     "plan_digest": digest,
                     "then": match digest {
+                        Some(_) if self.supervised() => "Its supervisor runs: agentctl dev dispatch <plan_digest> claude claude-opus-5-5 high --supervised",
                         Some(_) => "agentctl dev dispatch <plan_digest> <agent> <model> <effort>, or agentctl dev claim <agent>:<session>",
                         None => "agentctl dev derive, or agentctl dev claim <agent>:<session>",
                     }
@@ -1152,7 +1172,7 @@ impl State {
             Position::RestoreToolchain => {
                 return json!({
                     "action": "restore_toolchain", "reason": "cargo_unavailable",
-                    "then": "Check HOME and PATH for this client. Run cargo --version, then read status again."
+                    "then": format!("Check HOME and PATH for this client. Run {} --version, then read status again.", self.epic.tool())
                 });
             }
             Position::AwaitOwner => {
@@ -1210,8 +1230,9 @@ impl State {
             })
         {
             brief["reason"] = json!("cargo_version_changed");
+            let tool = if self.epic.node { "Node" } else { "Cargo" };
             brief["then"] = json!(format!(
-                "Restore the checked Cargo version or run: agentctl dev check {}",
+                "Restore the checked {tool} version or run: agentctl dev check {}",
                 implementer.unwrap()
             ));
         }
@@ -1797,7 +1818,12 @@ impl State {
             return refuse("supervisor_required", "Use the confirmed Epic dispatch.");
         };
         let step = step_name(&target, stage);
-        let until = Instant::now() + Duration::from_secs(45);
+        // Tests shorten the wait. Nothing can make it longer.
+        let wait = std::env::var("AGENTCTL_PERMIT_WAIT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map_or(45, |s: u64| s.min(45));
+        let until = Instant::now() + Duration::from_secs(wait);
         while Instant::now() < until {
             if let Ok(data) = fs::read(workspace.dir.join("epic-permit.json"))
                 && let Ok(g) = serde_json::from_slice::<Value>(&data)
@@ -1832,7 +1858,10 @@ fn check_revision(workspace: &mut Workspace, identity: &str) -> Result<(Outcome,
             Position::RestoreToolchain => {
                 return refuse(
                     "cargo_unavailable",
-                    "Check HOME and PATH, then run cargo --version.",
+                    format!(
+                        "Check HOME and PATH, then run {} --version.",
+                        state.epic.tool()
+                    ),
                 );
             }
             Position::Hold { .. } => {
@@ -2039,16 +2068,23 @@ fn begin(workspace: &Workspace, epic: Epic) -> Result<State> {
     if !facts.clean {
         return refuse("dirty_worktree", "Commit or remove every change first.");
     }
-    for file in if epic.node {
-        ["package.json", "tsconfig.json"]
+    for (file, executable) in if epic.node {
+        [("package.json", false), ("tsconfig.json", false)]
     } else if epic.tauri_app {
-        [TAURI_MANIFEST, TAURI_CI]
+        [(TAURI_MANIFEST, false), (TAURI_CI, true)]
     } else {
-        ["Cargo.toml", CI]
+        [("Cargo.toml", false), (CI, true)]
     } {
-        let tracked = format!("{}:{file}", facts.head);
-        if workspace.git(&["cat-file", "-e", &tracked])?.is_none() {
-            return refuse("no_trusted_checks", format!("The base needs {file}."));
+        if !workspace.tracked(&facts.head, file, executable)? {
+            let kind = if executable {
+                "an executable"
+            } else {
+                "a regular"
+            };
+            return refuse(
+                "no_trusted_checks",
+                format!("The base needs {file} as {kind} file in Git."),
+            );
         }
     }
     Ok(State {
@@ -2516,8 +2552,11 @@ fn dispatch(args: &[&str]) -> Result<ExitCode> {
             print(&json!({"dispatch":state.dispatch()}))?;
             return Ok(ExitCode::SUCCESS);
         }
-        ["dispatch", digest, agent, model, effort] => {
-            let state = orca::dispatch(workspace, [digest, agent, model, effort])?;
+        ["dispatch", digest, agent, model, effort, rest @ ..]
+            if matches!(rest, [] | ["--supervised"]) =>
+        {
+            let supervised = !rest.is_empty();
+            let state = orca::dispatch(workspace, [digest, agent, model, effort], supervised)?;
             let next = state.brief(workspace, &workspace.facts()?);
             print(&json!({"dispatch": state.dispatch(), "next": next}))?;
             return Ok(ExitCode::SUCCESS);

@@ -52,7 +52,12 @@ pub(super) enum Progress {
     Verified,
 }
 
-pub(super) fn dispatch(workspace: &mut Workspace, args: [&str; 4]) -> Result<State> {
+/// `supervised`: the caller states that a supervisor grants each step of a supervised Epic.
+pub(super) fn dispatch(
+    workspace: &mut Workspace,
+    args: [&str; 4],
+    supervised: bool,
+) -> Result<State> {
     let [digest, agent, model, effort] = args;
     let valid = |value: &str| valid_id(value) && !value.starts_with('-');
     if ![agent, model, effort].into_iter().all(valid) {
@@ -60,6 +65,13 @@ pub(super) fn dispatch(workspace: &mut Workspace, args: [&str; 4]) -> Result<Sta
     }
     let _lock = workspace.lock()?;
     let mut state = workspace.state()?;
+    // agentctl has no supervisor. Without one, the worker waits for a permit and stops.
+    if state.supervised() && !supervised {
+        return refuse(
+            "supervisor_required",
+            "A supervised Epic starts only from its supervisor: dispatch ... --supervised.",
+        );
+    }
     if state.supervised()
         && ([agent, model, effort] != ["claude", "claude-opus-5-5", "high"]
             || state.dispatches.iter().any(|d| d.void))
