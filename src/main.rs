@@ -1,4 +1,4 @@
-//! agentctl: takes one local Markdown ticket to a reviewed commit. See docs/engine.md.
+//! agentctl: takes one local Markdown ticket to a PR, and closes it after the merge. See docs/engine.md.
 
 mod ai;
 mod engine;

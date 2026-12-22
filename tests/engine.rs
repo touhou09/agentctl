@@ -39,6 +39,37 @@ printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"
   '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":40,"output_tokens":7}}'
 "#;
 
+// Answers like gh 2.87 (`pr checks --json` prints the checks and exits 1 on a failure). Logs each
+// call, counts each subcommand, and sources `$FAKE/<sub>-<n>.sh` if it exists. The PR is
+// `$FAKE/pr-state` (OPEN, CLOSED or MERGED); its head is the remote branch.
+const FAKE_GH: &str = r#"#!/bin/sh
+echo "$*" >> "$FAKE/gh.log"
+sub="$1-$2"; n=$(($(cat "$FAKE/$sub.n" 2>/dev/null || echo 0) + 1)); echo $n > "$FAKE/$sub.n"
+while [ $# -gt 0 ]; do case "$1" in --body-file) body=$2;; --base) base=$2;; esac; shift; done
+tip=$(git --git-dir="$FAKE/../remote.git" rev-parse -q --verify refs/heads/agentctl/demo-1)
+STATE=$(cat "$FAKE/pr-state" 2>/dev/null); MERGED=$(cat "$FAKE/merged-head" 2>/dev/null || echo "$tip")
+VISIBILITY=$(cat "$FAKE/visibility" 2>/dev/null || echo PRIVATE); MERGEABLE=MERGEABLE
+CHECKS=$(cat "$FAKE/checks.json" 2>/dev/null || echo '[{"name":"test","bucket":"pass","link":"https://github.invalid/o/r/actions/runs/7/job/8"}]')
+LOG=$(printf 'test\tRun tests\terror: greet printed hi')
+url=https://github.invalid/o/r/pull/1
+if [ -f "$FAKE/$sub-$n.sh" ]; then . "$FAKE/$sub-$n.sh"; fi
+case $sub in
+repo-view) echo "{\"visibility\":\"$VISIBILITY\"}";;
+pr-list) if [ "$STATE" = OPEN ]; then echo "[{\"headRefOid\":\"$tip\",\"number\":1,\"url\":\"$url\"}]"; else echo '[]'; fi;;
+pr-create) echo OPEN > "$FAKE/pr-state"; echo "$base" > "$FAKE/pr-base"; cp "$body" "$FAKE/pr-body.md"; echo "$url";;
+pr-edit) cp "$body" "$FAKE/pr-body.md"; echo "$url";;
+pr-view) [ "$STATE" = MERGED ] && tip=$MERGED
+  echo "{\"headRefOid\":\"$tip\",\"mergeable\":\"$MERGEABLE\",\"state\":\"$STATE\",\"url\":\"$url\"}";;
+pr-checks) [ -n "$CHECKS" ] || { echo "no checks reported on the 'agentctl/demo-1' branch" >&2; exit 1; }
+  echo "$CHECKS"; case $CHECKS in *fail*) exit 1;; esac;;
+run-view) printf '%s\n' "$LOG";;
+*) echo "fake gh: unknown $sub" >&2; exit 1;;
+esac
+"#;
+
+const FAILED: &str =
+    r#"[{"name":"test","bucket":"fail","link":"https://github.invalid/o/r/actions/runs/7/job/8"}]"#;
+
 const TICKET: &str = "---\nid: DEMO-1\ntitle: \"Add a greeting\"\nstate: todo\n---\n\
 Say hello.\n\n## Acceptance\n\n- greet prints hello\n- [ ] greet exits 0\n\n## Notes\n\n- not a criterion\n";
 
@@ -76,18 +107,24 @@ impl Lab {
         let lab = Self { root, repo, fake };
         write_executable(&lab.fake.join("claude"), FAKE_CLAUDE);
         write_executable(&lab.fake.join("codex"), FAKE_CODEX);
+        write_executable(&lab.fake.join("gh"), FAKE_GH);
         fs::write(lab.ticket(), TICKET).unwrap();
         let checks = r#"{"checks": ["test ! -e BROKEN"], "check_seconds": 30}"#;
         fs::write(lab.repo.join(".agentctl.json"), checks).unwrap();
         lab.git(&lab.repo, &["init", "-q", "-b", "main"]);
         lab.git(&lab.repo, &["add", "-A"]);
         lab.git(&lab.repo, &["commit", "-qm", "base"]);
+        let remote = lab.remote().to_string_lossy().into_owned();
+        lab.git(&lab.root, &["init", "-q", "--bare", "-b", "main", &remote]);
+        lab.git(&lab.repo, &["remote", "add", "origin", &remote]);
+        lab.git(&lab.repo, &["push", "-q", "-u", "origin", "main"]);
         let config = format!(
             r#"{{"tickets": "{}", "implementer": {{{implementer} "command": "{}"}},
-                "reviewer": {{"command": "{}"}}}}"#,
+                "reviewer": {{"command": "{}"}}, "gh": "{}"}}"#,
             lab.root.join("tickets").display(),
             lab.fake.join("claude").display(),
             lab.fake.join("codex").display(),
+            lab.fake.join("gh").display(),
         );
         fs::write(lab.root.join("engine.json"), config).unwrap();
         lab
@@ -106,6 +143,33 @@ impl Lab {
 
     fn ticket(&self) -> PathBuf {
         self.root.join("tickets/demo/DEMO-1.md")
+    }
+
+    fn remote(&self) -> PathBuf {
+        self.root.join("remote.git")
+    }
+
+    /// The commit of the branch in the remote, or "" without one.
+    fn pushed(&self) -> String {
+        let mut git = self.command("git");
+        git.arg("--git-dir").arg(self.remote());
+        git.args(["rev-parse", "-q", "--verify", "refs/heads/agentctl/demo-1"]);
+        String::from_utf8(git.output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+
+    /// Writes a file of the fake gh, such as `pr-state` or a hook `pr-list-1.sh`.
+    fn gh(&self, name: &str, text: &str) {
+        fs::write(self.fake.join(name), text).unwrap();
+    }
+
+    /// Commits `.agentctl.json` with these fields before the run, so it is in the base commit.
+    fn settings(&self, fields: &str) {
+        let text = format!(r#"{{"checks": ["test ! -e BROKEN"], "check_seconds": 30, {fields}}}"#);
+        fs::write(self.repo.join(".agentctl.json"), text).unwrap();
+        self.git(&self.repo, &["commit", "-qam", "settings"]);
     }
 
     fn worktree(&self) -> PathBuf {
@@ -204,10 +268,13 @@ fn alive(pid: &str) -> bool {
         .success()
 }
 
+/// Checked and reviewed at HEAD, pushed, with green CI and an open PR.
 fn assert_ready(lab: &Lab, record: &Value) {
-    assert_eq!(record["state"], "ready", "{record:#}");
+    assert_eq!(record["state"], "waiting for merge", "{record:#}");
     let head = lab.git(&lab.worktree(), &["rev-parse", "HEAD"]);
     assert_eq!(record["head"], head);
+    assert_eq!(lab.pushed(), head);
+    assert_eq!(record["ci"]["head"], head);
     assert_eq!(record["check"]["head"], head);
     assert_eq!(record["review"]["head"], head);
 }
@@ -246,7 +313,46 @@ fn a_ticket_goes_to_ready_with_a_record_and_a_pr_draft() {
     assert!(body.contains("greet prints hello") && body.contains("test a1 passed"));
     let title = fs::read_to_string(common.join("DEMO-1.pr-title.txt")).unwrap();
     assert_eq!(title.trim(), "DEMO-1: Add a greeting");
-    assert_eq!(lab.status()["state"], "ready");
+
+    // PR and CI: one PR on main with the draft, green checks, then the person merges.
+    assert_eq!(record["pr"]["url"], "https://github.invalid/o/r/pull/1");
+    assert_eq!(
+        fs::read_to_string(lab.fake.join("pr-body.md")).unwrap(),
+        body
+    );
+    assert_eq!(
+        fs::read_to_string(lab.fake.join("pr-base")).unwrap().trim(),
+        "main"
+    );
+    let status = lab.status();
+    assert_eq!(status["state"], "waiting for merge", "{status:#}");
+    lab.gh("pr-state", "MERGED");
+    assert_eq!(lab.status()["state"], "merged");
+    assert!(lab.worktree().exists() && lab.status()["phase"] == "merge");
+
+    // Close: ticket completed, worktree and local branch gone, remote branch and record kept.
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_eq!(record["state"], "done");
+    assert!(
+        fs::read_to_string(lab.ticket())
+            .unwrap()
+            .contains("state: \"completed\"")
+    );
+    assert!(!lab.worktree().exists());
+    let mut branch = lab.command("git");
+    branch.args(["rev-parse", "-q", "--verify", "agentctl/demo-1"]);
+    assert!(!branch.status().unwrap().success());
+    assert_eq!(lab.pushed(), record["head"].as_str().unwrap());
+    assert!(common.join("DEMO-1.json").exists());
+    assert_eq!(lab.run().0, 0);
+    assert_eq!(lab.count("pr-create"), 1);
+    let log = fs::read_to_string(lab.fake.join("gh.log")).unwrap();
+    let forbidden = ["merge", "--auto", "--admin", "--approve", "review"];
+    assert!(
+        !log.split_whitespace().any(|w| forbidden.contains(&w)),
+        "{log}"
+    );
 }
 
 #[test]
@@ -269,6 +375,25 @@ fn unusable_tickets_and_stale_bases_are_refused() {
     lab.git(&lab.repo, &["branch", "--set-upstream-to", "upstream"]);
     let output = lab.agentctl("run").output().unwrap();
     assert!(String::from_utf8_lossy(&output.stderr).contains("behind"));
+    assert!(!lab.worktree().exists() && lab.count("impl") == 0);
+}
+
+#[test]
+fn a_base_behind_its_remote_after_the_fetch_is_refused() {
+    let lab = Lab::new("fetch", "");
+    let other = lab.root.join("other");
+    let remote = lab.remote().to_string_lossy().into_owned();
+    lab.git(
+        &lab.root,
+        &["clone", "-q", &remote, &other.to_string_lossy()],
+    );
+    lab.git(&other, &["commit", "-q", "--allow-empty", "-m", "later"]);
+    lab.git(&other, &["push", "-q"]);
+    let before = lab.git(&lab.repo, &["rev-parse", "HEAD"]);
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("behind"), "{output:?}");
+    assert_eq!(lab.git(&lab.repo, &["rev-parse", "HEAD"]), before);
     assert!(!lab.worktree().exists() && lab.count("impl") == 0);
 }
 
@@ -340,12 +465,13 @@ fn three_fixes_then_blocked() {
 #[test]
 fn a_new_commit_after_ready_is_checked_and_reviewed_again() {
     let lab = Lab::new("stale", "");
-    assert_eq!(lab.run().0, 0);
+    lab.gh("visibility", "PUBLIC");
+    assert_eq!(lab.run().0, 1);
     let wt = lab.worktree();
     fs::write(wt.join("late.txt"), "late").unwrap();
     lab.git(&wt, &["add", "late.txt"]);
     lab.git(&wt, &["commit", "-qm", "late"]);
-    assert_eq!(lab.status()["state"], "stale");
+    fs::remove_file(lab.fake.join("visibility")).unwrap();
     let (code, record) = lab.run();
     assert_eq!(code, 0, "{record:#}");
     assert_ready(&lab, &record);
@@ -487,10 +613,10 @@ fn the_worktree_must_be_ours_before_the_ai_runs() {
 #[test]
 fn a_dirty_worktree_is_not_ready_and_blocks_the_checks() {
     let lab = Lab::new("dirty", "");
-    assert_eq!(lab.run().0, 0);
+    lab.gh("visibility", "PUBLIC");
+    assert_eq!(lab.run().0, 1);
     let wt = lab.worktree();
     fs::write(wt.join("scratch.txt"), "x").unwrap();
-    assert_eq!(lab.status()["state"], "stale");
     lab.git(&wt, &["commit", "-q", "--allow-empty", "-m", "late"]);
     let (code, record) = lab.run();
     assert_eq!(code, 1);
@@ -498,10 +624,11 @@ fn a_dirty_worktree_is_not_ready_and_blocks_the_checks() {
     assert_eq!(lab.count("review"), 1);
 
     fs::remove_file(wt.join("scratch.txt")).unwrap();
-    assert_eq!(lab.run().0, 0);
+    assert_eq!(lab.run().0, 1);
     assert_eq!(lab.count("review"), 2);
     lab.git(&wt, &["checkout", "-q", "-b", "other"]);
-    assert_eq!(lab.status()["state"], "stale");
+    assert!(blocked(&lab.run().1).contains("refs/heads/other"));
+    assert_eq!((lab.count("review"), lab.pushed().as_str()), (2, ""));
 }
 
 #[test]
@@ -699,4 +826,149 @@ fn retry_resets_the_fixes_and_reads_the_items_again() {
         &["rev-list", "--count", &format!("{base}..HEAD")],
     );
     assert_eq!(commits, "5");
+}
+
+#[test]
+fn a_killed_run_between_push_and_create_makes_one_pr() {
+    let lab = Lab::new("one-pr", "");
+    // Killed after the push, before the PR; then killed after the PR, before the record.
+    lab.gh("pr-list-1.sh", "kill -9 $PPID; exit 0\n");
+    lab.gh(
+        "pr-create-1.sh",
+        "echo OPEN > \"$FAKE/pr-state\"; kill -9 $PPID; exit 0\n",
+    );
+    for _ in 0..2 {
+        let output = lab.agentctl("run").output().unwrap();
+        assert_eq!(output.status.code(), None, "{output:?}");
+    }
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_ready(&lab, &record);
+    assert_eq!((lab.count("pr-create"), lab.count("review")), (1, 1));
+}
+
+#[test]
+fn a_ci_failure_goes_to_the_implementer_and_the_fix_goes_to_the_same_pr() {
+    let lab = Lab::new("ci-fix", "");
+    lab.gh("pr-checks-1.sh", &format!("CHECKS='{FAILED}'\n"));
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_ready(&lab, &record);
+    assert_eq!(record["fixes"], 1);
+    let prompt = fs::read_to_string(lab.fake.join("impl-2.prompt")).unwrap();
+    assert!(
+        prompt.contains("CI failed") && prompt.contains("greet printed hi"),
+        "{prompt}"
+    );
+    assert_eq!((lab.count("review"), lab.count("pr-create")), (2, 1));
+    assert_eq!(lab.count("pr-edit"), 1);
+    let body = fs::read_to_string(lab.fake.join("pr-body.md")).unwrap();
+    assert!(body.contains(record["head"].as_str().unwrap()), "{body}");
+}
+
+#[test]
+fn a_ci_failure_without_a_log_blocks_without_a_fix() {
+    let lab = Lab::new("ci-no-log", "");
+    lab.gh("checks.json", FAILED);
+    lab.gh("run-view-1.sh", "LOG=''\n");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("without a log"), "{record:#}");
+    assert_eq!((record["fixes"].as_u64(), lab.count("impl")), (Some(0), 1));
+}
+
+#[test]
+fn no_checks_block_unless_ci_is_off() {
+    let lab = Lab::new("no-checks", "");
+    lab.config(r#""ci_seconds": 0,"#);
+    lab.gh("checks.json", "");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("no checks"), "{record:#}");
+
+    let lab = Lab::new("ci-off", "");
+    lab.settings(r#""ci": false"#);
+    lab.gh("checks.json", "");
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_ready(&lab, &record);
+}
+
+#[test]
+fn a_refused_push_blocks_with_the_reason() {
+    let lab = Lab::new("push-refused", "");
+    let hook = lab.remote().join("hooks/pre-receive");
+    write_executable(&hook, "#!/bin/sh\necho refused by the remote >&2\nexit 1\n");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("refused by the remote"),
+        "{record:#}"
+    );
+    assert_eq!((lab.count("pr-create"), lab.pushed().as_str()), (0, ""));
+    fs::remove_file(hook).unwrap();
+    assert_ready(&lab, &lab.run().1);
+}
+
+#[test]
+fn a_public_repository_blocks_before_the_push() {
+    let lab = Lab::new("public", "");
+    lab.gh("visibility", "PUBLIC");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("PUBLIC"), "{record:#}");
+    assert_eq!((lab.count("pr-create"), lab.pushed().as_str()), (0, ""));
+
+    let lab = Lab::new("public-ok", "");
+    lab.gh("visibility", "PUBLIC");
+    lab.settings(r#""public": true"#);
+    assert_ready(&lab, &lab.run().1);
+}
+
+#[test]
+fn a_merge_of_another_head_or_a_closed_pr_blocks() {
+    let lab = Lab::new("merged-other", "");
+    assert_eq!(lab.run().0, 0);
+    lab.gh("pr-state", "MERGED");
+    let base = lab.git(&lab.repo, &["rev-parse", "HEAD"]);
+    lab.gh("merged-head", &base);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("not at the reviewed commit"),
+        "{record:#}"
+    );
+    assert!(lab.worktree().exists());
+    assert!(
+        fs::read_to_string(lab.ticket())
+            .unwrap()
+            .contains("state: \"started\"")
+    );
+
+    lab.gh("pr-state", "CLOSED");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("CLOSED"), "{record:#}");
+    assert_eq!(lab.status()["state"], "blocked");
+}
+
+#[test]
+fn a_dirty_worktree_is_kept_at_close() {
+    let lab = Lab::new("close-dirty", "");
+    assert_eq!(lab.run().0, 0);
+    lab.gh("pr-view-3.sh", "MERGEABLE=CONFLICTING\n");
+    let output = lab.agentctl("run").output().unwrap();
+    assert!(stderr(&output).contains("conflicts"), "{output:?}");
+    fs::write(lab.worktree().join("notes.txt"), "mine").unwrap();
+    lab.gh("pr-state", "MERGED");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("notes.txt"), "{record:#}");
+    assert!(lab.worktree().join("notes.txt").exists());
+
+    fs::remove_file(lab.worktree().join("notes.txt")).unwrap();
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_eq!(record["state"], "done");
+    assert!(!lab.worktree().exists());
 }

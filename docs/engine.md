@@ -1,8 +1,8 @@
-# Engine, stage 1: one command takes a ticket to just before the PR
+# Engine: one command takes a ticket to the PR; a person merges; the engine closes
 
 ```text
-agentctl run <ticket>      start or resume; stops at ready or blocked
-agentctl status <ticket>   prints the record and the live state; changes nothing
+agentctl run <ticket>      start or resume; stops at waiting for merge, done or blocked
+agentctl status <ticket>   prints the record and the live state (in phase merge: the PR); changes nothing
 agentctl retry <ticket>    after the fix limit or changed acceptance items: fixes 0, items
                            read again, phase implement; keeps the branch and commits; then runs
 ```
@@ -13,14 +13,18 @@ agentctl retry <ticket>    after the fix limit or changed acceptance items: fixe
 ## Steps
 
 ```text
-start -> implement (AI) -> check (engine) -> review (other AI, read-only) -> ready
-              ^________ check fails / review CHANGES / output refused (3 fixes) ___|
+start -> implement (AI) -> check -> review (other AI) -> ready -> pr -> ci -> merge (person)
+              ^__ check fails / review CHANGES / output refused / CI fails (3 fixes) __|
+agentctl run after the merge -> close -> done
 ```
+
+The engine never merges, approves, or enables auto-merge.
 
 1. **start.** Read the ticket. Refuse a `completed` or `canceled` ticket and a ticket without
    a list under an acceptance heading (`Acceptance`, `인수 조건`, `완료 조건`, `확인 방법`).
-   Fix the base to `HEAD` and print it with the branch name. Refuse a base behind its existing
-   upstream ref (the engine does not fetch), and a worktree path that exists without a record.
+   Fix the base to `HEAD` and print it with the branch name. Fetch the remote of the base
+   branch's upstream, then refuse a base behind its upstream (the person's checkout never
+   moves), and a worktree path that exists without a record.
    Add the worktree `<repo>-worktrees/<ID>`, next to the repository and outside `.git`, on the
    branch `agentctl/<id>`. Set the ticket `state` to `started`. Each step skips work that is
    done.
@@ -40,6 +44,23 @@ start -> implement (AI) -> check (engine) -> review (other AI, read-only) -> rea
    usable (below). The engine writes
    `<ID>.pr-title.txt` and `<ID>.pr-body.md` next to the record. If `HEAD` changes after ready, `status`
    says so and `run` checks and reviews again.
+7. **pr.** Only from a live ready. If the repository is not `PRIVATE` (`gh repo view`), block
+   unless `.agentctl.json` at the base has `"public": true`: the title and evidence can hold
+   private text. Push exactly `<head>:refs/heads/<branch>` to the upstream remote of the base
+   branch, under the supervisor with `check_seconds`; never force, never `--no-verify`. A
+   refused push blocks with its output. Take the open PR of the branch and refresh its body, or
+   `gh pr create` with the draft files, then read back that the PR head is `head`.
+8. **ci.** Poll `gh pr checks` every 15 s, up to `ci_seconds`. All passed or skipped: phase
+   `merge`, print the link, exit 0. A failure goes to the implementer as a fix, with the
+   failed names and the tail of `gh run view --log-failed` (3,000 characters); then check,
+   review and push again to the same PR. A failure without a log (the job never started) and
+   no checks within 120 s (unless `"ci": false`) block without a fix.
+9. **merge, close.** `run` and `status` read the PR. Open: `waiting for merge`, with a note when
+   it conflicts. Closed: `blocked`. Merged at another commit than `head`: `blocked`, nothing
+   closed. Merged at `head`: set the ticket `state` to `completed`, remove the worktree only when
+   clean (never `--force`), delete the local branch only while its tip is `head`
+   (`update-ref -d`, as a squash merge makes `branch -d` refuse), phase `done`. The record and
+   the remote branch stay. Each step is safe to repeat after a kill.
 
 **Usable worktree.** Ours (step 2), clean (`git status` empty, untracked files included), and
 `HEAD` a new commit on top of base. The engine checks this before and after the checks and
@@ -63,13 +84,15 @@ so a killed engine keeps the lock until its AI is stopped; the AI gets `/dev/nul
 | --- | --- |
 | `ticket`, `ticket_path`, `repo`, `worktree`, `branch`, `base` | fixed at start |
 | `criteria` | acceptance items as `A1..An` |
-| `phase` | `start`, `implement`, `check`, `review` or `ready` |
+| `phase` | `start`, `implement`, `check`, `review`, `ready`, `pr`, `ci`, `merge` or `done` |
 | `blocked` | reason, or null; `run` retries a blocked phase unless the fix limit is reached |
 | `fixes` | fixes used, at most 3 |
 | `feedback` | the reason sent to the next implement run |
 | `head` | the commit that check and review apply to |
 | `evidence` | the implementer's evidence for `head` |
 | `check`, `review` | `{head, passed, ...}`; valid only while `head` is `HEAD` |
+| `remote`, `base_branch` | the upstream of the base branch at start |
+| `pr`, `ci` | `{number, url}`; `{head, passed, checks}` of the last poll |
 | `ai_runs` | one entry per AI run: `role`, `models`, `tokens` (null if unknown), `seconds`, `done`, `exit`, `stopped` |
 
 ## Configuration
@@ -78,13 +101,13 @@ Engine file: `$AGENTCTL_ENGINE_CONFIG`, else `~/.config/agentctl/engine.json`. A
 or field takes the default.
 
 ```json
-{"tickets": "~/tickets", "max_ticket_tokens": 6000000,
+{"tickets": "~/tickets", "max_ticket_tokens": 6000000, "gh": "gh", "ci_seconds": 3600,
  "implementer": {"command": "claude", "model": "claude-opus-5-5", "max_tokens": 3000000, "max_seconds": 1800},
  "reviewer": {"command": "codex", "model": "gpt-6.3-astra", "max_tokens": 1000000, "max_seconds": 900}}
 ```
 
 Repository file `.agentctl.json`, read at the base commit: `{"checks": ["cargo test"],
-"check_seconds": 600}`. Without it the check step is blocked.
+"check_seconds": 600, "public": false, "ci": true}`. Without it the check step is blocked.
 
 ## Failure
 
@@ -103,4 +126,4 @@ Repository file `.agentctl.json`, read at the base commit: `{"checks": ["cargo t
   the engine cannot find it.
 - A killed engine leaves the record at the last finished step. `run` starts that step again.
 
-Not in stage 1: push, PR, CI, close, and several tickets at once.
+Not done: several tickets at once.

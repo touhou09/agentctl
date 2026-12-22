@@ -10,7 +10,7 @@ exit code, a field of the record, a file, or a process that must be gone. A new 
 fix starts with a test that fails for the expected reason.
 
 The engine tests in `tests/engine.rs` run the built `agentctl` binary in temporary
-repositories, with fake `claude` and `codex` scripts. A fake proves the engine around it, not
+repositories, with fake `claude`, `codex` and `gh` scripts and a local bare repository as the remote; no test reaches the network. A fake proves the engine around it, not
 the real tool: a change to how the engine starts or reads an AI also needs one real run on a
 practice repository.
 
@@ -30,6 +30,12 @@ practice repository.
 | Answer formats | `evidence_is_the_first_object_with_a1`, `pass_with_findings_is_invalid` |
 | Safe writes | `writing_the_ticket_and_the_record_keeps_their_neighbours` |
 | Resume checks and `retry` | `a_resumed_run_checks_the_ticket_again`, `retry_resets_the_fixes_and_reads_the_items_again` |
+| Fetch before the behind check | `a_base_behind_its_remote_after_the_fetch_is_refused` |
+| PR, CI, merge and close | `a_ticket_goes_to_ready_with_a_record_and_a_pr_draft` (full path, no `merge` in the `gh` log) |
+| One PR after a kill | `a_killed_run_between_push_and_create_makes_one_pr` |
+| CI failure | `a_ci_failure_goes_to_the_implementer_and_the_fix_goes_to_the_same_pr`, `a_ci_failure_without_a_log_blocks_without_a_fix`, `no_checks_block_unless_ci_is_off` |
+| Push and disclosure | `a_refused_push_blocks_with_the_reason`, `a_public_repository_blocks_before_the_push` |
+| Merge and close guards | `a_merge_of_another_head_or_a_closed_pr_blocks`, `a_dirty_worktree_is_kept_at_close` |
 | Local CI and the pre-push hook | `tests/local_ci.rs` |
 
 ## Checks
