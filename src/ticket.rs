@@ -675,20 +675,31 @@ fn bounded(text: &str, end: bool) -> &str {
     if end { &text[at..] } else { &text[..at] }
 }
 
-/// A plain `parent` in the form of an ID is that ID as text. An ID such as `1E-2` has the form of
-/// a number too, and a child with a number for its parent would have no parent.
+/// Preserve IDs such as `1E-2` before interpreting plain numbers.
 fn link(key: &str, text: &str) -> Option<Value> {
     let text = text.trim();
-    (key == "parent" && ticket_key(text).is_some()).then(|| json!(text))
+    (matches!(key, "parent" | "blocked_by" | "depends_on") && ticket_key(text).is_some())
+        .then(|| json!(text))
 }
 
 /// The scalars that the writers of the folder and Obsidian write: JSON in double quotes, single
 /// quotes and plain words.
+#[cfg(test)]
 fn scalar(text: &str) -> Option<Value> {
+    field_value("", text, false)
+}
+
+fn field_value(key: &str, text: &str, in_list: bool) -> Option<Value> {
+    if let Some(id) = link(key, text) {
+        return Some(id);
+    }
+    // get wraps a field twice. tree wraps level once more in the rows array.
+    // A block list contributes a container outside the inline JSON.
+    let reserved = usize::from(key == "level") + usize::from(in_list);
     let text = text.trim();
     if text.starts_with(['"', '[', '{']) {
         let mut rest = text;
-        return json(&mut rest, 0).filter(|_| rest.is_empty());
+        return json(&mut rest, reserved).filter(|_| rest.is_empty());
     }
     if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
         return Some(json!(text[1..text.len() - 1].replace("''", "'")));
@@ -944,7 +955,7 @@ impl Ticket {
                 .last_mut()
                 .filter(|field| matches!(field.value, Value::Null | Value::Array(_)));
             if let (Some(item), Some(field)) = (item, list) {
-                let item = link(&field.key, item).or_else(|| scalar(item));
+                let item = field_value(&field.key, item, true);
                 let item = item.ok_or_else(unreadable)?;
                 match &mut field.value {
                     Value::Array(items) => items.push(item),
@@ -952,7 +963,7 @@ impl Ticket {
                 }
             } else if let Some(colon) = key_end {
                 let (key, text) = (&line[..colon], &line[colon + 1..]);
-                let value = link(key, text).or_else(|| scalar(text));
+                let value = field_value(key, text, false);
                 fields.push(Field {
                     key: key.to_owned(),
                     value: value.ok_or_else(unreadable)?,
@@ -973,6 +984,13 @@ impl Ticket {
                 "has a state that is not one of {}",
                 STATES.join(", ")
             ));
+        }
+        for key in ["blocked_by", "depends_on"] {
+            match ticket.value(key) {
+                None | Some(Value::Null | Value::String(_)) => (),
+                Some(Value::Array(items)) if items.iter().all(Value::is_string) => (),
+                _ => return Err(format!("has a non-text dependency in {key}")),
+            }
         }
         Ok(ticket)
     }
@@ -1180,7 +1198,9 @@ impl Store {
                 },
                 parent: parent
                     .and_then(Value::as_str)
-                    .map(|parent| unlink(parent).to_owned()),
+                    .map(unlink)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
                 level: ticket.value("level").cloned().unwrap_or(Value::Null),
                 depends_on: links("depends_on"),
                 blocked_by: links("blocked_by"),
