@@ -8,8 +8,9 @@ fn main() {
     let code = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["run", ticket] => engine::run(ticket),
         ["status", ticket] => engine::status(ticket),
+        ["retry", ticket] => engine::retry(ticket),
         _ => {
-            eprintln!("usage: agentctl run <ticket>\n       agentctl status <ticket>");
+            eprintln!("usage: agentctl run|status|retry <ticket>");
             2
         }
     };

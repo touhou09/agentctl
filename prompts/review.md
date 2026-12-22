@@ -16,7 +16,7 @@ Do not report style preferences.
 
 Answer format. The first line is exactly `PASS` or `CHANGES`, with nothing before it. After
 `CHANGES`, put each finding on its own line that starts with `- `, with the file and line and
-the fix.
+the fix. Nothing follows `PASS`.
 
 --- ticket ---
 {ticket}

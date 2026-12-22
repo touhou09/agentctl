@@ -22,7 +22,7 @@ EVIDENCE='{\"A1\": \"test a1 passed\", \"A2\": \"test a2 passed\"}'
 if [ -f "$FAKE/impl-$n.sh" ]; then . "$FAKE/impl-$n.sh"; fi
 printf '%s\n' '{"type":"assistant","message":{"id":"m1","model":"fake-opus","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":40}}}'
 usage='"modelUsage":{"fake-opus":{"inputTokens":10,"outputTokens":400,"cacheReadInputTokens":30,"cacheCreationInputTokens":20}}'
-printf '%s\n' "{\"type\":\"result\",\"result\":\"Done. $EVIDENCE\",$usage}"
+printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"result\":\"Done. $EVIDENCE\",$usage}"
 "#;
 
 // Writes a session file with the model and the token use, then answers VERDICT.
@@ -44,6 +44,14 @@ Say hello.\n\n## Acceptance\n\n- greet prints hello\n- [ ] greet exits 0\n\n## N
 
 // A hook that starts a long sleep in the AI's process group and waits for it.
 const SLEEP: &str = "sleep 30 & echo $! > \"$FAKE/sleep.pid\"; wait\n";
+
+// A process that ignores TERM and writes its PID to `$FAKE/sleep.pid`; with `setpgrp`, it also
+// leaves the AI's process group.
+fn stubborn(setpgrp: &str) -> String {
+    format!(
+        "perl -e '$SIG{{TERM}}=\"IGNORE\"; {setpgrp} open my $f, \">\", \"$ENV{{FAKE}}/sleep.pid\"; print $f $$; close $f; sleep 30' & wait\n"
+    )
+}
 
 struct Lab {
     root: PathBuf,
@@ -83,6 +91,17 @@ impl Lab {
         );
         fs::write(lab.root.join("engine.json"), config).unwrap();
         lab
+    }
+
+    /// Adds top-level fields, each with a comma, to the engine configuration.
+    fn config(&self, fields: &str) {
+        let path = self.root.join("engine.json");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            text.replacen("{\"tickets\"", &format!("{{{fields} \"tickets\""), 1),
+        )
+        .unwrap();
     }
 
     fn ticket(&self) -> PathBuf {
@@ -147,6 +166,16 @@ impl Lab {
         sleep(Duration::from_millis(200));
         fs::read_to_string(path).unwrap().trim().to_owned()
     }
+}
+
+fn blocked(record: &Value) -> &str {
+    record["blocked"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not blocked: {record:#}"))
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 fn parsed(output: &Output) -> Value {
@@ -431,4 +460,243 @@ fn the_same_ticket_cannot_run_twice_at_once() {
     let first = first.wait_with_output().unwrap();
     assert!(first.status.success(), "{first:?}");
     assert_eq!(lab.count("impl"), 1);
+}
+
+#[test]
+fn the_worktree_must_be_ours_before_the_ai_runs() {
+    let lab = Lab::new("ours", r#""max_tokens": 1000,"#);
+    fs::create_dir_all(lab.worktree()).unwrap();
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("already exists"), "{output:?}");
+    assert_eq!(fs::read_to_string(lab.ticket()).unwrap(), TICKET);
+    assert!(!lab.repo.join(".git/agentctl/DEMO-1.json").exists());
+    fs::remove_dir(lab.worktree()).unwrap();
+
+    // The implementer stops at its token limit; a person then moves the worktree to another branch.
+    let big = r#"{"type":"assistant","message":{"id":"big","usage":{"input_tokens":5000}}}"#;
+    lab.hook("impl-1", &format!("printf '%s\\n' '{big}'\n"));
+    assert!(blocked(&lab.run().1).contains("token limit"));
+    lab.git(&lab.worktree(), &["checkout", "-q", "-b", "other"]);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("refs/heads/other"), "{record:#}");
+    assert_eq!(lab.count("impl"), 1);
+}
+
+#[test]
+fn a_dirty_worktree_is_not_ready_and_blocks_the_checks() {
+    let lab = Lab::new("dirty", "");
+    assert_eq!(lab.run().0, 0);
+    let wt = lab.worktree();
+    fs::write(wt.join("scratch.txt"), "x").unwrap();
+    assert_eq!(lab.status()["state"], "stale");
+    lab.git(&wt, &["commit", "-q", "--allow-empty", "-m", "late"]);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("scratch.txt"), "{record:#}");
+    assert_eq!(lab.count("review"), 1);
+
+    fs::remove_file(wt.join("scratch.txt")).unwrap();
+    assert_eq!(lab.run().0, 0);
+    assert_eq!(lab.count("review"), 2);
+    lab.git(&wt, &["checkout", "-q", "-b", "other"]);
+    assert_eq!(lab.status()["state"], "stale");
+}
+
+#[test]
+fn checks_that_leave_files_block_and_name_them() {
+    let lab = Lab::new("build-output", "");
+    let checks = r#"{"checks": ["touch build.out"]}"#;
+    fs::write(lab.repo.join(".agentctl.json"), checks).unwrap();
+    lab.git(&lab.repo, &["commit", "-qam", "checks"]);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("build.out"), "{record:#}");
+    assert_eq!(lab.count("review"), 0);
+}
+
+#[test]
+fn a_failed_ai_run_blocks_without_using_a_fix() {
+    let lab = Lab::new("ai-error", "");
+    let error =
+        r#"{"type":"result","is_error":true,"result":"API Error: 401 authentication failed"}"#;
+    lab.hook("impl-1", &format!("printf '%s\\n' '{error}'; exit 1\n"));
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("401 authentication failed"),
+        "{record:#}"
+    );
+    assert_eq!(record["fixes"], 0);
+
+    let error = r#"{"type":"turn.failed","error":{"message":"usage limit reached"}}"#;
+    lab.hook("review-1", &format!("printf '%s\\n' '{error}'; exit 1\n"));
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("usage limit reached"),
+        "{record:#}"
+    );
+    assert_eq!(
+        (record["fixes"].as_u64(), record["phase"].as_str()),
+        (Some(0), Some("review"))
+    );
+
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_eq!(record["fixes"], 0);
+    assert_eq!((lab.count("impl"), lab.count("review")), (2, 2));
+}
+
+#[test]
+fn an_empty_budget_blocks_before_the_ai_and_unknown_tokens_are_null() {
+    let lab = Lab::new("budget", "");
+    lab.config(r#""max_ticket_tokens": 460,"#);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("budget"), "{record:#}");
+    assert_eq!(lab.count("review"), 0);
+
+    let lab = Lab::new("unknown-tokens", "");
+    lab.hook("review-1", "rm \"$s/rollout-x-fake-$n.jsonl\"\n");
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert!(record["ai_runs"][1]["tokens"].is_null(), "{record:#}");
+}
+
+#[test]
+fn descendants_in_another_process_group_are_stopped() {
+    let lab = Lab::new("setpgrp", r#""max_seconds": 1,"#);
+    lab.hook("impl-1", &stubborn("setpgrp(0, 0);"));
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("time limit"));
+    let escaped = lab.pid("sleep");
+    wait_until(|| !alive(&escaped));
+}
+
+#[test]
+fn a_killed_engine_keeps_the_lock_until_its_ai_is_stopped() {
+    let lab = Lab::new("lock", "");
+    lab.hook("impl-1", &stubborn(""));
+    let mut engine = lab.agentctl("run").spawn().unwrap();
+    let sleeper = lab.pid("sleep");
+    engine.kill().unwrap();
+    engine.wait().unwrap();
+    let second = lab.agentctl("run").output().unwrap();
+    assert!(stderr(&second).contains("already running"), "{second:?}");
+    wait_until(|| !alive(&sleeper));
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+}
+
+#[test]
+fn evidence_is_the_first_object_with_a1() {
+    let lab = Lab::new("pretty", "");
+    lab.hook(
+        "impl-1",
+        r#"EVIDENCE='{x} {\n  \"A1\": \"pretty\",\n  \"A2\": \"ends with {\"\n}'"#,
+    );
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_eq!(record["fixes"], 0);
+    assert_eq!(record["evidence"]["A2"], "ends with {");
+}
+
+#[test]
+fn pass_with_findings_is_invalid() {
+    let lab = Lab::new("pass-findings", "");
+    lab.hook("review-1", "VERDICT='PASS\\n- rename greet'\n");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert_eq!(record["review"]["verdict"], "invalid");
+    assert!(blocked(&record).contains("rename greet"), "{record:#}");
+}
+
+#[test]
+fn writing_the_ticket_and_the_record_keeps_their_neighbours() {
+    let lab = Lab::new("neighbour", "");
+    let near_ticket = lab.ticket().with_extension("tmp");
+    let near_record = lab.repo.join(".git/agentctl/DEMO-1.tmp");
+    fs::create_dir_all(near_record.parent().unwrap()).unwrap();
+    for path in [&near_ticket, &near_record] {
+        fs::write(path, "keep").unwrap();
+    }
+    assert_eq!(lab.run().0, 0);
+    for path in [&near_ticket, &near_record] {
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    }
+}
+
+#[test]
+fn a_resumed_run_checks_the_ticket_again() {
+    let lab = Lab::new("resume-ticket", "");
+    lab.hook("review-1", "VERDICT='nonsense'\n");
+    assert_eq!(lab.run().0, 1);
+
+    let other = lab.root.join("tickets/other/DEMO-1.md");
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+    fs::write(&other, TICKET).unwrap();
+    let mut command = lab.command(env!("CARGO_BIN_EXE_agentctl"));
+    let output = command.arg("run").arg(&other).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("not the ticket"), "{output:?}");
+
+    let text = fs::read_to_string(lab.ticket()).unwrap();
+    let changed = text.replace("- [ ] greet exits 0", "- [ ] greet exits 0 at once");
+    fs::write(lab.ticket(), &changed).unwrap();
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("agentctl retry DEMO-1"),
+        "{record:#}"
+    );
+
+    let closed = changed.replace("state: \"started\"", "state: completed");
+    fs::write(lab.ticket(), &closed).unwrap();
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("completed"), "{output:?}");
+    assert_eq!(fs::read_to_string(lab.ticket()).unwrap(), closed);
+    assert_eq!(lab.count("review"), 1);
+}
+
+#[test]
+fn retry_resets_the_fixes_and_reads_the_items_again() {
+    let lab = Lab::new("retry", "");
+    for n in 1..=4 {
+        lab.hook(
+            &format!("review-{n}"),
+            "VERDICT='CHANGES\\n- still wrong'\n",
+        );
+    }
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(
+        blocked(&record).contains("agentctl retry DEMO-1"),
+        "{record:#}"
+    );
+
+    let text = fs::read_to_string(lab.ticket()).unwrap();
+    let added = "- [ ] greet exits 0\n- greet takes no arguments";
+    fs::write(lab.ticket(), text.replace("- [ ] greet exits 0", added)).unwrap();
+    lab.hook(
+        "impl-5",
+        r#"EVIDENCE='{\"A1\": \"a\", \"A2\": \"b\", \"A3\": \"c\"}'"#,
+    );
+    let output = lab.agentctl("retry").output().unwrap();
+    let record = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{record:#}");
+    assert_ready(&lab, &record);
+    assert_eq!(record["fixes"], 0);
+    assert_eq!(record["criteria"][2], "greet takes no arguments");
+    let prompt = fs::read_to_string(lab.fake.join("impl-5.prompt")).unwrap();
+    assert!(prompt.contains("A3: greet takes no arguments"), "{prompt}");
+    let base = record["base"].as_str().unwrap();
+    let commits = lab.git(
+        &lab.worktree(),
+        &["rev-list", "--count", &format!("{base}..HEAD")],
+    );
+    assert_eq!(commits, "5");
 }

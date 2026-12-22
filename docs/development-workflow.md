@@ -24,6 +24,12 @@ practice repository.
 | Checks from the base commit | `checks_come_from_the_base_commit` |
 | Resume, limits, no orphan processes | `an_interrupted_run_leaves_no_children_and_resumes`, `token_and_time_limits_stop_the_whole_process_group` |
 | One run per ticket | `the_same_ticket_cannot_run_twice_at_once` |
+| Usable worktree | `the_worktree_must_be_ours_before_the_ai_runs`, `a_dirty_worktree_is_not_ready_and_blocks_the_checks`, `checks_that_leave_files_block_and_name_them` |
+| A failed AI run, the budget, unknown tokens | `a_failed_ai_run_blocks_without_using_a_fix`, `an_empty_budget_blocks_before_the_ai_and_unknown_tokens_are_null` |
+| Descendants in other process groups, the lock after a kill | `descendants_in_another_process_group_are_stopped`, `a_killed_engine_keeps_the_lock_until_its_ai_is_stopped` |
+| Answer formats | `evidence_is_the_first_object_with_a1`, `pass_with_findings_is_invalid` |
+| Safe writes | `writing_the_ticket_and_the_record_keeps_their_neighbours` |
+| Resume checks and `retry` | `a_resumed_run_checks_the_ticket_again`, `retry_resets_the_fixes_and_reads_the_items_again` |
 | Local CI and the pre-push hook | `tests/local_ci.rs` |
 
 ## Checks

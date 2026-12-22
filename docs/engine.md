@@ -3,6 +3,8 @@
 ```text
 agentctl run <ticket>      start or resume; stops at ready or blocked
 agentctl status <ticket>   prints the record and the live state; changes nothing
+agentctl retry <ticket>    after the fix limit or changed acceptance items: fixes 0, items
+                           read again, phase implement; keeps the branch and commits; then runs
 ```
 
 `<ticket>` is the path of a Markdown ticket, or an ID that the engine finds as
@@ -18,27 +20,44 @@ start -> implement (AI) -> check (engine) -> review (other AI, read-only) -> rea
 1. **start.** Read the ticket. Refuse a `completed` or `canceled` ticket and a ticket without
    a list under an acceptance heading (`Acceptance`, `인수 조건`, `완료 조건`, `확인 방법`).
    Fix the base to `HEAD` and print it with the branch name. Refuse a base behind its existing
-   upstream ref (the engine does not fetch). Add the worktree `<repo>-worktrees/<ID>`, next to
-   the repository and outside `.git`, on the branch `agentctl/<id>`. Set the ticket `state` to
-   `started`. Each step skips work that is done.
-2. **implement.** Run `claude -p` in the worktree. It must commit, and its last message must
-   hold a JSON object with evidence for each criterion (`{"A1": "...", ...}`). The engine
-   refuses missing evidence, uncommitted changes, and a `HEAD` that does not descend from base.
+   upstream ref (the engine does not fetch), and a worktree path that exists without a record.
+   Add the worktree `<repo>-worktrees/<ID>`, next to the repository and outside `.git`, on the
+   branch `agentctl/<id>`. Set the ticket `state` to `started`. Each step skips work that is
+   done.
+2. **implement.** The worktree must be ours: the same Git common dir as the repository, and
+   `HEAD` on the branch. Run `claude -p` in the worktree. It must commit, and its last message
+   must hold a JSON object with evidence for each criterion (`{"A1": "...", ...}`); the engine
+   takes the first `{` from which an object with `A1` parses. It refuses missing evidence,
+   uncommitted changes, and a `HEAD` that is not a new commit on top of base.
 3. **check.** Read `.agentctl.json` from the **base commit**, not the worktree. Run each
    command with `sh -c` in the worktree. Only exit codes count. Each command has a time limit.
-4. **review.** Run `codex exec -s read-only`. The first line of the answer is `PASS` or
-   `CHANGES`; `CHANGES` has at least one `- ` finding. Any other answer is not a pass. If
+4. **review.** Run `codex exec -s read-only`. The answer is `PASS` alone, or `CHANGES` and at
+   least one `- ` finding. Any other answer, `PASS` with findings included, is not a pass. If
    `HEAD` or `git status` changes during the review, the review does not count.
 5. **fix.** A refusal, a failed check or `CHANGES` sends the reason to the implementer. After
    3 fixes the next failure sets `blocked` and shows the last reason.
-6. **ready.** Only when check and review passed on the current `HEAD`. The engine writes
+6. **ready.** Only when check and review passed on the current `HEAD`, and the worktree is
+   usable (below). The engine writes
    `<ID>.pr-title.txt` and `<ID>.pr-body.md` next to the record. If `HEAD` changes after ready, `status`
    says so and `run` checks and reviews again.
 
+**Usable worktree.** Ours (step 2), clean (`git status` empty, untracked files included), and
+`HEAD` a new commit on top of base. The engine checks this before and after the checks and
+before the review; after the checks, `HEAD` must also be unchanged. Otherwise the run is
+`blocked` with the reason, and the engine cleans or resets nothing. Checks that leave build
+output not in `.gitignore` block with the file names. A clean new commit on top, for example a
+person's fix, goes through check and review again.
+
+**Resume.** `run` reads the ticket again. It refuses a ticket path that is not the record's,
+stops at a `completed` or `canceled` ticket (and never sets it back to `started`), and blocks
+when the acceptance items changed since start; `retry` is the way on.
+
 ## Record
 
-One JSON file per ticket: `<git common dir>/agentctl/<ID>.json`, written to a temporary file
-and renamed. `<ID>.lock` stops a second `run` of the same ticket; the lock ends with the process.
+One JSON file per ticket: `<git common dir>/agentctl/<ID>.json`, written to a new temporary
+file (never an existing one) and renamed. The ticket is written the same way. `<ID>.lock`
+stops a second `run` of the same ticket. Each supervisor holds a copy of the lock as its stdin,
+so a killed engine keeps the lock until its AI is stopped; the AI gets `/dev/null` as stdin.
 
 | Field | Meaning |
 | --- | --- |
@@ -51,7 +70,7 @@ and renamed. `<ID>.lock` stops a second `run` of the same ticket; the lock ends 
 | `head` | the commit that check and review apply to |
 | `evidence` | the implementer's evidence for `head` |
 | `check`, `review` | `{head, passed, ...}`; valid only while `head` is `HEAD` |
-| `ai_runs` | one entry per AI run: `role`, `models`, `tokens`, `seconds`, `exit`, `stopped` |
+| `ai_runs` | one entry per AI run: `role`, `models`, `tokens` (null if unknown), `seconds`, `done`, `exit`, `stopped` |
 
 ## Configuration
 
@@ -69,10 +88,19 @@ Repository file `.agentctl.json`, read at the base commit: `{"checks": ["cargo t
 
 ## Failure
 
+- An AI answer counts only when the exit code is 0 and the CLI's normal end event arrived
+  (claude: `result` with `is_error` false; codex: `turn.completed`). Otherwise, for example
+  on an auth error or a usage limit, the run is `blocked` with the start of the error, no fix
+  is used, and `run` tries the same phase again.
 - Tokens count cache reads and writes. Over a run's limit, or the ticket's remaining budget,
-  or over the time limit, the engine stops the AI's process group and sets `blocked`.
+  or over the time limit, the engine stops the AI's process group and sets `blocked`. With no
+  budget left, it sets `blocked` before it starts an AI. Without a codex session file the
+  tokens are unknown (null) and do not count toward the budget.
 - Each child runs under a small `perl` supervisor in its own process group. The supervisor
-  stops the group on Ctrl+C, on `TERM`, and when the engine dies.
+  stops the group on Ctrl+C, on `TERM`, and when the engine dies. A stop first collects the
+  live descendants by parent PID (`ps`), so it also stops those in other process groups.
+  Limit: after a normal end, an orphan that made its own session has no parent link left, and
+  the engine cannot find it.
 - A killed engine leaves the record at the last finished step. `run` starts that step again.
 
 Not in stage 1: push, PR, CI, close, and several tickets at once.

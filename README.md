@@ -9,6 +9,7 @@ cargo build --locked
 cd path/to/repository
 agentctl run path/to/DEMO-1.md     # start or resume; stops at ready or blocked
 agentctl status DEMO-1             # the record and the live state
+agentctl retry DEMO-1              # after the fix limit: fixes 0, acceptance items read again
 ```
 
 The repository needs a `.agentctl.json` with its check commands, for example

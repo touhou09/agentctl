@@ -7,19 +7,31 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Starts the command in its own process group. Stops the group on INT, TERM or HUP, when the
-/// command ends (so nothing it started stays), and when the engine dies (its parent changes).
+/// Starts the command in its own process group, with stdin from /dev/null. Stops the group on
+/// INT, TERM or HUP, when the command ends (so nothing it started stays), and when the engine
+/// dies (its parent changes). A stop also reaches live descendants in other groups, found by
+/// parent PID. Its own stdin is the run's lock, which it holds until it exits.
 const SUPERVISOR: &str = r#"
 use POSIX ":sys_wait_h";
 my $parent = getppid;
 defined(my $pid = fork) or die "fork: $!";
-if (!$pid) { setpgrp(0, 0); exec @ARGV or exit 127 }
+if (!$pid) { open STDIN, "<", "/dev/null"; setpgrp(0, 0); exec @ARGV or exit 127 }
 setpgrp($pid, $pid);
-sub stop { kill "TERM", -$pid; select(undef, undef, undef, 0.5); kill "KILL", -$pid; exit 143 }
+sub tree {
+  my %kids; my @all = ($pid);
+  for (`ps -axo pid=,ppid=`) { my ($p, $pp) = split; push @{$kids{$pp}}, $p }
+  for (my $i = 0; $i < @all; $i++) { push @all, @{$kids{$all[$i]} || []} }
+  @all
+}
+sub stop {
+  my @tree = tree();
+  kill "TERM", -$pid, @tree; select(undef, undef, undef, 0.5); kill "KILL", -$pid, @tree; exit 143
+}
 $SIG{$_} = \&stop for qw(INT TERM HUP);
 while (1) {
   if (waitpid($pid, WNOHANG) == $pid) {
@@ -47,6 +59,9 @@ const SESSION_VARS: [&str; 9] = [
 
 const TICK: Duration = Duration::from_millis(200);
 
+/// The lock of the running ticket. Each supervisor gets a copy as stdin.
+pub static LOCK: OnceLock<File> = OnceLock::new();
+
 #[derive(Deserialize, Clone)]
 pub struct Agent {
     pub command: String,
@@ -62,7 +77,7 @@ pub struct Outcome {
     pub seconds: f64,
 }
 
-/// Runs `argv` in `dir` with stdin closed. Each stdout line, and `None` on each quiet tick, goes
+/// Runs `argv` in `dir`. Each stdout line, and `None` on each quiet tick, goes
 /// to `watch`; a reason from it stops the process group, like passing `max_seconds`.
 pub fn supervise(
     argv: &[String],
@@ -86,8 +101,9 @@ pub fn supervise(
             command.env_remove(key);
         }
     }
+    let lock = LOCK.get().and_then(|lock| lock.try_clone().ok());
     let spawned = command
-        .stdin(Stdio::null())
+        .stdin(lock.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(stderr.map_err(|e| e.to_string())?)
         .spawn();
@@ -141,20 +157,38 @@ pub fn supervise(
     })
 }
 
-/// One AI run as the record keeps it, and the text of its last answer.
+/// One AI run as the record keeps it, and the text of its last answer or error.
 pub struct Run {
     pub role: &'static str,
     pub text: String,
     pub models: BTreeSet<String>,
-    pub tokens: Map<String, Value>,
+    /// Null when unknown.
+    pub tokens: Value,
+    /// The CLI's normal end event arrived.
+    pub done: bool,
     pub outcome: Outcome,
 }
 
 impl Run {
     pub fn record(&self, agent: &Agent) -> Value {
         json!({"role": self.role, "requested_model": agent.model, "models": self.models,
-               "tokens": self.tokens, "seconds": self.outcome.seconds,
+               "tokens": self.tokens, "seconds": self.outcome.seconds, "done": self.done,
                "exit": self.outcome.exit, "stopped": self.outcome.stopped})
+    }
+
+    /// Why the answer does not count: the engine stopped the run, or the run did not end well.
+    pub fn failure(&self) -> Option<String> {
+        if let Some(reason) = &self.outcome.stopped {
+            return Some(format!("{} stopped: {reason}", self.role));
+        }
+        let start: String = self.text.chars().take(300).collect();
+        (self.outcome.exit != Some(0) || !self.done).then(|| {
+            let exit = self.outcome.exit;
+            format!(
+                "{} failed (exit {exit:?}, end event: {}): {start}",
+                self.role, self.done
+            )
+        })
     }
 }
 
@@ -195,6 +229,7 @@ pub fn implement(
     argv.extend(tools.iter().cloned());
     // The usage of each message, by message ID: a message repeats as its content streams.
     let (mut usage, mut models, mut text) = (Map::new(), BTreeSet::new(), String::new());
+    let mut done = false;
     let keys = [
         "input_tokens",
         "cache_creation_input_tokens",
@@ -221,6 +256,7 @@ pub fn implement(
             }
             Some("result") => {
                 text = event["result"].as_str().unwrap_or_default().to_owned();
+                done = event["is_error"] == false;
                 // The streamed usage of a message can stop before its last output token.
                 if let Some(used) = event["modelUsage"].as_object() {
                     models.extend(used.keys().cloned());
@@ -252,12 +288,12 @@ pub fn implement(
     let sum = |key: &str| usage.values().map(|u| number(u, key)).sum::<u64>();
     let tokens = json!({"input": sum(keys[0]), "cache_write": sum(keys[1]),
         "cache_read": sum(keys[2]), "output": sum(keys[3]), "total": total(&usage)});
-    let tokens = tokens.as_object().cloned().unwrap_or_default();
     Ok(Run {
         role: "implement",
         text,
         models,
         tokens,
+        done,
         outcome,
     })
 }
@@ -287,18 +323,20 @@ pub fn review(
     ]
     .map(String::from);
     let (mut thread, mut session, mut text) = (String::new(), None, String::new());
+    let mut done = false;
     let (mut used, mut models, mut last_read) = (Value::Null, BTreeSet::new(), None::<Instant>);
     let outcome = supervise(&argv, dir, agent.max_seconds, log, |line| {
         if let Some(event) = line.and_then(|line| serde_json::from_str::<Value>(line).ok()) {
             if let Some(id) = event["thread_id"].as_str() {
                 thread = id.to_owned();
             }
-            if event["item"]["type"] == "agent_message" {
-                text = event["item"]["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned();
+            let error = event["error"]["message"].as_str();
+            let answer =
+                (event["item"]["type"] == "agent_message").then(|| event["item"]["text"].as_str());
+            if let Some(found) = answer.flatten().or(error).or(event["message"].as_str()) {
+                text = found.to_owned();
             }
+            done |= event["type"] == "turn.completed";
         } else if last_read.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
             last_read = Some(Instant::now());
             (used, models) = read_session(&thread, &mut session);
@@ -308,16 +346,18 @@ pub fn review(
         None
     })?;
     (used, models) = read_session(&thread, &mut session);
-    let tokens = json!({"input": number(&used, "input_tokens"),
+    let tokens = (!used.is_null()).then(|| {
+        json!({"input": number(&used, "input_tokens"),
         "cache_read": number(&used, "cached_input_tokens"),
         "cache_write": number(&used, "cache_write_input_tokens"),
-        "output": number(&used, "output_tokens"), "total": number(&used, "total_tokens")});
-    let tokens = tokens.as_object().cloned().unwrap_or_default();
+        "output": number(&used, "output_tokens"), "total": number(&used, "total_tokens")})
+    });
     Ok(Run {
         role: "review",
         text,
         models,
-        tokens,
+        tokens: tokens.unwrap_or(Value::Null),
+        done,
         outcome,
     })
 }

@@ -4,11 +4,14 @@ use crate::ai::{self, Agent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_FIXES: u32 = 3;
 const FIX_LIMIT: &str = "fix limit reached";
+const CHANGED: &str = "the acceptance items changed since start";
 const ACCEPTANCE: [&str; 4] = ["Acceptance", "인수 조건", "완료 조건", "확인 방법"];
 const IMPLEMENT: &str = include_str!("../prompts/implement.md");
 const REVIEW: &str = include_str!("../prompts/review.md");
@@ -72,7 +75,12 @@ struct Ticket {
 }
 
 pub fn run(arg: &str) -> i32 {
-    finish(drive(arg))
+    finish(drive(arg, false))
+}
+
+/// `run` after the fix limit or changed acceptance items: fixes 0, items read again, implement.
+pub fn retry(arg: &str) -> i32 {
+    finish(drive(arg, true))
 }
 
 pub fn status(arg: &str) -> i32 {
@@ -100,13 +108,14 @@ fn finish(record: Result<Record, String>) -> i32 {
 }
 
 /// The record with `state`: the phase, or `blocked`, or `stale` for a ready record whose
-/// commit is no longer `HEAD`.
+/// commit is no longer `HEAD` or whose worktree is not usable.
 fn view(record: &Record) -> Value {
     let mut view = serde_json::to_value(record).unwrap_or_default();
     let now = git(&record.worktree, &["rev-parse", "HEAD"]).ok();
+    let usable = matches!(unusable(record), Ok(None));
     view["state"] = json!(match (&record.blocked, record.phase.as_str()) {
         (Some(_), _) => "blocked",
-        (None, "ready") if now.is_some() && now == record.head => "ready",
+        (None, "ready") if usable && now.is_some() && now == record.head => "ready",
         (None, "ready") => "stale",
         (None, phase) => phase,
     });
@@ -150,9 +159,20 @@ fn record_file(arg: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{}.json", ticket_id(arg)?)))
 }
 
+/// Writes a new temporary file next to `path`, never an existing one, and renames it.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, text)
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let unique = format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        nanos.subsec_nanos()
+    );
+    let temporary = path.with_file_name(unique);
+    File::create_new(&temporary)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
         .and_then(|()| fs::rename(&temporary, path))
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
@@ -223,7 +243,7 @@ fn read_ticket(path: &Path) -> Result<(String, Ticket), String> {
     Ok((text, ticket))
 }
 
-/// Sets the `state` line of the frontmatter, and keeps every other byte.
+/// Sets the `state` line of the frontmatter, and keeps every other byte of an LF file.
 fn set_started(path: &Path) -> Result<(), String> {
     let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let end = text
@@ -254,12 +274,6 @@ fn locate(config: &Config, arg: &str, id: &str) -> Result<PathBuf, String> {
 fn new_record(config: &Config, arg: &str, id: &str) -> Result<Record, String> {
     let path = fs::canonicalize(locate(config, arg, id)?).map_err(|e| e.to_string())?;
     let (_, ticket) = read_ticket(&path)?;
-    if ["completed", "canceled"].contains(&ticket.state.as_str()) {
-        return Err(format!("{id} is {}", ticket.state));
-    }
-    if ticket.criteria.is_empty() {
-        return Err(format!("{id} has no list under an acceptance heading"));
-    }
     let repo = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
     let base = git(&repo, &["rev-parse", "HEAD"])?;
     if let Ok(behind) = git(&repo, &["rev-list", "--count", "HEAD..@{upstream}"])
@@ -287,10 +301,12 @@ fn new_record(config: &Config, arg: &str, id: &str) -> Result<Record, String> {
     }
     let name = repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
     let worktree = repo.with_file_name(format!("{name}-worktrees")).join(id);
-    eprintln!(
-        "agentctl: {id}: base {base}, branch {branch}, worktree {}",
-        worktree.display()
-    );
+    if worktree.exists() {
+        let shown = worktree.display();
+        return Err(format!(
+            "{shown} already exists without a record; remove it first"
+        ));
+    }
     Ok(Record {
         ticket: id.to_owned(),
         ticket_path: path,
@@ -311,18 +327,41 @@ fn new_record(config: &Config, arg: &str, id: &str) -> Result<Record, String> {
     })
 }
 
-fn drive(arg: &str) -> Result<Record, String> {
+fn drive(arg: &str, retry: bool) -> Result<Record, String> {
     let file = record_file(arg)?;
     let lock = File::create(file.with_extension("lock")).map_err(|e| e.to_string())?;
     lock.try_lock()
         .map_err(|_| format!("{arg} is already running"))?;
+    let _ = ai::LOCK.set(lock);
     let config = config()?;
-    let mut record = match fs::read_to_string(&file) {
+    let mut record: Record = match fs::read_to_string(&file) {
         Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?,
+        Err(_) if retry => return Err(format!("no run for {arg}")),
         Err(_) => new_record(&config, arg, &ticket_id(arg)?)?,
     };
+    if arg.ends_with(".md") && fs::canonicalize(arg).ok().as_ref() != Some(&record.ticket_path) {
+        let path = record.ticket_path.display();
+        return Err(format!("{arg} is not the ticket of this run ({path})"));
+    }
+    let (_, ticket) = read_ticket(&record.ticket_path)?;
+    if ["completed", "canceled"].contains(&ticket.state.as_str()) {
+        return Err(format!("{} is {}", record.ticket, ticket.state));
+    }
+    if ticket.criteria.is_empty() {
+        let id = &record.ticket;
+        return Err(format!("{id} has no list under an acceptance heading"));
+    }
+    if retry {
+        (record.criteria, record.fixes) = (ticket.criteria.clone(), 0);
+        if record.phase != "start" {
+            record.phase = "implement".into();
+        }
+    }
     match &record.blocked {
-        Some(reason) if reason.starts_with(FIX_LIMIT) => return Ok(record),
+        _ if ticket.criteria != record.criteria => {
+            record.blocked = Some(format!("{CHANGED}; {}", way_on(&record)));
+        }
+        Some(reason) if reason.starts_with(FIX_LIMIT) && !retry => return Ok(record),
         _ => record.blocked = None,
     }
     let log = file.with_extension("log");
@@ -347,7 +386,13 @@ fn drive(arg: &str) -> Result<Record, String> {
     }
 }
 
+fn way_on(record: &Record) -> String {
+    format!("the way on is `agentctl retry {}`", record.ticket)
+}
+
 fn start(record: &mut Record) -> Result<(), String> {
+    let (id, base, branch) = (&record.ticket, &record.base, &record.branch);
+    eprintln!("agentctl: {id}: base {base}, branch {branch}");
     if !record.worktree.exists() {
         let path = record.worktree.to_string_lossy().into_owned();
         let branch = format!("refs/heads/{}", record.branch);
@@ -374,7 +419,8 @@ fn block(record: &mut Record, reason: String) -> Result<(), String> {
 fn fail(record: &mut Record, reason: String) {
     eprintln!("agentctl: {}: {reason}", record.ticket);
     if record.fixes >= MAX_FIXES {
-        record.blocked = Some(format!("{FIX_LIMIT} ({MAX_FIXES}): {reason}"));
+        let way = way_on(record);
+        record.blocked = Some(format!("{FIX_LIMIT} ({MAX_FIXES}); {way}: {reason}"));
     } else {
         record.fixes += 1;
         record.phase = "implement".into();
@@ -410,19 +456,74 @@ fn criteria(record: &Record, evidence: bool) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// The token limit of the next AI run: its own, or what is left of the ticket's budget.
-fn token_limit(record: &Record, config: &Config, agent: &Agent) -> u64 {
+/// The token limit of the next AI run: its own, or what is left of the ticket's budget. Unknown
+/// counts are not in the sum.
+fn token_limit(record: &Record, config: &Config, agent: &Agent) -> Result<u64, String> {
     let used: u64 = record
         .ai_runs
         .iter()
         .filter_map(|r| r["tokens"]["total"].as_u64())
         .sum();
-    agent
-        .max_tokens
-        .min(config.max_ticket_tokens.saturating_sub(used))
+    let max = config.max_ticket_tokens;
+    match agent.max_tokens.min(max.saturating_sub(used)) {
+        0 => Err(format!(
+            "the ticket's token budget is used up ({used} of {max})"
+        )),
+        limit => Ok(limit),
+    }
+}
+
+/// Why the worktree is not this ticket's: another repository, or another branch.
+fn foreign(record: &Record) -> Option<String> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = |dir: &Path| fs::canonicalize(git(dir, &args).ok()?).ok();
+    let (wt, repo) = (record.worktree.display(), record.repo.display());
+    if common(&record.worktree).is_none() || common(&record.worktree) != common(&record.repo) {
+        return Some(format!("{wt} is not a worktree of {repo}"));
+    }
+    let head = git(&record.worktree, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+    (head != format!("refs/heads/{}", record.branch))
+        .then(|| format!("{wt} is on {head:?}, not on {}", record.branch))
+}
+
+/// What keeps the worktree from being clean, with a new commit on top of base.
+fn changes(record: &Record) -> Result<Vec<String>, String> {
+    let (wt, mut faults) = (&record.worktree, Vec::new());
+    let dirty = git(wt, &["status", "--porcelain", "--untracked-files=all"])?;
+    if !dirty.is_empty() {
+        faults.push(format!(
+            "uncommitted changes (commit them, or ignore build output in .gitignore):\n{dirty}"
+        ));
+    }
+    let head = git(wt, &["rev-parse", "HEAD"])?;
+    if head == record.base
+        || git(wt, &["merge-base", "--is-ancestor", &record.base, &head]).is_err()
+    {
+        faults.push(format!(
+            "HEAD {head} is not a new commit on top of {}",
+            record.base
+        ));
+    }
+    Ok(faults)
+}
+
+/// Why the engine must not go on in this worktree. It never cleans or resets anything.
+fn unusable(record: &Record) -> Result<Option<String>, String> {
+    if let Some(reason) = foreign(record) {
+        return Ok(Some(reason));
+    }
+    let faults = changes(record)?;
+    Ok((!faults.is_empty()).then(|| faults.join("\n")))
 }
 
 fn implement(record: &mut Record, config: &Config, log: &Path) -> Result<(), String> {
+    if let Some(reason) = foreign(record) {
+        return block(record, reason);
+    }
+    let limit = match token_limit(record, config, &config.implementer) {
+        Ok(limit) => limit,
+        Err(error) => return block(record, error),
+    };
     let commands = match checks(record) {
         Ok((commands, _)) => commands,
         Err(error) => return block(record, error),
@@ -444,7 +545,6 @@ fn implement(record: &mut Record, config: &Config, log: &Path) -> Result<(), Str
         .map(|c| format!("Bash({c}:*)"))
         .collect();
     tools.extend(["Read", "Edit", "Write", "Grep", "Glob"].map(String::from));
-    let limit = token_limit(record, config, &config.implementer);
     let run = ai::implement(
         &config.implementer,
         &record.worktree,
@@ -454,15 +554,18 @@ fn implement(record: &mut Record, config: &Config, log: &Path) -> Result<(), Str
         log,
     )?;
     record.ai_runs.push(run.record(&config.implementer));
-    if let Some(reason) = run.outcome.stopped {
-        return block(record, format!("implement stopped: {reason}"));
+    if let Some(reason) = run.failure() {
+        return block(record, reason);
     }
-    let evidence = run.text.rfind('}').and_then(|end| {
-        let start = run.text[..end].rfind("{\"")?;
-        serde_json::from_str::<Value>(&run.text[start..=end]).ok()
+    // The first `{` where an object with `A1` starts; text after it does not matter.
+    let evidence = run.text.match_indices('{').find_map(|(at, _)| {
+        let mut values = serde_json::Deserializer::from_str(&run.text[at..]).into_iter::<Value>();
+        values
+            .next()?
+            .ok()
+            .filter(|value| value.get("A1").is_some())
     });
     let evidence = evidence.unwrap_or(Value::Null);
-    let wt = &record.worktree;
     let mut faults = Vec::new();
     let missing: Vec<String> = (1..=record.criteria.len())
         .map(|n| format!("A{n}"))
@@ -478,19 +581,8 @@ fn implement(record: &mut Record, config: &Config, log: &Path) -> Result<(), Str
             missing.join(", ")
         ));
     }
-    let dirty = git(wt, &["status", "--porcelain", "--untracked-files=all"])?;
-    if !dirty.is_empty() {
-        faults.push(format!("uncommitted changes:\n{dirty}"));
-    }
-    let head = git(wt, &["rev-parse", "HEAD"])?;
-    if head == record.base
-        || git(wt, &["merge-base", "--is-ancestor", &record.base, &head]).is_err()
-    {
-        faults.push(format!(
-            "HEAD {head} is not a new commit on top of {}",
-            record.base
-        ));
-    }
+    faults.extend(changes(record)?);
+    let head = git(&record.worktree, &["rev-parse", "HEAD"])?;
     if faults.is_empty() {
         (record.head, record.evidence, record.feedback) = (Some(head), evidence, None);
         record.phase = "check".into();
@@ -505,6 +597,9 @@ fn check(record: &mut Record, log: &Path) -> Result<(), String> {
         Ok(found) => found,
         Err(error) => return block(record, error),
     };
+    if let Some(reason) = unusable(record)? {
+        return block(record, format!("before the checks: {reason}"));
+    }
     let head = git(&record.worktree, &["rev-parse", "HEAD"])?;
     let (mut results, mut failure) = (Vec::new(), None);
     for command in &commands {
@@ -527,7 +622,12 @@ fn check(record: &mut Record, log: &Path) -> Result<(), String> {
         }
     }
     record.check = json!({"head": head, "passed": failure.is_none(), "commands": results});
+    let moved = git(&record.worktree, &["rev-parse", "HEAD"])? != head;
+    let changed = unusable(record)?.or_else(|| moved.then(|| "HEAD moved".into()));
     record.head = Some(head);
+    if let Some(reason) = changed {
+        return block(record, format!("the checks changed the worktree: {reason}"));
+    }
     match failure {
         Some(reason) => fail(record, reason),
         None => record.phase = "review".into(),
@@ -541,6 +641,9 @@ fn snapshot(dir: &Path) -> Result<String, String> {
 }
 
 fn review(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Result<(), String> {
+    if let Some(reason) = unusable(record)? {
+        return block(record, format!("before the review: {reason}"));
+    }
     let before = snapshot(&record.worktree)?;
     let head = record.head.clone().unwrap_or_default();
     if !before.starts_with(&format!("{head}\n")) || record.check["head"] != head.as_str() {
@@ -554,11 +657,14 @@ fn review(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Resu
         .replace("{checks}", &checks(record)?.0.join("; "))
         .replace("{criteria}", &criteria(record, true))
         .replace("{ticket}", &read_ticket(&record.ticket_path)?.0);
-    let limit = token_limit(record, config, &config.reviewer);
+    let limit = match token_limit(record, config, &config.reviewer) {
+        Ok(limit) => limit,
+        Err(error) => return block(record, error),
+    };
     let run = ai::review(&config.reviewer, &record.worktree, &prompt, limit, log)?;
     record.ai_runs.push(run.record(&config.reviewer));
-    if let Some(reason) = run.outcome.stopped {
-        return block(record, format!("review stopped: {reason}"));
+    if let Some(reason) = run.failure() {
+        return block(record, reason);
     }
     let mut lines = run
         .text
@@ -578,7 +684,7 @@ fn review(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Resu
         record.review["verdict"] = json!("void");
         record.blocked =
             Some("review void: HEAD or the working tree changed during the review".into());
-    } else if verdict == "PASS" {
+    } else if verdict == "PASS" && findings.is_empty() {
         record.phase = "ready".into();
         write_pr(record, file)?;
     } else if verdict == "CHANGES" && !findings.is_empty() {
@@ -587,7 +693,7 @@ fn review(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Resu
         record.review["verdict"] = json!("invalid");
         let start: String = run.text.chars().take(300).collect();
         record.blocked = Some(format!(
-            "review answer has no PASS or CHANGES with findings: {start}"
+            "review answer is not PASS alone or CHANGES with findings: {start}"
         ));
     }
     Ok(())
