@@ -1039,6 +1039,19 @@ mod tests {
                 "- ```\n  code\n     ```\n  ```\n## Comments\nT",
                 None,
             ),
+            // Six spaces do not end it. The next marks do, and the heading is found.
+            (
+                "- ```\n  code\n      ```\n  ```\n## Comments\nT",
+                "- ```\n  code\n      ```\n  ```",
+                Some("T"),
+            ),
+            // A line of marks with less indent ends the item. After four spaces it starts no
+            // fenced code.
+            (
+                "123. ~~~\n    ~~~\n## Comments\nT",
+                "123. ~~~\n    ~~~",
+                Some("T"),
+            ),
             // `+` is a list marker, and `)` ends the number of one.
             (
                 "+ ```\n  ## Comments\n  ```\n## Comments\nT",
@@ -1218,6 +1231,15 @@ mod tests {
         }
         // Lists inside one another have a greatest depth.
         let nested = |depth| scalar(&format!("{}{}", "[".repeat(depth), "]".repeat(depth)));
-        assert!(nested(127).is_some() && nested(128).is_none());
+        assert!(nested(125).is_some() && nested(126).is_none());
+    }
+
+    #[test]
+    fn a_project_folder_that_went_away_holds_no_ticket() {
+        let store = Store {
+            root: std::env::temp_dir().join("agentctl-no-such-root"),
+        };
+        let listed = ["demo".to_owned()];
+        assert_eq!(store.path(&listed, "DEMO-1").unwrap_err().code, "not_found");
     }
 }

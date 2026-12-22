@@ -408,7 +408,10 @@ fn arguments_outside_the_documented_shape_are_refused() {
         .output()
         .unwrap();
     let error: Value = serde_json::from_slice(&output.stderr).expect("one JSON error");
-    assert_eq!(error["code"], "invalid_usage");
+    assert_eq!(
+        error,
+        json!({"code": "invalid_usage", "message": "Use agentctl --help for ticket commands."})
+    );
     assert!(output.stdout.is_empty());
     assert_eq!(output.status.code(), Some(2));
 
@@ -516,34 +519,50 @@ fn a_missing_or_incomplete_configuration_is_refused() {
                 .current_dir(&home);
         });
     }
-    // Only a regular file is read. A pipe without a writer would hold the command at its open.
-    let pipe = store.root.parent().unwrap().join("pipe.json");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
+    // Only a regular file is read. A pipe without a writer would hold the command at its open,
+    // and a pipe with a writer could give it a configuration.
+    for with_writer in [false, true] {
+        let pipe = store
+            .root
+            .parent()
             .unwrap()
-            .success()
-    );
-    let mut waiting = store
-        .command(&["projects"])
-        .env("AGENTCTL_CONFIG", &pipe)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let started = Instant::now();
-    while waiting.try_wait().unwrap().is_none() {
-        if started.elapsed() > Duration::from_secs(5) {
-            waiting.kill().unwrap();
-            panic!("the command waits at a pipe");
+            .join(format!("pipe-{with_writer}.json"));
+        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        // A handle for reads and writes opens a pipe without a wait, and the text stays in the pipe.
+        let writer = with_writer.then(|| {
+            let mut writer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pipe)
+                .unwrap();
+            let valid = json!({"tickets": {"root": store.root}}).to_string();
+            writer.write_all(valid.as_bytes()).unwrap();
+            writer
+        });
+        let mut waiting = store
+            .command(&["projects"])
+            .env("AGENTCTL_CONFIG", &pipe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while waiting.try_wait().unwrap().is_none() {
+            if started.elapsed() > Duration::from_secs(5) {
+                waiting.kill().unwrap();
+                panic!("the command waits at a pipe");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let output = waiting.wait_with_output().unwrap();
+        drop(writer);
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["code"], "not_configured", "{output:?}");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
     }
-    let output = waiting.wait_with_output().unwrap();
-    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(error["code"], "not_configured", "{output:?}");
 
     // With both, the file that AGENTCTL_CONFIG names counts: its folder has no project.
     let empty = store.root.parent().unwrap().join("empty");
@@ -553,14 +572,29 @@ fn a_missing_or_incomplete_configuration_is_refused() {
         json!({"tickets": {"root": empty}}).to_string(),
     )
     .unwrap();
-    let output = store
-        .command(&["list", "demo"])
-        .env("HOME", &home)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(error["code"], "not_found", "{output:?}");
+    let folder = store.config.parent().unwrap();
+    let cases: [&dyn Fn(&mut Command); 3] = [
+        &|command| {
+            command.env("HOME", &home);
+        },
+        // HOME names the other file only, so a relative HOME does not count here.
+        &|command| {
+            command.env("HOME", ".");
+        },
+        // A relative path in AGENTCTL_CONFIG starts at the working folder.
+        &|command| {
+            command
+                .env("AGENTCTL_CONFIG", "config.json")
+                .current_dir(folder);
+        },
+    ];
+    for configure in cases {
+        let mut command = store.command(&["list", "demo"]);
+        configure(&mut command);
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["code"], "not_found", "{output:?}");
+    }
 }
 
 // T5, boundary: a list shows the 50 most recently created matches, and each filter selects the
@@ -622,12 +656,16 @@ fn a_list_is_bounded_and_filtered() {
         60
     );
     // A flag can come before the project.
-    for args in [
+    let orders = [
         ["list", "--limit", "2", "--state", "backlog", "demo"],
         ["list", "demo", "--state", "backlog", "--limit", "2"],
-    ] {
-        assert_eq!(rows(&store.ok(&args)), ["DEMO-58", "DEMO-59"], "{args:?}");
-    }
+    ]
+    .map(|args| store.ok(&args));
+    assert_eq!(orders[0], orders[1], "the place of a flag changes nothing");
+    assert_eq!(rows(&orders[0]), ["DEMO-58", "DEMO-59"]);
+    assert_eq!(orders[0]["matched"], 57, "the matches before the limit");
+    // `states` has a key for each state that a ticket of the project has, and no other key.
+    assert_eq!(orders[0]["states"], json!({"backlog": 57, "started": 3}));
     let started = store.ok(&["list", "demo", "--state", "started"]);
     assert_eq!(started["matched"], 3);
     assert_eq!(
@@ -688,8 +726,9 @@ fn a_list_is_bounded_and_filtered() {
 #[test]
 fn obsidian_style_frontmatter_is_read() {
     let store = Store::new("obsidian");
-    let text = "---\nid: DEMO-7\ntitle: 'It''s a plain title'\nstate: todo\nlabels:\n  - auth\n  - api\n\
+    let text = " --- \t\nid: DEMO-7\ntitle: 'It''s a plain title'\nstate: todo\nlabels:\n  - auth\n- api\n\
                 priority: 2\nreviewed: true\ncustom-note: keep: this value\nempty_prop:\nnothing: null\ntilde: ~\ndraft: false\n\
+                block: |\n  \t\n\
                 mixed: [\"a\"]\n  - b\nparent: \"[[DEMO-1]]\"\n\
                 created_at: 2026-11-03T10:00:00Z\nupdated_at: 2026-11-03T10:00:00Z\n---\n\n## Done when\n- [ ] x\n";
     store.seed("demo", "DEMO-7", text);
@@ -709,6 +748,7 @@ fn obsidian_style_frontmatter_is_read() {
             "nothing": null,
             "tilde": null,
             "draft": false,
+            "block": "|",
             "mixed": ["a", "b"],
             "parent": "[[DEMO-1]]",
             "created_at": "2026-11-03T10:00:00Z",
@@ -717,6 +757,26 @@ fn obsidian_style_frontmatter_is_read() {
     );
     assert_eq!(ticket["description"], "## Done when\n- [ ] x");
     assert_eq!(store.ok(&["children", "DEMO-1"])["rows"][0][0], "DEMO-7");
+
+    // A plain parent in the form of an ID is that ID, alone and as an item, also when the ID
+    // has the form of a number. Another field with that form is a number.
+    let child = |parent: &str, minute: u8| {
+        format!(
+            "---\ntitle: T\nstate: todo\nparent:{parent}\nestimate: 1E-2\ncreated_at: 2026-01-01T00:0{minute}:00Z\n---\n"
+        )
+    };
+    store.seed("1e", "1E-3", &child(" 1E-2", 1));
+    store.seed("1e", "1E-4", &child("\n  - 1E-2", 2));
+    assert_eq!(rows(&store.ok(&["children", "1E-2"])), ["1E-3", "1E-4"]);
+    let plain = store.ok(&["get", "1E-3", "--meta"])["meta"].clone();
+    assert_eq!(
+        (&plain["parent"], &plain["estimate"]),
+        (&json!("1E-2"), &json!(0.01))
+    );
+    assert_eq!(
+        store.ok(&["get", "1E-4", "--meta"])["meta"]["parent"],
+        json!(["1E-2"])
+    );
 }
 
 // T7, recovery: a file that is not a ticket, or that cannot be opened, stops a command that
@@ -753,6 +813,19 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
             seeded(2, "backlog", "[]").replace("title:", ": x\ntitle:"),
             "line 3",
         ),
+        // No white space after the colon, and a name that starts with `#` or with `-`.
+        (
+            seeded(2, "backlog", "[]").replace("title:", "key:value\ntitle:"),
+            "line 3",
+        ),
+        (
+            seeded(2, "backlog", "[]").replace("title:", "# note: x\ntitle:"),
+            "line 3",
+        ),
+        (
+            seeded(2, "backlog", "[]").replace("title:", "-k: v\ntitle:"),
+            "line 3",
+        ),
         // A number is not the name of a field of an object.
         (seeded(2, "backlog", "{1e400: 1}"), "line 5"),
         // An indented `---` line does not end the frontmatter, so no field after it is lost.
@@ -763,6 +836,11 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
         (
             seeded(2, "backlog", "[]").replace("title:", "note: >\n  ---\ntitle:"),
             "line 4",
+        ),
+        // After the state too: an end at that line would leave a ticket that is whole.
+        (
+            seeded(2, "backlog", "[]").replace("labels: []", "labels: []\nnote: |\n  ---"),
+            "line 7",
         ),
         // A byte order mark before the first line.
         (
@@ -823,6 +901,10 @@ fn an_unreadable_ticket_stops_the_command_and_names_the_file() {
     // So is a number alone in the place of the list.
     store.seed("demo", "DEMO-2", &seeded(2, "backlog", "2026"));
     assert_eq!(store.ok(&["list", "demo", "--label", "2026"])["matched"], 0);
+    assert_eq!(
+        store.ok(&["get", "DEMO-2", "--meta"])["meta"]["labels"],
+        2026
+    );
     // A number that the commands keep as text is text for a filter too.
     let large = seeded(2, "backlog", "[18446744073709551617, 7]");
     store.seed("demo", "DEMO-2", &large);
@@ -865,7 +947,8 @@ fn the_fixture_and_mcp_entry_points_stay_without_ticket_access() {
             .output()
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
-        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
     };
     for args in [
         ["fixture", "status", "demo-project", "demo-workflow"].as_slice(),
@@ -886,7 +969,11 @@ fn the_fixture_and_mcp_entry_points_stay_without_ticket_access() {
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(printed.as_bytes(), [alone.stdout, alone.stderr].concat());
+        assert!(
+            alone.status.success() && alone.stderr.is_empty(),
+            "{alone:?}"
+        );
+        assert_eq!(printed.as_bytes(), alone.stdout);
         assert!(
             printed.contains("\"source\":\"fixture\"") && !printed.contains("Ticket 1"),
             "{printed}"
@@ -1104,6 +1191,8 @@ fn a_long_text_is_cut_and_marked() {
         );
         let cut = (more == 1).then(|| json!(["description"]));
         assert_eq!(ticket.get("cut"), cut.as_ref());
+        let file = (more == 1).then(|| json!(store.path("demo", &format!("DEMO-{number}"))));
+        assert_eq!(ticket.get("file"), file.as_ref());
     }
 }
 
@@ -1218,6 +1307,22 @@ fn other_forms_of_a_shared_folder_are_read() {
     let children = store.ok(&["children", "DEMO-1"]);
     assert_eq!(children["matched"], 4);
     assert!(rows(&children).contains(&"DEMO-7".to_owned()));
+
+    // Lists inside one another to a depth of 125 are read, and this test reads the line of `get`
+    // with a JSON reader whose limit is 128. One list more stops the command.
+    let nested = |depth: usize| {
+        let lists = format!(
+            "deep: {}{}\ncreated_at",
+            "[".repeat(depth),
+            "]".repeat(depth)
+        );
+        seeded(8, "backlog", "[]").replace("created_at", &lists)
+    };
+    store.seed("demo", "DEMO-8", &nested(125));
+    assert!(store.ok(&["get", "DEMO-8", "--meta"])["meta"]["deep"].is_array());
+    store.seed("demo", "DEMO-8", &nested(126));
+    let fault = store.refused(&["get", "DEMO-8", "--meta"], "invalid_ticket");
+    assert!(fault.contains("line 6"), "{fault}");
 }
 
 // T12, boundary: the whole result of a read has a limit, not only each text in it.
