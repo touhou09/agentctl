@@ -32,7 +32,7 @@ start -> implement (AI) -> check (engine) -> review (other AI, read-only) -> rea
 5. **fix.** A refusal, a failed check or `CHANGES` sends the reason to the implementer. After
    3 fixes the next failure sets `blocked` and shows the last reason.
 6. **ready.** Only when check and review passed on the current `HEAD`. The engine writes
-   `pr-title.txt` and `pr-body.md` next to the record. If `HEAD` changes after ready, `status`
+   `<ID>.pr-title.txt` and `<ID>.pr-body.md` next to the record. If `HEAD` changes after ready, `status`
    says so and `run` checks and reviews again.
 
 ## Record
