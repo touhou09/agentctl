@@ -23,7 +23,8 @@ Epic에 빠진 것이 있어 결과가 달라진다면 JSON을 쓰지 말고 먼
 - `format`은 정확히 "agentctl.plan/v1"이다. 아래에 없는 필드는 쓰지 마라. 명령, 승인, 모델, 담당자 필드는 없다.
 - ID는 영문, 숫자, `-`, `_`, `.`만 쓰고 64자까지다. 문서 안에서 겹치면 안 된다. 계획을 고칠 때 같은 항목의 ID는 그대로 둬라.
 - 글은 모두 한 줄이고 2000자까지다. 빈 글은 쓰지 마라.
-- `test_file`은 tests/<이름>.rs이고 Subtask마다 다르다. `tests`는 그 파일에 쓸 Rust 테스트 함수의 이름이다.
+- `test_file`은 Subtask마다 다르다. Rust는 tests/<이름>.rs, Tauri 앱은 src-tauri/tests/<이름>.rs, Node는 [<디렉터리>/]<이름>.test.mjs이다. `tests`는 그 파일에 쓸 테스트의 이름이다(Rust는 테스트 함수, Node는 test()의 이름).
+- Node에서 `paths`에 테스트 파일 자체를 적지 마라. 그 파일이 있는 디렉터리는 적어도 된다.
 - `acceptance`는 Given, When, Then으로 쓴다.
 
 {

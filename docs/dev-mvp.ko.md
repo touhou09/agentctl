@@ -26,7 +26,9 @@ agentctl dev dispatch <plan_digest> claude claude-opus-5-5 high
 agentctl dev status               # 진행 상태를 봅니다.
 ```
 
-`dispatch`는 구현자 한 명을 새 하위 worktree와 새 브랜치에서 시작합니다. 구현자는 `agentctl dev -C <처음 worktree>`로 brief를 받고 검사합니다. `agentctl` 실행 파일은 작업이 끝날 때까지 같은 위치에 두고 다시 빌드하지 않습니다.
+`dispatch`는 구현자 한 명을 새 하위 worktree와 새 브랜치에서 시작합니다. 구현자는 `agentctl dev -C <처음 worktree>`로 brief를 받고 검사합니다. `agentctl` 실행 파일은 작업이 끝날 때까지 같은 위치에 두고 다시 빌드하지 않습니다. 상태 파일에 이 빌드가 모르는 필드가 있으면 `invalid_state`로 멈춥니다. 그 Epic은 시작한 빌드로 끝냅니다. 읽지 못하는 옛 제안이 있으면 그 worktree에서 새 제안도 막힙니다. 파일(Git 디렉터리의 `agentctl/proposals.json`)을 옮겨 두고 다시 합니다.
+
+계획에 `token_limit`(2 이상, Tauri 앱의 가져온 Epic만)이 있으면 감독 Epic입니다. `autonomy`는 `token_limit`이 있어야 합니다. 두 필드의 `null`은 필드가 없는 것과 같습니다. `agentctl`에는 감독자가 없습니다. 외부 감독자가 `dispatch <plan_digest> claude claude-opus-5-5 high --supervised`로 작업자를 시작하고, 단계마다 Git 디렉터리의 `agentctl/epic-permit.json`에 허가를 씁니다. `--supervised`가 없으면 `dispatch`는 작업자를 시작하지 않고 `supervisor_required`로 거부합니다. 허가가 없는 단계는 45초 기다린 뒤 `supervisor_required`로 멈춥니다.
 
 Epic 본문은 구현자에게 전달됩니다. 그래서 자동으로 배정하지 않습니다. 사람이 분해 결과를 읽고 그 `plan_digest`를 직접 적어야 합니다.
 
@@ -132,11 +134,11 @@ Story, Task, Subtask ID는 Epic에 쓴 이름에서 나옵니다. 항목의 순�
 | 단계 | 검사 |
 | --- | --- |
 | RED | 변경 파일이 허용된 경로 안에 있음. 지정한 테스트가 실제로 실행되고 실패함. 컴파일 오류는 RED가 아님. Cargo 프로젝트는 `fmt`, `clippy` |
-| GREEN | 같은 테스트가 통과함. 테스트 파일은 그대로임. `fmt`, `clippy` |
-| `(keep)` 항목 | RED 없음. 테스트 파일만 추가하고 바로 통과해야 함. `fmt`, `clippy` |
+| GREEN | 같은 테스트가 통과함. 테스트 파일은 그대로임. Cargo 프로젝트는 `fmt`, `clippy`, Node 프로젝트는 `npm run check` |
+| `(keep)` 항목 | RED 없음. 테스트 파일만 추가하고 바로 통과해야 함. GREEN과 같은 검사 |
 | Task가 끝날 때 | 전체 테스트 |
 | Story가 끝날 때 | Story에 속한 모든 Subtask의 테스트 |
-| Epic이 끝날 때 | 통합 커밋에서 `scripts/ci.sh` 또는 Tauri 앱의 `scripts/check.sh app`과 모든 인수 테스트 |
+| Epic이 끝날 때 | 통합 커밋에서 `scripts/ci.sh`, Tauri 앱의 `scripts/check.sh app` 또는 Node 프로젝트의 `npm run check`와 `npm test`, 그리고 모든 인수 테스트 |
 
 검사 명령은 고정되어 있습니다. 계획은 검사 명령이나 `scripts/`를 바꿀 수 없습니다.
 
@@ -335,7 +337,7 @@ agentctl dev finish <전체 revision>             # 정리합니다.
 - **Orca 버전에 의존합니다.** Orca 1.4.271의 JSON 형식으로 확인했습니다. 첫 호출부터 요청 ID를 정하는 방법은 문서에 없고 설치된 코드와 실제 실행으로 확인했습니다. 형식이 바뀌면 권한을 주지 않고 멈춥니다.
 - **승인은 사람임을 증명하지 않습니다.** 터미널이 없으면 거부합니다. 그러나 같은 OS 사용자의 프로세스는 가짜 터미널을 만들 수 있습니다.
 - **근거는 실수를 막습니다.** 같은 OS 사용자가 상태 파일과 로그를 함께 고치는 것은 막지 못합니다.
-- **Subtask마다 테스트 파일 한 개를 사용합니다.** 일반 프로젝트는 `tests/<name>.rs`, Tauri 앱은 `src-tauri/tests/<name>.rs`에 둡니다.
+- **Subtask마다 테스트 파일 한 개를 사용합니다.** 일반 프로젝트는 `tests/<name>.rs`, Tauri 앱은 `src-tauri/tests/<name>.rs`, Node 프로젝트는 `[<dir>/]<name>.test.mjs`에 둡니다.
 - **검사가 한 번이라도 실행되면 계획을 바꿀 수 없습니다.** 범위를 바꾸려면 새 worktree에서 시작합니다.
 - **토큰, 모델 비용, 작업 시간은 측정하지 않습니다.** 검사 시간만 측정합니다.
 
@@ -347,7 +349,7 @@ agentctl dev finish <전체 revision>             # 정리합니다.
 
 ### 사용 방법
 
-- Cargo를 실행할 수 없으면 `next.action`은 `restore_toolchain`, `next.reason`은 `cargo_unavailable`입니다. 해당 클라이언트의 `HOME`과 `PATH`를 확인하고 `cargo --version`이 성공하면 상태를 다시 읽습니다. `cargo_version_changed`이면 이전 버전을 복구하거나 통합 검사를 다시 실행합니다.
+- 프로필의 도구(Cargo 또는 Node)를 실행할 수 없으면 `next.action`은 `restore_toolchain`, `next.reason`은 `cargo_unavailable`입니다. 이유 코드는 Node 프로필에서도 같습니다. 해당 클라이언트의 `HOME`과 `PATH`를 확인하고 안내에 있는 `cargo --version` 또는 `node --version`이 성공하면 상태를 다시 읽습니다. `cargo_version_changed`이면 이전 버전을 복구하거나 통합 검사를 다시 실행합니다.
 - 직접 확인은 `agentctl dev confirm <id>`를 사용합니다. 해당 계획의 확인을 명시적으로 위임받았다면 `agentctl dev confirm <id> --delegate <agent:session> <decision_id>`를 사용합니다. 터미널에서 대리인과 결정 번호를 확인하고 계획 ID 앞 12자를 입력합니다. 계획 확인은 최종 승인을 부여하지 않습니다.
 - `confirmation.mode`는 직접 확인 시 `direct`, 위임 확인 시 `delegated`, 예전 기록은 `unknown`입니다. 위임 시 `actor`와 `authority`도 저장합니다. 이 값은 신고한 내용이며 신원과 위임의 진위는 검증하지 않습니다. CLI와 MCP에 표시되므로 비밀값을 넣지 않습니다.
 - `await_owner` 또는 `owner_merge`에서 `agentctl dev close <전체 커밋 ID>`를 실행하고 앞 12자를 입력합니다. 상태 파일은 Git 디렉터리의 `agentctl/history/`로 이동합니다. 검사 로그와 승인 기록은 보존됩니다. 승인 대기에서 종료하면 미승인으로 보관되며 이후 그 기록에서 승인할 수 없습니다.
@@ -360,13 +362,13 @@ agentctl dev finish <전체 revision>             # 정리합니다.
 
 ### Tauri 앱 프로필
 
-기준 커밋에 루트 `Cargo.toml`이 없고, Git이 추적하는 `src-tauri/Cargo.toml`과 `scripts/check.sh`가 있으면 `tauri-app` 프로필을 씁니다. 패키지 이름은 보지 않습니다. 루트에 `package.json`이 있어도 이 프로필을 고릅니다. 앱 안의 파일만 계획에 지정합니다. 기본 기능으로 테스트하며 `scripts/check.sh app`을 통과해야 합니다. 웹과 서버의 검사는 별도로 실행합니다.
+기준 커밋에 루트 `Cargo.toml`이 없고, Git이 추적하는 일반 파일 `src-tauri/Cargo.toml`과 실행 파일(Git 모드 `100755`) `scripts/check.sh`가 있으면 `tauri-app` 프로필을 씁니다. 링크, 디렉터리, 실행 권한이 없는 스크립트는 인정하지 않습니다. 기본 프로젝트의 `scripts/ci.sh`도 같습니다. 패키지 이름은 보지 않습니다. 루트에 `package.json`이 있어도 이 프로필을 고릅니다. `scripts/check.sh`가 없는 Tauri+Node 저장소는 조건이 맞으면 `node` 프로필이 되고, 그 Rust 코드는 검사하지 않습니다. 앱 안의 파일만 계획에 지정합니다. 기본 기능으로 테스트하며 `scripts/check.sh app`을 통과해야 합니다. 웹과 서버의 검사는 별도로 실행합니다.
 
 ## Node 프로필
 
-`agentctl dev`는 다음 조건이 모두 맞으면 `node` 프로필을 고릅니다: Git에 추적된 `package.json`의 `engines.node`가 `>=22`이고, `scripts`에 `check`와 `test`가 있고, 루트 `Cargo.toml`이 없고, Tauri 앱이 아닙니다. 패키지 이름은 보지 않습니다. 시작하려면 기준 커밋에 `tsconfig.json`도 있어야 합니다. 계획은 검사 명령을 정할 수 없습니다.
+`agentctl dev`는 다음 조건이 모두 맞으면 `node` 프로필을 고릅니다: Git에 추적된 `package.json`의 `engines.node`가 정확히 문자열 `">=22"`이고(`>=22.0.0`이나 `^22`는 인정하지 않음), `scripts`의 `check`와 `test`가 비어 있지 않은 명령이고, 루트 `Cargo.toml`이 없고, Tauri 앱이 아닙니다. 패키지 이름은 보지 않습니다. 시작하려면 기준 커밋에 `tsconfig.json`도 있어야 합니다. 계획은 검사 명령을 정할 수 없습니다.
 
-- 테스트 파일은 `<dir>/<name>.test.mjs`입니다. 코드 경로(`paths`)가 테스트 파일이 있는 디렉터리를 덮어도 됩니다. 단계마다 범위 검사가 RED 밖의 테스트 파일 변경을 거절합니다.
+- 테스트 파일은 `[<dir>/]<name>.test.mjs`입니다. 코드 경로(`paths`)가 테스트 파일이 있는 디렉터리를 덮어도 됩니다. 단계마다 범위 검사가 RED 밖의 테스트 파일 변경을 거절합니다. `paths`에 테스트 파일 자체를 적으면 계획을 거절합니다.
 - 이름 붙은 테스트: `node --test --test-reporter=tap --test-name-pattern=^<name>$ <file>`. RED는 각 테스트가 `ERR_ASSERTION`으로 실패해야 통과합니다. 모듈을 불러오지 못한 실패는 거절합니다.
 - GREEN: 이름 붙은 테스트, `npm run check`. Task가 끝나면 `npm test`와 끝난 Subtask의 테스트 파일 전체(`node --test`)를 실행합니다. `package.json`이 새 테스트를 모르더라도 실행됩니다.
 - 통합: `npm run check`, `npm test`, 그리고 모든 수용 테스트.

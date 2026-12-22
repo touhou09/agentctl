@@ -20,7 +20,7 @@ Gemini 앱에는 연결 앱(Connected Apps)을 만들지 않습니다. Google의
 
 ## 파일로 가져오기
 
-1. 작업 브랜치의 깨끗한 worktree를 준비합니다. 기준 커밋에 `Cargo.toml`과 `scripts/ci.sh`가 있어야 합니다.
+1. 작업 브랜치의 깨끗한 worktree를 준비합니다. 기준 커밋에 프로필의 파일이 있어야 합니다. Rust는 `Cargo.toml`과 실행 파일 `scripts/ci.sh`, Tauri 앱은 `src-tauri/Cargo.toml`과 실행 파일 `scripts/check.sh`, Node는 `package.json`과 `tsconfig.json`입니다([조건](dev-mvp.ko.md)).
 2. [프롬프트](plan-prompt.ko.md)에 Epic을 넣어 LLM에 보냅니다.
 3. 답의 JSON만 복사해 worktree **밖**에 저장합니다. 예: `../plan.json`. 코드 블록 표시는 빼고 저장합니다.
 4. 검증하고 저장합니다.
