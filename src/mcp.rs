@@ -5,28 +5,53 @@ use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Read, Write};
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
-const MAX_FRAME_BYTES: usize = 16 * 1024;
+
+/// What one entry point offers. It is chosen before any request is read.
+pub(crate) trait Tools {
+    const MAX_FRAME_BYTES: usize;
+
+    fn definitions(&self) -> Vec<Value>;
+
+    /// The result and whether it is an error, or `None` for a tool that is not offered.
+    fn call(&self, name: &str, arguments: Value) -> Option<serde_json::Result<(Value, bool)>>;
+}
+
+impl Tools for CommandRouter {
+    const MAX_FRAME_BYTES: usize = 16 * 1024;
+
+    fn definitions(&self) -> Vec<Value> {
+        self.operations().map(Operation::definition).collect()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Option<serde_json::Result<(Value, bool)>> {
+        let operation = self.find(name)?;
+        Some(match self.dispatch(operation, arguments) {
+            Ok(output) => serde_json::to_value(output).map(|data| (data, false)),
+            Err(error) => serde_json::to_value(error).map(|data| (data, true)),
+        })
+    }
+}
 
 /// Run a synchronous, newline-delimited MCP session over caller-owned pipes.
-pub(crate) fn serve(
+pub(crate) fn serve<T: Tools>(
     mut reader: impl BufRead,
     mut writer: impl Write,
-    router: &CommandRouter,
+    tools: &T,
 ) -> io::Result<()> {
     let mut session = Session {
-        router,
+        tools,
         phase: Phase::AwaitInitialize,
     };
     let mut frame = Vec::new();
     loop {
         frame.clear();
         let size = (&mut reader)
-            .take((MAX_FRAME_BYTES + 1) as u64)
+            .take((T::MAX_FRAME_BYTES + 1) as u64)
             .read_until(b'\n', &mut frame)?;
         if size == 0 {
             return Ok(());
         }
-        if size > MAX_FRAME_BYTES || frame.last() != Some(&b'\n') {
+        if size > T::MAX_FRAME_BYTES || frame.last() != Some(&b'\n') {
             let response = rpc_error(None, -32600, "Invalid stdio frame size or delimiter.");
             write_json_line(&mut writer, &response)?;
             return Err(io::Error::new(
@@ -52,8 +77,8 @@ enum Phase {
     Ready,
 }
 
-struct Session<'a> {
-    router: &'a CommandRouter,
+struct Session<'a, T> {
+    tools: &'a T,
     phase: Phase,
 }
 
@@ -97,7 +122,7 @@ struct CallParams {
     _metadata: Map<String, Value>,
 }
 
-impl Session<'_> {
+impl<T: Tools> Session<'_, T> {
     fn handle(&mut self, message: Value) -> Option<Value> {
         let Some(fields) = message.as_object() else {
             return Some(invalid_request(None));
@@ -151,14 +176,9 @@ impl Session<'_> {
                 if serde_json::from_value::<EmptyParams>(params).is_err() {
                     return invalid_params(id);
                 }
-                let tools: Vec<Value> = self
-                    .router
-                    .operations()
-                    .map(Operation::definition)
-                    .collect();
-                rpc_result(id, json!({"tools": tools}))
+                rpc_result(id, json!({"tools": self.tools.definitions()}))
             }
-            "tools/call" => call_tool(self.router, id, params),
+            "tools/call" => call_tool(self.tools, id, params),
             _ => rpc_error(Some(id), -32601, "Method is unavailable."),
         }
     }
@@ -185,19 +205,14 @@ impl Session<'_> {
     }
 }
 
-fn call_tool(router: &CommandRouter, id: Value, params: Value) -> Value {
+fn call_tool(tools: &impl Tools, id: Value, params: Value) -> Value {
     let Ok(params) = serde_json::from_value::<CallParams>(params) else {
         return invalid_params(id);
     };
-    let Some(operation) = router.find(&params.name) else {
+    let Some(result) = tools.call(&params.name, Value::Object(params.arguments)) else {
         return rpc_error(Some(id), -32602, "Tool is unavailable.");
     };
-
-    let (data, is_error) = match router.dispatch(operation, Value::Object(params.arguments)) {
-        Ok(output) => (serde_json::to_value(output), false),
-        Err(error) => (serde_json::to_value(error), true),
-    };
-    let Ok(data) = data else {
+    let Ok((data, is_error)) = result else {
         return rpc_error(Some(id), -32603, "Unable to encode tool result.");
     };
     rpc_result(

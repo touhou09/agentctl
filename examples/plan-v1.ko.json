@@ -1,0 +1,171 @@
+{
+  "format": "agentctl.plan/v1",
+  "epic": {
+    "id": "EPIC-GREETING",
+    "title": "이름을 넣은 인사말",
+    "summary": "방문자는 자기 이름이 들어간 인사말을 보고 싶어 한다. 기존 버전 정보는 바뀌면 안 된다.",
+    "acceptance": [
+      {
+        "id": "A1",
+        "result": "`greeting(\"민지\")`는 `안녕하세요, 민지 님`을 돌려준다"
+      },
+      {
+        "id": "A2",
+        "result": "이름이 비어 있거나 공백뿐이면 `greeting`은 `안녕하세요`를 돌려준다"
+      },
+      {
+        "id": "A3",
+        "result": "`farewell(\"민지\")`는 `안녕히 가세요, 민지 님`을 돌려준다"
+      },
+      {
+        "id": "A4",
+        "result": "`version()`은 지금처럼 `1`을 돌려준다",
+        "keep": true
+      }
+    ],
+    "scope": [
+      "src/"
+    ],
+    "out_of_scope": [
+      "docs/",
+      "Cargo.toml"
+    ]
+  },
+  "plan": {
+    "stories": [
+      {
+        "id": "S1",
+        "title": "방문자가 이름이 들어간 인사말을 본다",
+        "risks": [],
+        "depends_on": [],
+        "tasks": [
+          {
+            "id": "S1-T1",
+            "title": "greeting 함수",
+            "depends_on": [],
+            "subtasks": [
+              {
+                "id": "S1-T1-a",
+                "title": "이름을 넣은 인사말을 만든다",
+                "covers": [
+                  "A1"
+                ],
+                "acceptance": "Given 이름 `민지`, When `greeting`을 부르면, Then `안녕하세요, 민지 님`을 돌려준다",
+                "test_file": "tests/greeting_name.rs",
+                "tests": [
+                  "greeting_name"
+                ],
+                "paths": [
+                  "src/lib.rs",
+                  "src/greeting.rs"
+                ],
+                "depends_on": []
+              },
+              {
+                "id": "S1-T1-b",
+                "title": "빈 이름을 처리한다",
+                "covers": [
+                  "A2"
+                ],
+                "acceptance": "Given 빈 이름, When `greeting`을 부르면, Then `안녕하세요`를 돌려준다",
+                "test_file": "tests/greeting_empty.rs",
+                "tests": [
+                  "greeting_empty"
+                ],
+                "paths": [
+                  "src/greeting.rs"
+                ],
+                "depends_on": [
+                  "S1-T1-a"
+                ]
+              },
+              {
+                "id": "S1-T1-c",
+                "title": "공백뿐인 이름을 빈 이름으로 본다",
+                "covers": [
+                  "A2"
+                ],
+                "acceptance": "Given 공백 세 칸, When `greeting`을 부르면, Then `안녕하세요`를 돌려준다",
+                "test_file": "tests/greeting_blank.rs",
+                "tests": [
+                  "greeting_blank"
+                ],
+                "paths": [
+                  "src/greeting.rs"
+                ],
+                "depends_on": [
+                  "S1-T1-b"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "S2",
+        "title": "방문자가 작별 인사를 본다",
+        "risks": [],
+        "depends_on": [
+          "S1"
+        ],
+        "tasks": [
+          {
+            "id": "S2-T1",
+            "title": "farewell 함수",
+            "depends_on": [],
+            "subtasks": [
+              {
+                "id": "S2-T1-a",
+                "title": "이름을 넣은 작별 인사를 만든다",
+                "covers": [
+                  "A3"
+                ],
+                "acceptance": "Given 이름 `민지`, When `farewell`을 부르면, Then `안녕히 가세요, 민지 님`을 돌려준다",
+                "test_file": "tests/farewell_name.rs",
+                "tests": [
+                  "farewell_name"
+                ],
+                "paths": [
+                  "src/lib.rs",
+                  "src/farewell.rs"
+                ],
+                "depends_on": []
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "S3",
+        "title": "기존 사용자가 같은 버전 정보를 본다",
+        "risks": [],
+        "depends_on": [],
+        "tasks": [
+          {
+            "id": "S3-T1",
+            "title": "version 함수 보호",
+            "depends_on": [],
+            "subtasks": [
+              {
+                "id": "S3-T1-a",
+                "title": "버전 정보가 그대로인지 확인한다",
+                "covers": [
+                  "A4"
+                ],
+                "acceptance": "Given 변경된 crate, When `version`을 부르면, Then `1`을 돌려준다",
+                "test_file": "tests/version_kept.rs",
+                "tests": [
+                  "version_kept"
+                ],
+                "paths": [],
+                "depends_on": [],
+                "keeps": true
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "open_questions": []
+  }
+}

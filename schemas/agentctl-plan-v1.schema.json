@@ -1,0 +1,301 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:agentctl:plan:v1",
+  "title": "agentctl plan v1",
+  "type": "object",
+  "description": "A plan proposal. It is data: it has no command, approval, agent or model field, and it starts nothing.",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "type": "string",
+      "enum": [
+        "agentctl.plan/v1"
+      ]
+    },
+    "epic": {
+      "type": "object",
+      "description": "What the owner wants",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$",
+          "description": "Stable ID of the Epic, for example EPIC-1. Keep it in every revision."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "Title. One line, no control characters."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "Who needs what, and why. One line, no control characters."
+        },
+        "acceptance": {
+          "type": "array",
+          "description": "All results that make the Epic done",
+          "items": {
+            "type": "object",
+            "description": "One observable result",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                "description": "Stable ID, for example A1"
+              },
+              "result": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000,
+                "description": "What can be observed. One line, no control characters."
+              },
+              "keep": {
+                "type": "boolean",
+                "default": false,
+                "description": "True if this already holds and must stay true"
+              }
+            },
+            "required": [
+              "id",
+              "result"
+            ]
+          },
+          "minItems": 1
+        },
+        "scope": {
+          "type": "array",
+          "description": "Code that may change",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\s\\\\/][^\\s\\\\]*$",
+            "description": "Path relative to the repository. A directory covers everything below it. No `..`."
+          },
+          "minItems": 1
+        },
+        "out_of_scope": {
+          "type": "array",
+          "description": "Paths that must not change. Empty if nothing is excluded.",
+          "items": {
+            "type": "string",
+            "pattern": "^[^\\s\\\\/][^\\s\\\\]*$",
+            "description": "Path relative to the repository. A directory covers everything below it. No `..`."
+          }
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "summary",
+        "acceptance",
+        "scope",
+        "out_of_scope"
+      ]
+    },
+    "plan": {
+      "type": "object",
+      "description": "Epic > Story > Task > Subtask. The same object that `agentctl dev plan` accepts.",
+      "additionalProperties": false,
+      "properties": {
+        "autonomy": {
+          "type": "object", "additionalProperties": false,
+          "required": ["guard_candidates"],
+          "properties": {"guard_candidates": {"type":"array", "uniqueItems":true, "items":{"type":"string"}}}
+        },
+        "token_limit": {"type": "integer", "minimum": 1, "description": "Enable supervised dispatch with a token budget including cache."},
+        "stories": {
+          "type": "array",
+          "description": "At least one Story",
+          "items": {
+            "type": "object",
+            "description": "One outcome for the user",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                "description": "Stable ID, unique in the document"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000,
+                "description": "Outcome. One line, no control characters."
+              },
+              "risks": {
+                "type": "array",
+                "description": "Named risks only. A Story with a risk gets one independent test design before its code.",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "irreversible_data_loss",
+                    "personal_data_exposure",
+                    "authority_bypass"
+                  ]
+                }
+              },
+              "depends_on": {
+                "type": "array",
+                "description": "IDs that must be done first. Cycles are refused.",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                  "description": "Story, Task or Subtask ID"
+                }
+              },
+              "tasks": {
+                "type": "array",
+                "description": "At least one Task",
+                "items": {
+                  "type": "object",
+                  "description": "Work on one part of the code",
+                  "additionalProperties": false,
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                      "description": "Stable ID, unique in the document"
+                    },
+                    "title": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2000,
+                      "description": "Part. One line, no control characters."
+                    },
+                    "depends_on": {
+                      "type": "array",
+                      "description": "IDs that must be done first. Cycles are refused.",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                        "description": "Story, Task or Subtask ID"
+                      }
+                    },
+                    "subtasks": {
+                      "type": "array",
+                      "description": "At least one Subtask",
+                      "items": {
+                        "type": "object",
+                        "description": "One observable result with its own test file",
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                            "description": "Stable ID, unique in the document"
+                          },
+                          "title": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2000,
+                            "description": "What changes. One line, no control characters."
+                          },
+                          "covers": {
+                            "type": "array",
+                            "description": "Acceptance IDs that this Subtask proves. Every acceptance needs at least one Subtask.",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                              "description": "Acceptance ID"
+                            },
+                            "minItems": 1
+                          },
+                          "acceptance": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 2000,
+                            "description": "Observable result as Given, When, Then. One line, no control characters."
+                          },
+                          "test_file": {
+                            "type": "string",
+                            "pattern": "^(src-tauri/)?tests/[A-Za-z0-9_][A-Za-z0-9._-]*\\.rs$",
+                            "description": "Used by this Subtask only"
+                          },
+                          "tests": {
+                            "type": "array",
+                            "description": "Exact names of the Rust tests",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z_][A-Za-z0-9_:]*$"
+                            },
+                            "minItems": 1
+                          },
+                          "paths": {
+                            "type": "array",
+                            "description": "Code that this Subtask may change, inside `epic.scope`. No test files. Empty only with `keeps: true`.",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^[^\\s\\\\/][^\\s\\\\]*$",
+                              "description": "Path relative to the repository. A directory covers everything below it. No `..`."
+                            }
+                          },
+                          "depends_on": {
+                            "type": "array",
+                            "description": "IDs that must be done first. Cycles are refused.",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9._-]{1,64}$",
+                              "description": "Story, Task or Subtask ID"
+                            }
+                          },
+                          "keeps": {
+                            "type": "boolean",
+                            "default": false,
+                            "description": "True only if every covered acceptance has `keep: true`: the test passes without a code change"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "title",
+                          "covers",
+                          "acceptance",
+                          "test_file",
+                          "tests",
+                          "paths"
+                        ]
+                      },
+                      "minItems": 1
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "title",
+                    "subtasks"
+                  ]
+                },
+                "minItems": 1
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "tasks"
+            ]
+          },
+          "minItems": 1
+        },
+        "open_questions": {
+          "type": "array",
+          "description": "Only questions between systems that no test can answer",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000,
+            "description": "Question. One line, no control characters."
+          }
+        }
+      },
+      "required": [
+        "stories"
+      ]
+    }
+  },
+  "required": [
+    "format",
+    "epic",
+    "plan"
+  ]
+}
