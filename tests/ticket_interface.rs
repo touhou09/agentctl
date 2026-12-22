@@ -520,15 +520,23 @@ fn a_missing_or_incomplete_configuration_is_refused() {
         });
     }
     // Only a regular file is read. A pipe without a writer would hold the command at its open,
-    // and a pipe with a writer could give it a configuration.
-    for with_writer in [false, true] {
-        let pipe = store
-            .root
-            .parent()
-            .unwrap()
-            .join(format!("pipe-{with_writer}.json"));
-        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
-        assert!(made.success());
+    // a pipe with a writer could give it a configuration, and a device has no end.
+    for (with_writer, device) in [(false, false), (true, false), (false, true)] {
+        let pipe = match device {
+            true => PathBuf::from("/dev/zero"),
+            false => store
+                .root
+                .parent()
+                .unwrap()
+                .join(format!("pipe-{with_writer}.json")),
+        };
+        let made = device
+            || Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success();
+        assert!(made);
         // A handle for reads and writes opens a pipe without a wait, and the text stays in the pipe.
         let writer = with_writer.then(|| {
             let mut writer = fs::OpenOptions::new()
@@ -767,6 +775,8 @@ fn obsidian_style_frontmatter_is_read() {
     };
     store.seed("1e", "1E-3", &child(" 1E-2", 1));
     store.seed("1e", "1E-4", &child("\n  - 1E-2", 2));
+    // In a value in JSON form the same characters are a number, and a number is no parent.
+    store.seed("1e", "1E-5", &child(" [1E-2]", 3));
     assert_eq!(rows(&store.ok(&["children", "1E-2"])), ["1E-3", "1E-4"]);
     let plain = store.ok(&["get", "1E-3", "--meta"])["meta"].clone();
     assert_eq!(

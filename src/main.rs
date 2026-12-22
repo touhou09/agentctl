@@ -23,8 +23,17 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.into_string())
         .collect::<Result<Vec<_>, _>>();
-    let Ok(args) = args else {
-        return usage_error();
+    let args = match args {
+        Ok(args) => args,
+        // An argument is not Unicode text. A ticket command gives the answer of its own kind.
+        Err(_)
+            if std::env::args_os()
+                .nth(1)
+                .is_some_and(|first| first == "ticket") =>
+        {
+            vec!["ticket".to_owned()]
+        }
+        Err(_) => return usage_error(),
     };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 

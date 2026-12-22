@@ -49,8 +49,8 @@ Solid lines exist in M0. Dotted lines are planned or design only.
 
 | Component | Contract |
 | --- | --- |
-| Entry points (`main.rs`, `mcp.rs`) | For a fixture operation: take a bounded request, give it to the router with the fixture `Grant`, and return typed JSON. The router checks the grant before it decodes the arguments. The ticket commands have their own row in this table, and they have no grant. |
-| Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`. Check the grant, then call one handler. Handlers for status and preview have no write access. |
+| Entry points (`main.rs`, `mcp.rs`) | For a fixture operation: give the request to the router with the fixture `Grant`, and return typed JSON. The MCP server takes a frame of at most 16 KiB. The CLI takes its arguments as they are. The ticket commands have their own row in this table, and they have no grant. |
+| Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`: check that the grant permits the operation, decode the arguments, check that the grant covers the project, then call one handler. Handlers for status and preview have no write access. |
 | Ticket commands (`ticket.rs`) | Read the Markdown ticket folder for a local operator. The configuration file of the owner names the folder. The module opens no file for a write. `main.rs` calls it directly, without the router and without a grant, and no other entry point reaches it. |
 | Policy Engine (`policy.rs`) | Answer whether a grant permits an operation and covers a project. Refuse everything that is not listed. |
 | Workflow Engine (planned) | A pure function: `decide(&Workflow, &Fact) -> Decision`. A `Decision` holds the next workflow value and a list of typed effect intents. It performs no IO. |

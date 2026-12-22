@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const STATES: [&str; 7] = [
@@ -28,8 +28,26 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 /// The most that one read prints. One ticket with both of its texts at their limits is smaller.
 const MAX_RESULT_BYTES: usize = 1024 * 1024;
-/// The lists and objects of a value in JSON form, one inside the other.
-const MAX_JSON_DEPTH: usize = 127;
+/// The lists and objects of a value in JSON form, one inside the other. A line of `get` puts two
+/// objects around the value, and a JSON reader with a limit of 128 must take that line.
+const MAX_JSON_DEPTH: usize = 125;
+/// The flag of an open that does not wait at a pipe, where this file knows its value.
+/// ponytail: on another system the kind is checked on the path, one step before the open.
+#[cfg(target_os = "macos")]
+const NO_WAIT: Option<i32> = Some(0x0004);
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const NO_WAIT: Option<i32> = Some(0o4000);
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+const NO_WAIT: Option<i32> = None;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct TicketError {
@@ -77,6 +95,24 @@ struct TicketConfig {
     root: PathBuf,
 }
 
+/// The text of a regular file. The open of a pipe without a writer would not return, so the
+/// open does not wait, and the kind is that of the open file: a pipe that takes the place of
+/// the file after a check of the path is not read.
+fn regular_file_text(path: &Path) -> Option<String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    if let Some(flag) = NO_WAIT {
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, flag);
+    }
+    if NO_WAIT.is_none() && !fs::metadata(path).is_ok_and(|file| file.is_file()) {
+        return None;
+    }
+    let mut file = options.open(path).ok()?;
+    let mut text = String::new();
+    (file.metadata().ok()?.is_file() && file.read_to_string(&mut text).is_ok()).then_some(text)
+}
+
 fn configuration() -> Outcome<TicketConfig> {
     let missing = || {
         fail(
@@ -96,11 +132,7 @@ fn configuration() -> Outcome<TicketConfig> {
         }
         _ => return missing(),
     };
-    // Only a regular file is read: the open of a pipe without a writer would not return.
-    if !fs::metadata(&path).is_ok_and(|file| file.is_file()) {
-        return missing();
-    }
-    let Ok(text) = fs::read_to_string(path) else {
+    let Some(text) = regular_file_text(&path) else {
         return missing();
     };
     // A struct also takes a JSON list as its fields in their order. The file must name them.
@@ -202,7 +234,7 @@ pub(crate) fn run(args: &[&str]) -> Outcome<Vec<Value>> {
             let (mut lines, mut size) = (Vec::new(), 0);
             for id in ids {
                 // The projects are listed for each ID, so a project that goes away during the
-                // command gives `not_found` for its ticket.
+                // command gives `not_found` for its ticket, also after this listing.
                 let path = store.path(&store.projects()?, id)?;
                 let ticket = store.read(&path)?;
                 let (description, thread) = split_body(&ticket.body);
@@ -407,6 +439,13 @@ fn bounded(text: &str, end: bool) -> &str {
     if end { &text[at..] } else { &text[..at] }
 }
 
+/// A plain `parent` in the form of an ID is that ID as text. An ID such as `1E-2` has the form of
+/// a number too, and a child with a number for its parent would have no parent.
+fn link(key: &str, text: &str) -> Option<Value> {
+    let text = text.trim();
+    (key == "parent" && ticket_key(text).is_some()).then(|| json!(text))
+}
+
 /// The scalars that the writers of the folder and Obsidian write: JSON in double quotes, single
 /// quotes and plain words.
 fn scalar(text: &str) -> Option<Value> {
@@ -429,7 +468,7 @@ fn scalar(text: &str) -> Option<Value> {
 /// The value in JSON form at the start of `rest`: a text, a list or an object on one line.
 /// `depth` is the number of lists and objects around it. A number follows the rule of a plain
 /// number, so it is exact or it is text with each of its characters, and the file stays
-/// readable. As in JSON, it has no zero before another digit.
+/// readable. As in JSON, it has no zero at its start before another digit.
 fn json(rest: &mut &str, depth: usize) -> Option<Value> {
     let blank = |rest: &mut &str| *rest = rest.trim_start_matches([' ', '\t']);
     blank(rest);
@@ -664,15 +703,18 @@ impl Ticket {
                 .last_mut()
                 .filter(|field| matches!(field.value, Value::Null | Value::Array(_)));
             if let (Some(item), Some(field)) = (item, list) {
-                let item = scalar(item).ok_or_else(unreadable)?;
+                let item = link(&field.key, item).or_else(|| scalar(item));
+                let item = item.ok_or_else(unreadable)?;
                 match &mut field.value {
                     Value::Array(items) => items.push(item),
                     value => *value = json!([item]),
                 }
             } else if let Some(colon) = key_end {
+                let (key, text) = (&line[..colon], &line[colon + 1..]);
+                let value = link(key, text).or_else(|| scalar(text));
                 fields.push(Field {
-                    key: line[..colon].to_owned(),
-                    value: scalar(&line[colon + 1..]).ok_or_else(unreadable)?,
+                    key: key.to_owned(),
+                    value: value.ok_or_else(unreadable)?,
                 });
             } else if !line.trim().is_empty() {
                 return Err(unreadable());
@@ -767,11 +809,15 @@ struct Store {
 /// The names in a folder with their kinds. The kind of a link is "link", so a caller that asks for
 /// a folder or a file never follows a link out of the root.
 fn names(folder: &Path) -> Outcome<Vec<(String, fs::FileType)>> {
+    entries(folder).map_err(io_error)
+}
+
+fn entries(folder: &Path) -> io::Result<Vec<(String, fs::FileType)>> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(folder).map_err(io_error)? {
-        let entry = entry.map_err(io_error)?;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
         if let Ok(name) = entry.file_name().into_string() {
-            names.push((name, entry.file_type().map_err(io_error)?));
+            names.push((name, entry.file_type()?));
         }
     }
     Ok(names)
@@ -802,7 +848,12 @@ impl Store {
             let (folder, file) = (self.root.join(folder), format!("{id}.md"));
             // The folder must hold this name as it is written here. A volume that ignores case
             // would also open a file with a name in another case, and that file is not a ticket.
-            if names(&folder)?
+            let listed = match entries(&folder) {
+                // The project went away after the listing of the projects: it holds no ticket.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+                listed => listed.map_err(io_error)?,
+            };
+            if listed
                 .iter()
                 .any(|(name, kind)| *name == file && kind.is_file())
             {
