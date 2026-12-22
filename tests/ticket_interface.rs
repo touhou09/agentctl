@@ -1609,3 +1609,86 @@ fn ready_lists_the_free_leaf_tickets_that_are_not_started() {
     }
     store.refused(&["ready", "missing"], "not_found");
 }
+
+// T15, happy and boundary: one ticket with each ticket below it, as one whole answer.
+#[test]
+fn tree_gives_each_ticket_below_one_ticket_with_its_links() {
+    let store = Store::new("tree");
+    let put = |number: usize, state: &str, fields: &str| {
+        let text =
+            seeded(number, state, "[]").replace("created_at:", &format!("{fields}created_at:"));
+        store.seed("demo", &format!("DEMO-{number}"), &text);
+    };
+    put(1, "started", "level: epic\n");
+    put(2, "backlog", "parent: \"[[DEMO-1]]\"\nlevel: story\n");
+    // A link to a ticket of another project, and one link to a ticket without a file.
+    put(
+        3,
+        "todo",
+        "parent: \"[[DEMO-2]]\"\nlevel: task\ndepends_on: [\"[[OTHER-1]]\"]\nblocked_by: \"[[DEMO-9]]\"\n",
+    );
+    // A link to a ticket inside the tree.
+    put(
+        4,
+        "backlog",
+        "parent: \"[[DEMO-3]]\"\nlevel: subtask\ndepends_on:\n  - \"[[DEMO-3]]\"\n",
+    );
+    put(5, "completed", "");
+    put(6, "backlog", "parent: \"[[DEMO-5]]\"\n");
+    // Parents in a loop.
+    put(7, "backlog", "parent: \"[[DEMO-8]]\"\n");
+    put(8, "backlog", "parent: \"[[DEMO-7]]\"\n");
+    store.seed(
+        "other",
+        "OTHER-1",
+        &seeded(1, "completed", "[]").replace("DEMO", "OTHER"),
+    );
+    // A child in another project.
+    store.seed(
+        "other",
+        "OTHER-2",
+        &seeded(2, "backlog", "[]").replace("DEMO", "OTHER").replace(
+            "created_at:",
+            "parent: \"[[DEMO-2]]\"\nlevel: subtask\ndepends_on: [\"[[DEMO-5]]\"]\ncreated_at:",
+        ),
+    );
+    let before = store.snapshot();
+
+    assert_eq!(
+        store.ok(&["tree", "DEMO-1"]),
+        json!({
+            "type": "ticket_tree",
+            "root": "DEMO-1",
+            "columns": ["id", "state", "title", "level", "parent", "depends_on", "blocked_by"],
+            "rows": [
+                ["DEMO-1", "started", "Ticket 1", "epic", null, [], []],
+                ["DEMO-2", "backlog", "Ticket 2", "story", "DEMO-1", [], []],
+                ["OTHER-2", "backlog", "Ticket 2", "subtask", "DEMO-2", ["DEMO-5"], []],
+                ["DEMO-3", "todo", "Ticket 3", "task", "DEMO-2", ["OTHER-1"], ["DEMO-9"]],
+                ["DEMO-4", "backlog", "Ticket 4", "subtask", "DEMO-3", ["DEMO-3"], []]
+            ],
+            // The state of each linked ticket that is not in the tree. `null`: it has no file.
+            "outside": {"DEMO-5": "completed", "DEMO-9": null, "OTHER-1": "completed"}
+        })
+    );
+    // A leaf is a tree of one ticket, and its parent is outside.
+    let leaf = store.ok(&["tree", "DEMO-4"]);
+    assert_eq!(rows(&leaf), ["DEMO-4"]);
+    assert_eq!(leaf["outside"], json!({"DEMO-3": "todo"}));
+    // Each ticket of a loop is there once.
+    assert_eq!(rows(&store.ok(&["tree", "DEMO-7"])), ["DEMO-7", "DEMO-8"]);
+    assert_eq!(store.snapshot(), before);
+
+    for args in [
+        vec!["tree"],
+        vec!["tree", "demo-1"],
+        vec!["tree", "DEMO-1", "DEMO-2"],
+        // A tree is whole, so it takes no limit.
+        vec!["tree", "DEMO-1", "--limit", "5"],
+    ] {
+        store.refused(&args, "invalid_usage");
+    }
+    // The root must have a file: an answer without it would look like an empty tree.
+    store.refused(&["tree", "DEMO-99"], "not_found");
+    store.refused(&["tree", "NONE-1"], "not_found");
+}
