@@ -17,8 +17,10 @@ start -> implement (AI) -> check (engine) -> review (other AI, read-only) -> rea
 
 1. **start.** Read the ticket. Refuse a `completed` or `canceled` ticket and a ticket without
    a list under an acceptance heading (`Acceptance`, `인수 조건`, `완료 조건`, `확인 방법`).
-   Fix the base to `HEAD`. Add the worktree `<common>/agentctl/worktrees/<ID>` on the branch
-   `agentctl/<id>`. Set the ticket `state` to `started`. Each step skips work that is done.
+   Fix the base to `HEAD` and print it with the branch name. Refuse a base behind its existing
+   upstream ref (the engine does not fetch). Add the worktree `<repo>-worktrees/<ID>`, next to
+   the repository and outside `.git`, on the branch `agentctl/<id>`. Set the ticket `state` to
+   `started`. Each step skips work that is done.
 2. **implement.** Run `claude -p` in the worktree. It must commit, and its last message must
    hold a JSON object with evidence for each criterion (`{"A1": "...", ...}`). The engine
    refuses missing evidence, uncommitted changes, and a `HEAD` that does not descend from base.
