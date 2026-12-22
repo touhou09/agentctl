@@ -1,26 +1,22 @@
 # agentctl
 
-A Rust CLI for coordinating development workflows with Orca and Obsidian Kanban. The M0 milestone establishes the architecture and a small executable interface proof.
-
-## Try the fixture interface
-
-With a stable Rust toolchain (including Cargo):
+A Rust CLI that takes one local Markdown ticket to a pull request with green CI. A person merges;
+the next `run` closes the ticket.
+The engine keeps the order of the steps and their conditions. AI does only two steps: `claude`
+implements, and `codex` reviews in a read-only sandbox.
 
 ```sh
 cargo build --locked
-target/debug/agentctl fixture status demo-project demo-workflow
-target/debug/agentctl fixture preview-request demo-project DEMO-1 sample-request-1 development
-target/debug/agentctl mcp --stdio --fixture < examples/mcp-session.jsonl
+cd path/to/repository
+agentctl run path/to/DEMO-1.md     # start or resume; stops at waiting for merge, done or blocked
+agentctl status DEMO-1             # the record and the live state
+agentctl retry DEMO-1              # after the fix limit: fixes 0, acceptance items read again
 ```
 
-All three commands use synthetic data. The preview is stateless. The optional MCP server exposes two read-only tools over local stdio and ends when its input closes. It has no runtime, ticket, filesystem, model, or GitHub integration. The CLI and the MCP server share one typed router and one grant check, and both refuse anything that is not listed.
+The repository needs a `.agentctl.json` with its check commands, for example
+`{"checks": ["cargo test"]}`, and `gh` signed in. The engine never merges.
 
 ## Documentation
 
-- [M0 architecture and phased backlog](docs/m0-architecture.md)
-- [Reuse audit and migration plan](docs/reuse-and-migration.md)
-- [Gemini-facing MCP contract and compatibility](docs/gemini-mcp.md)
-- [Personal HTTPS MCP bridge assessment (design only)](docs/https-bridge-design.md)
-- [Development workflow: acceptance scenarios, checks, Feature Map and review decision](docs/development-workflow.md)
-- [Incident extension for a running service (design only, optional)](docs/incident-extension.md)
-- [한국어 사용 안내](docs/guide.ko.md)
+- [Engine: steps, record, configuration, failures](docs/engine.md)
+- [Development workflow: tests and local CI](docs/development-workflow.md)

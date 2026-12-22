@@ -38,6 +38,11 @@ impl Fixture {
         command
             .current_dir(&self.repo)
             .env("CI_LOG", self.root.join("ci.log"))
+            // Git stops at the lab and never finds the repository around the target directory.
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap(),
+            )
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Fixture")
@@ -181,8 +186,6 @@ fn entry_point_runs_every_check_and_propagates_each_failure() {
         fixture.repo.join("scripts/ci.sh"),
     )
     .unwrap();
-    fs::create_dir_all(fixture.repo.join("examples")).unwrap();
-    fs::write(fixture.repo.join("examples/mcp-session.jsonl"), "{}\n").unwrap();
     fixture.commit("good");
 
     let bin = fixture.root.join("bin");
@@ -210,10 +213,9 @@ fn entry_point_runs_every_check_and_propagates_each_failure() {
             "+stable clippy --all-targets --all-features --locked -- -D warnings",
             "+stable test --all-targets --all-features --locked",
             "+stable build --locked",
-            "+stable run --quiet --locked -- mcp --stdio --fixture",
         ]
     );
-    for step in ["fmt", "clippy", "test", "build", "run"] {
+    for step in ["fmt", "clippy", "test", "build"] {
         assert!(!run(step).status.success(), "{step} failure was hidden");
     }
 
@@ -225,8 +227,6 @@ fn entry_point_runs_every_check_and_propagates_each_failure() {
 fn real_entry_point(fixture: &Fixture, cargo: &str) -> String {
     let script = fs::read_to_string(format!("{SCRIPTS}/ci.sh")).unwrap();
     write_executable(&fixture.repo.join("scripts/ci.sh"), &script);
-    fs::create_dir_all(fixture.repo.join("examples")).unwrap();
-    fs::write(fixture.repo.join("examples/mcp-session.jsonl"), "{}\n").unwrap();
     let bin = fixture.root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     write_executable(&bin.join("cargo"), cargo);

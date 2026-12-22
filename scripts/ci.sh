@@ -41,7 +41,5 @@ cargo +stable fmt --all -- --check
 cargo +stable clippy --all-targets --all-features --locked -- -D warnings
 cargo +stable test --all-targets --all-features --locked
 cargo +stable build --locked
-cargo +stable run --quiet --locked -- mcp --stdio --fixture \
-  < examples/mcp-session.jsonl > /dev/null
 
 echo "local CI: passed $revision"
