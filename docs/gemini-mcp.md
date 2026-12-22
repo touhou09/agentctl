@@ -1,5 +1,7 @@
 # Gemini-facing MCP contract
 
+This document describes the fixture mode, `--fixture`. The separate opt-in mode `--worktree <path>` stores plan proposals for one local worktree. It uses the same protocol subset with a frame limit of 256 KiB. Its tools and limits are in the [plan quickstart (Korean)](plan-quickstart.ko.md). It is local stdio only, it was exercised with a test client and with no Google product, and Gemini Apps get no connection to it: the user copies a plan by hand.
+
 ## Product surface and terms
 
 M0 implements a client-neutral local stdio server for request previews and status queries with synthetic data. Product documentation and applicable policy determine the eligible integration surface. The cited pages were read on 2026-12-19 and can change.
@@ -48,7 +50,7 @@ Both tools are read-only and deterministic. The request ID is an opaque correlat
 
 Argument schemas forbid additional fields. The server enforces the schemas and exact fixture scope, even if a client transforms tool schemas or ignores annotations. No arbitrary path, command, free-text brief, model, user role or approval field is accepted. Client identity claims and extensible protocol metadata do not grant capabilities. Unknown tools and methods are rejected. Router validation errors use `isError: true` with a structured `code` and `message`. Error messages do not copy rejected argument values. Transport errors use the standard error codes or the documented session-state error `-32000`.
 
-There are no tools for execution, agent messaging, approval, mutation, file access, resource reading, prompts, tasks, sampling or elicitation. No outbound requests, process spawning, live status queries or configuration reads occur in the binary. The local user starting the process controls access to its pipes. M0 has no network or multi-user authentication surface.
+In fixture mode there are no tools for execution, agent messaging, approval, mutation, file access, resource reading, prompts, tasks, sampling or elicitation. No outbound requests, process spawning, live status queries or configuration reads occur in this mode. The local user starting the process controls access to its pipes. M0 has no network or multi-user authentication surface.
 
 ### Optional client configuration examples
 

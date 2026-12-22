@@ -1,6 +1,6 @@
 # agentctl M0 사용 안내
 
-`agentctl`은 Orca, Obsidian Kanban, GitHub를 함께 쓰는 개발 작업을 조율하는 Rust CLI입니다. M0는 설계와 작은 인터페이스를 검증하는 단계입니다. 모든 데이터는 합성 데이터이며, 실제 작업은 실행하지 않습니다.
+`agentctl`은 Orca, Obsidian Kanban, GitHub를 함께 쓰는 개발 작업을 조율하는 Rust CLI입니다. M0는 설계와 작은 인터페이스를 검증하는 단계입니다. 아래 명령은 모두 합성 데이터만 쓰며, 실제 작업은 실행하지 않습니다. 실제 코드 작업에는 [`agentctl dev`](dev-mvp.ko.md)를 씁니다.
 
 ## 할 수 있는 일과 할 수 없는 일
 
@@ -9,6 +9,7 @@
 | 합성 워크플로 상태 조회 | 에이전트 실행, 중지, 재시도 |
 | 요청 미리보기(저장하지 않음) | 티켓 생성과 수정 |
 | 로컬 stdio MCP로 위 두 가지 호출 | 승인, 머지, 배포, 원격 접속 |
+| 로컬 Markdown 티켓 폴더의 조회 | MCP로 티켓 읽기 |
 
 ## 실행하기
 
@@ -22,6 +23,30 @@ target/debug/agentctl fixture preview-request demo-project DEMO-1 sample-request
 
 - 상태 조회 결과에는 `source: "fixture"`와 `phase: "awaiting_owner"`가 나옵니다.
 - 미리보기 결과에는 `persisted: false`와 `execution_available: false`가 나옵니다. 티켓도 실행도 생기지 않습니다.
+
+## 로컬 티켓 읽기
+
+`agentctl ticket`은 티켓 한 개가 파일 한 개인 Markdown 폴더를 읽습니다. 폴더 위치는 소유자의 설정 파일이 정합니다. 요청 인자로는 바꿀 수 없습니다. `move`만 쓰고, 설정 파일에 `"write": true`가 있을 때만 씁니다.
+
+```sh
+export AGENTCTL_CONFIG=/absolute/path/to/config.json   # {"tickets": {"root": "/absolute/path/to/tickets"}}
+target/debug/agentctl ticket projects
+target/debug/agentctl ticket list demo --state started --state review
+target/debug/agentctl ticket get DEMO-1 --comments
+target/debug/agentctl ticket children DEMO-1
+target/debug/agentctl ticket ready demo --under DEMO-1 --limit 1
+target/debug/agentctl ticket tree DEMO-1
+target/debug/agentctl ticket move DEMO-1 --to started   # needs "write": true
+```
+
+- 결과는 JSON 줄입니다. `get`은 티켓마다 한 줄을 내고, 다른 명령은 한 줄을 냅니다. 목록은 기본으로 최근 50개만 보여 줍니다. `matched`는 필터를 적용한 뒤, 행 수를 제한하기 전의 개수입니다. 설명은 앞쪽 64 KiB까지, 댓글 전체(`thread`)는 끝쪽 64 KiB까지만 나오며, 잘린 결과에는 `cut`과 파일 경로 `file`이 붙습니다.
+- `ready`는 지금 시작할 수 있는 티켓을 오래된 순서로 냅니다. 상태가 `backlog`나 `todo`이고, 하위 티켓이 없고, 자신과 상위 티켓들의 `blocked_by`·`depends_on`이 모두 `completed`인 티켓입니다. `--under <id>`는 그 티켓 아래의 것만 남깁니다. `blocked`는 링크나 상위 티켓 때문에 시작하지 못하는 티켓 수입니다.
+- `tree`는 티켓 하나와 그 아래 모든 티켓을 한 번에 냅니다. 행마다 `level`, `parent`, `depends_on`, `blocked_by`가 있고, 트리 밖에 있는 링크 대상의 상태는 `outside`에 있습니다. 행 수 제한이 없으므로 Epic의 계획을 만들 때 프로젝트 전체 목록이 필요 없습니다.
+- 결과 전체는 1 MiB까지이며, 넘으면 `too_large`로 끝납니다.
+- 폴더 안의 심볼릭 링크는 프로젝트나 티켓으로 쓰지 않습니다. 명령은 파일을 읽기 전에 이것을 확인합니다. 확인과 읽기 사이에 폴더를 바꾸는 프로그램이 있을 때의 한계는 [티켓 문서의 Scope](tickets.md#scope)에 있습니다.
+- 티켓 생성과 수정은 이 명령에 없습니다. 지금 폴더에 쓰는 도구를 그대로 쓰십시오.
+
+명령, 폴더 형식, 오류 코드는 [ticket commands](tickets.md)에 있습니다.
 
 ## MCP 인터페이스 확인하기
 

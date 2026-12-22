@@ -4,7 +4,11 @@
 
 `agentctl` is one Rust executable that coordinates development work. It does not replace the systems that already own that work. Orca runs agents, the Obsidian Kanban holds tickets, and GitHub holds code, reviews and CI.
 
-M0 ships a fixture CLI, an opt-in local stdio MCP server, the typed Command Router and the first part of the shared policy contract. All data is synthetic. The Workflow Engine, SQLite storage and every adapter to a live system are designs in this document. Their status is marked **planned**.
+M0 ships a fixture CLI, an opt-in local stdio MCP server, the typed Command Router and the first part of the shared policy contract. Their data is synthetic. The Workflow Engine, SQLite storage and every adapter of the engine to a live system are designs in this document. Their status is marked **planned**.
+
+The local [ticket commands](tickets.md) are the first commands that read real data: the Markdown ticket folder of the owner. They are operator commands. They only read, except `move`, which changes the state of one ticket when the configuration allows it. They are not effects of the Workflow Engine, they store nothing in `agentctl`, and the MCP server does not expose them.
+
+`agentctl dev` is separate from these designs. It is a local workflow for one Epic in one worktree, with a JSON file in the Git directory of that worktree. Its only connection is `agentctl dev dispatch`, which starts one worker through the local Orca CLI after an explicit command. It is not the planned Workflow Engine or Orca adapter. `agentctl mcp --stdio --worktree <path>` lets a local client submit and read plan proposals and read the progress. It offers no tool that confirms a plan, starts a worker, runs a check or approves. See the [Korean guide](dev-mvp.ko.md) and the [plan quickstart](plan-quickstart.ko.md).
 
 M0.5 adds only design: the verification module, the comparison of a candidate with its base, the scope of a follow-up and the optional [incident extension](incident-extension.md) for a running service. It adds no command, adapter or live capability.
 
@@ -31,6 +35,8 @@ flowchart LR
     HTTPS[HTTPS adapter, design only] -.-> Router
     Router <-->|Grant check| Policy[Policy Engine]
     Router --> Query[Status and preview]
+    CLI -->|No grant| Tickets[Ticket commands]
+    Tickets --> Folder[(Markdown ticket folder, written only by move)]
     Router -.->|Native commands only| Engine[Workflow Engine]
     Engine -.-> Store[(SQLite)]
     Store -.-> Effects[Effect executor]
@@ -45,8 +51,9 @@ Solid lines exist in M0. Dotted lines are planned or design only.
 
 | Component | Contract |
 | --- | --- |
-| Entry points (`main.rs`, `mcp.rs`) | Decode a bounded request. Choose the `Grant` before reading any request content. Return typed JSON. |
-| Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`. Check the grant, then call one handler. Handlers for status and preview have no write access. |
+| Entry points (`main.rs`, `mcp.rs`) | For a fixture operation: give the request to the router with the fixture `Grant`, and return typed JSON. The MCP server takes a frame of at most 16 KiB. The CLI takes its arguments as they are. The ticket commands have their own row in this table, and they have no grant. |
+| Command Router (`router.rs`) | Map an operation name and arguments to a typed `Command`: check that the grant permits the operation, decode the arguments, check that the grant covers the project, then call one handler. Handlers for status and preview have no write access. |
+| Ticket commands (`ticket.rs`) | Read the Markdown ticket folder for a local operator. The configuration file of the owner names the folder. The module opens no file for a write. `main.rs` calls it directly, without the router and without a grant, and no other entry point reaches it. |
 | Policy Engine (`policy.rs`) | Answer whether a grant permits an operation and covers a project. Refuse everything that is not listed. |
 | Workflow Engine (planned) | A pure function: `decide(&Workflow, &Fact) -> Decision`. A `Decision` holds the next workflow value and a list of typed effect intents. It performs no IO. |
 | Store (planned) | Commit a fact, the next workflow value and its effect intents in one transaction. |
@@ -58,7 +65,7 @@ There is no daemon, hook, scheduler or required telemetry. The planned `agentctl
 
 ### Policy contract
 
-M0 implements `Grant { project, operations }`. Both entry points use the same fixture grant.
+M0 implements `Grant { project, operations }`. Both entry points use the same fixture grant for the fixture operations. The local ticket commands do not go through the router and have no grant. Their boundary is the configuration file of the owner and the access of the OS user: see [ticket commands](tickets.md#scope).
 
 - The entry point chooses the grant. Request arguments, client names, `_meta` and claimed roles cannot change it.
 - Tool discovery and enforcement read the same grant, so a tool that is not granted is neither listed nor callable.
@@ -415,6 +422,7 @@ The engine stores the delivery receipt before it plans any ticket write. For cod
 - A failed, refused or conflicting ticket write opens hold `ticket_write`. The delivery receipt stays.
 - If the admitted disposition is "no change", recording the delivery also completes the workflow.
 - Rule 23 accepts the ticket state from the Kanban itself. It does not matter whether `agentctl` or the owner moved the card.
+- Today `agentctl dev pr open` and `agentctl dev pr status` cover only the step before this one. They push the approved revision, open one PR and read its state and merge result from GitHub on each call. They store no delivery receipt and write no ticket. See [the dev guide](dev-mvp.ko.md#pr-열기와-머지-확인).
 
 ### Acceptance cases
 
