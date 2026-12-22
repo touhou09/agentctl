@@ -5,7 +5,10 @@ agentctl run <ticket>      start or resume; stops at waiting for merge, done or 
 agentctl status <ticket>   prints the record and the live state (in phase merge: the PR); changes nothing;
                            a PR it cannot read gives state `unknown`, the error as the note, exit 1
 agentctl retry <ticket>    after the fix limit or changed acceptance items: fixes 0, items
-                           read again, phase implement; keeps the branch and commits; then runs
+                           read again, phase implement; keeps the branch and commits; then runs.
+                           In phase merge with an open PR and a worktree HEAD that is not `head`
+                           (a person updated the PR branch or resolved a conflict): phase check
+                           instead, no implementer run
 ```
 
 `<ticket>` is the path of a Markdown ticket, or an ID that the engine finds as
@@ -25,7 +28,8 @@ The engine never merges, approves, or enables auto-merge.
    a list under an acceptance heading (`Acceptance`, `인수 조건`, `완료 조건`, `확인 방법`).
    Fix the base to `HEAD` and print it with the branch name. Refuse a base branch without an
    upstream. Fetch the remote of the upstream, then refuse a base behind its upstream (the
-   person's checkout never moves), a remote without exactly one push URL
+   person's checkout never moves) or one that Git cannot compare with it (for example, the
+   upstream branch was deleted), a remote without exactly one push URL
    (`git remote get-url --push --all`), and a worktree path that exists without a record. These
    refusals come before any write and any AI run.
    Add the worktree `<repo>-worktrees/<ID>`, next to the repository and outside `.git`, on the
@@ -61,7 +65,8 @@ The engine never merges, approves, or enables auto-merge.
    head is `head` before the engine refreshes the body of an open PR.
 8. **ci.** Every `poll_seconds`, up to `ci_seconds`, one read of the PR and its checks
    (`gh pr view --json state,headRefOid,mergeable,baseRefName,statusCheckRollup`) and of the
-   workflow runs of its head (`gh run list --commit`). A check passes with `SUCCESS`, `NEUTRAL`
+   workflow runs of its head (`gh run list --commit --limit 100`; 100 runs are an error, "too
+   many runs to judge", never a pass). A check passes with `SUCCESS`, `NEUTRAL`
    or `SKIPPED`; it is pending while its status is not `COMPLETED` or its state is `PENDING`
    or `EXPECTED`; anything else fails. A run that has not completed is a pending check, so a
    late job holds the merge. A run that completed without `success`, `neutral` or `skipped`
@@ -69,15 +74,21 @@ The engine never merges, approves, or enables auto-merge.
    `cancelled` run). All passed: phase `merge`, print the link, exit 0. A failure goes
    to the implementer as a fix, with the failed names and the tail of
    `gh run view --log-failed` (3,000 characters); then check, review and push again to the
-   same PR. A moved PR head, a failure without a log (the job never started) and no checks
-   within 120 s (unless `"ci": false`) block without a fix. A `gh` error while it waits
+   same PR. A PR that is not open, has another base or another head goes to phase merge, which
+   judges it (step 9): no check is judged and no fix runs. A failure without a log (`gh run
+   view` gives nothing, the job never started) and no checks within 120 s (unless
+   `"ci": false`) block without a fix. An error of `gh run view` is tried again in the wait
+   loop, 3 times for the same failure, then the run blocks with it; the implementer never gets
+   a partial log. A `gh` error while it waits
    (network, 5xx) is tried again; at `ci_seconds` the run blocks with it.
 9. **merge, close.** `run` and `status` read the PR as in step 8. Open at another head:
-   `blocked`. Open with checks no longer green: `run` goes back to phase `ci`, `status` says
-   so in the note. Open: `waiting for merge`, with a note when it conflicts. Closed: `blocked`.
+   `blocked`; bring that commit into the worktree, then `retry` (see the command list). Open
+   on another base: `blocked`, with both names. Open with checks no longer green: `run` waits
+   `poll_seconds` and goes back to phase `ci`, `status` says so in the note. Open: `waiting for merge`, with a note when it conflicts. Closed: `blocked`.
    Merged at another commit than `head`, or into another base branch: `blocked`, nothing
    closed. Merged at `head`: read the ticket; set its `state` to `completed`, but leave the file
-   as it is (and say so on stderr) when a person canceled it or changed its acceptance items.
+   as it is (and say so on stderr) when a person canceled it or changed its acceptance items;
+   new items go in a new ticket.
    Remove the worktree only when it is ours, its `HEAD` is `head` and it is clean (never
    `--force`); ignored files, such as build output, go with it. Delete the local branch with
    `git branch -D` only while its tip is `head` (a squash merge makes `branch -d` refuse; Git

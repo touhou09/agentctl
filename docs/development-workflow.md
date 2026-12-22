@@ -29,15 +29,15 @@ practice repository.
 | Descendants in other process groups, the lock after a kill | `descendants_in_another_process_group_are_stopped`, `a_killed_engine_keeps_the_lock_until_its_ai_is_stopped` |
 | Answer formats | `evidence_is_the_first_object_with_a1`, `pass_with_findings_is_invalid`, `pass_with_any_list_item_is_invalid_and_changes_count_each_item` |
 | Safe writes | `writing_the_ticket_and_the_record_keeps_their_neighbours`, `writing_the_ticket_keeps_its_permissions` |
-| Resume checks and `retry` | `a_resumed_run_checks_the_ticket_again`, `retry_resets_the_fixes_and_reads_the_items_again` |
-| Fetch before the behind check | `a_base_behind_its_remote_after_the_fetch_is_refused` |
+| Resume checks and `retry` | `a_resumed_run_checks_the_ticket_again`, `retry_resets_the_fixes_and_reads_the_items_again`, `retry_in_phase_merge_checks_and_reviews_a_new_head_of_the_worktree` |
+| Fetch before the behind check | `a_base_behind_its_remote_after_the_fetch_is_refused`, `a_deleted_upstream_branch_is_refused` |
 | PR, CI, merge and close | `a_ticket_goes_to_ready_with_a_record_and_a_pr_draft` (full path, no `merge` in the `gh` log) |
 | One PR after a kill | `a_killed_run_between_push_and_create_makes_one_pr` |
 | CI failure | `a_ci_failure_goes_to_the_implementer_and_the_fix_goes_to_the_same_pr`, `a_ci_failure_without_a_log_blocks_without_a_fix`, `no_checks_block_unless_ci_is_off` |
 | Push and disclosure | `a_refused_push_blocks_with_the_reason`, `a_public_repository_blocks_before_the_push` |
 | Merge and close guards | `a_merge_of_another_head_or_a_closed_pr_blocks`, `a_dirty_worktree_is_kept_at_close`, `the_merge_phase_reads_the_head_the_checks_and_the_base_again`, `close_keeps_a_moved_worktree_and_leaves_a_canceled_ticket`, `close_leaves_changed_items_and_a_branch_that_a_worktree_uses` |
 | One repository URL, the PR of this repository and base | `one_repository_url_for_the_push_the_pr_and_ci`, `a_base_without_an_upstream_or_one_push_url_is_refused` |
-| CI read: pending, late jobs, time limit, `gh` errors | `ci_waits_for_pending_checks_and_a_late_job_up_to_its_time_limit`, `a_gh_error_while_waiting_is_tried_again_until_the_time_limit`, `a_failed_run_without_a_check_holds_the_merge`, `a_gh_call_leaves_no_process` |
+| CI read: pending, late jobs, time limit, `gh` errors | `ci_waits_for_pending_checks_and_a_late_job_up_to_its_time_limit`, `a_gh_error_while_waiting_is_tried_again_until_the_time_limit`, `a_failed_run_without_a_check_holds_the_merge`, `a_gh_call_leaves_no_process`, `a_failed_run_after_the_first_20_counts_and_100_runs_are_too_many`, `a_log_error_is_tried_again_then_blocks_with_the_error`, `ci_leaves_a_pr_on_another_base_closed_or_merged_to_the_merge_phase` |
 | `status` without the PR | `status_that_cannot_read_the_pr_says_unknown` |
 | A fix without a commit | `a_fix_without_a_commit_blocks_and_checks_the_same_commit_again` |
 | Local CI and the pre-push hook | `tests/local_ci.rs` |

@@ -44,13 +44,14 @@ printf '%s\n' "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\"
 // `$FAKE/<sub>-<n>.sh` if they exist. The PR is `$FAKE/pr-state` (OPEN, CLOSED or MERGED); its
 // head is the branch in that repository. The k-th head of the branch has the checks in
 // `$FAKE/checks-<k>.json`, else `$FAKE/checks.json`, else one passed check. `run list` knows the
-// runs of the head only. `pr list` also gives a PR of a fork with the same branch name.
+// runs of the head only, at most `--limit` (20) of them. `pr list` also gives a PR of a fork with
+// the same branch name.
 const FAKE_GH: &str = r#"#!/bin/sh
 echo "$*" >> "$FAKE/gh.log"
 sub="$1-$2"; n=$(($(cat "$FAKE/$sub.n" 2>/dev/null || echo 0) + 1)); echo $n > "$FAKE/$sub.n"
 R=$3; [ "$R" = -R ] && R=$4
 [ -d "$R/refs" ] || { echo "fake gh: no repository at '$R'" >&2; exit 1; }
-while [ $# -gt 0 ]; do case "$1" in --body-file) body=$2;; --base) base=$2;; --commit) commit=$2;; esac; shift; done
+while [ $# -gt 0 ]; do case "$1" in --body-file) body=$2;; --base) base=$2;; --commit) commit=$2;; --limit) limit=$2;; esac; shift; done
 tip=$(git --git-dir="$R" rev-parse -q --verify refs/heads/agentctl/demo-1)
 [ -z "$tip" ] || grep -qx "$tip" "$FAKE/tips" 2>/dev/null || echo "$tip" >> "$FAKE/tips"
 k=$(grep -nx "$tip" "$FAKE/tips" 2>/dev/null | cut -d: -f1)
@@ -70,7 +71,8 @@ pr-create) echo OPEN > "$FAKE/pr-state"; echo "$base" > "$FAKE/pr-base"; cp "$bo
 pr-edit) cp "$body" "$FAKE/pr-body.md"; echo "$url";;
 pr-view) [ "$STATE" = MERGED ] && tip=$MERGED
   echo "{\"baseRefName\":\"$BASE\",\"headRefOid\":\"$tip\",\"mergeable\":\"$MERGEABLE\",\"state\":\"$STATE\",\"statusCheckRollup\":$CHECKS}";;
-run-list) if [ "$commit" = "$tip" ]; then echo "$RUNS"; else echo '[]'; fi;;
+run-list) [ "$commit" = "$tip" ] || RUNS='[]'
+  printf '%s' "$RUNS" | perl -MJSON::PP -e '$r = decode_json(join "", <STDIN>); $#$r = $ARGV[0] - 1 if @$r > $ARGV[0]; print encode_json($r)' "${limit:-20}";;
 run-view) printf '%s\n' "$LOG";;
 *) echo "fake gh: unknown $sub" >&2; exit 1;;
 esac
@@ -1199,6 +1201,7 @@ fn close_leaves_changed_items_and_a_branch_that_a_worktree_uses() {
     let output = lab.agentctl("run").output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(stderr(&output).contains("acceptance items"), "{output:?}");
+    assert!(stderr(&output).contains("new ticket"), "{output:?}");
     let tip = ["rev-parse", "-q", "--verify", "refs/heads/agentctl/demo-1"];
     assert!(lab.command("git").args(tip).status().unwrap().success());
 
@@ -1335,4 +1338,165 @@ fn a_failed_run_without_a_check_holds_the_merge() {
             .unwrap()
             .contains("run view -R")
     );
+}
+
+/// `gh run list` gives 20 runs unless asked for more; 100 runs are too many to judge.
+#[test]
+fn a_failed_run_after_the_first_20_counts_and_100_runs_are_too_many() {
+    let run = |id: u32, conclusion: &str| {
+        format!(
+            r#"{{"databaseId":{id},"status":"completed","conclusion":"{conclusion}","url":"https://github.invalid/o/r/actions/runs/{id}"}}"#
+        )
+    };
+    let runs = |n: u32| (1..=n).map(|id| run(id, "success")).collect::<Vec<_>>();
+    let lab = Lab::new("runs-21", "");
+    let mut list = runs(20);
+    list.push(run(21, "startup_failure"));
+    lab.gh("run-list.sh", &format!("RUNS='[{}]'\n", list.join(",")));
+    lab.gh("run-view.sh", "LOG=''\n");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("run 21"), "{record:#}");
+
+    let lab = Lab::new("runs-100", "");
+    lab.config(r#""ci_seconds": 0,"#);
+    lab.gh(
+        "run-list.sh",
+        &format!("RUNS='[{}]'\n", runs(100).join(",")),
+    );
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("too many runs"), "{record:#}");
+}
+
+/// In phase ci a PR on another base, closed or merged goes to phase merge, which judges it.
+#[test]
+fn ci_leaves_a_pr_on_another_base_closed_or_merged_to_the_merge_phase() {
+    let lab = Lab::new("ci-base", "");
+    lab.gh("pr-view.sh", "BASE=release\n");
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    let reason = blocked(&record);
+    assert!(
+        reason.contains("release") && reason.contains("main"),
+        "{record:#}"
+    );
+
+    let lab = Lab::new("ci-closed", "");
+    lab.gh("checks.json", &failed());
+    lab.gh(
+        "pr-view.sh",
+        "STATE=CLOSED; echo CLOSED > \"$FAKE/pr-state\"\n",
+    );
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("CLOSED"), "{record:#}");
+    assert_eq!((lab.count("impl"), lab.count("pr-create")), (1, 1));
+
+    let lab = Lab::new("ci-merged", "");
+    let checks = [
+        check("test", "COMPLETED", "SUCCESS"),
+        check("optional", "COMPLETED", "FAILURE"),
+    ];
+    lab.gh("checks.json", &format!("[{}]", checks.join(",")));
+    lab.gh(
+        "pr-view.sh",
+        "STATE=MERGED; echo MERGED > \"$FAKE/pr-state\"\n",
+    );
+    let (code, record) = lab.run();
+    assert_eq!(
+        (code, record["state"].as_str()),
+        (0, Some("done")),
+        "{record:#}"
+    );
+    assert_eq!(lab.count("impl"), 1);
+}
+
+/// `retry` in phase merge checks and reviews a new head of the worktree, without the
+/// implementer: a commit pulled from the PR branch, or a conflict resolved in the worktree.
+#[test]
+fn retry_in_phase_merge_checks_and_reviews_a_new_head_of_the_worktree() {
+    let lab = Lab::new("retry-pulled", "");
+    assert_eq!(lab.run().0, 0);
+    let (wt, person) = (lab.worktree(), lab.root.join("person"));
+    let remote = lab.remote().to_string_lossy().into_owned();
+    let to = person.to_string_lossy().into_owned();
+    lab.git(
+        &lab.root,
+        &["clone", "-q", "-b", "agentctl/demo-1", &remote, &to],
+    );
+    fs::write(person.join("person.txt"), "update\n").unwrap();
+    lab.git(&person, &["add", "-A"]);
+    lab.git(&person, &["commit", "-qm", "update"]);
+    lab.git(&person, &["push", "-q", "origin", "HEAD"]);
+    let output = lab.agentctl("retry").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let record = parsed(&output);
+    assert!(blocked(&record).contains("into the worktree"), "{record:#}");
+
+    lab.git(
+        &wt,
+        &["pull", "-q", "--ff-only", "origin", "agentctl/demo-1"],
+    );
+    let record = parsed(&lab.agentctl("retry").output().unwrap());
+    assert_ready(&lab, &record);
+    assert_eq!(record["head"], lab.git(&person, &["rev-parse", "HEAD"]));
+    assert_eq!((lab.count("impl"), lab.count("review")), (1, 2));
+
+    let lab = Lab::new("retry-resolved", "");
+    assert_eq!(lab.run().0, 0);
+    fs::write(lab.repo.join("change-1.txt"), "main\n").unwrap();
+    lab.git(&lab.repo, &["add", "-A"]);
+    lab.git(&lab.repo, &["commit", "-qm", "main moves"]);
+    lab.git(&lab.repo, &["push", "-q"]);
+    let wt = lab.worktree();
+    let mut merge = lab.command("git");
+    merge.current_dir(&wt).args(["merge", "-q", "main"]);
+    assert!(!merge.output().unwrap().status.success());
+    fs::write(wt.join("change-1.txt"), "both\n").unwrap();
+    lab.git(&wt, &["add", "-A"]);
+    lab.git(&wt, &["commit", "-qm", "resolve"]);
+    assert_eq!(lab.run().1["state"], "waiting for merge");
+    assert_eq!(lab.count("review"), 1);
+    let record = parsed(&lab.agentctl("retry").output().unwrap());
+    assert_ready(&lab, &record);
+    assert_eq!((lab.count("impl"), lab.count("review")), (1, 2));
+}
+
+/// An error of `gh run view --log-failed` is tried again in the wait loop, 3 times for one
+/// failure; the implementer never gets a partial log.
+#[test]
+fn a_log_error_is_tried_again_then_blocks_with_the_error() {
+    let lab = Lab::new("log-retry", "");
+    lab.gh("checks-1.json", &failed());
+    lab.gh("run-view-1.sh", GH_DOWN);
+    lab.gh("run-view-2.sh", GH_DOWN);
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert_ready(&lab, &record);
+    assert_eq!((lab.count("impl"), lab.count("run-view")), (2, 3));
+
+    let lab = Lab::new("log-down", "");
+    lab.gh("checks.json", &failed());
+    lab.gh("run-view.sh", GH_DOWN);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("HTTP 502"), "{record:#}");
+    assert_eq!((lab.count("impl"), lab.count("run-view")), (1, 3));
+}
+
+#[test]
+fn a_deleted_upstream_branch_is_refused() {
+    let lab = Lab::new("upstream-gone", "");
+    let remote = lab.remote().to_string_lossy().into_owned();
+    let delete = ["--git-dir", &remote, "update-ref", "-d", "refs/heads/main"];
+    lab.git(&lab.root, &delete);
+    lab.git(&lab.repo, &["fetch", "-q", "--prune", "origin"]);
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("compare HEAD with its upstream"),
+        "{output:?}"
+    );
+    assert!(!lab.worktree().exists() && lab.count("impl") == 0);
 }

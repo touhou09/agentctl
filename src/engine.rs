@@ -323,9 +323,9 @@ fn new_record(config: &Config, arg: &str, id: &str) -> Result<Record, String> {
         return Err(format!("{current:?} has no upstream; set one first"));
     }
     git(&repo, &["fetch", "--quiet", &remote])?;
-    if let Ok(behind) = git(&repo, &["rev-list", "--count", "HEAD..@{upstream}"])
-        && behind != "0"
-    {
+    let behind = git(&repo, &["rev-list", "--count", "HEAD..@{upstream}"])
+        .map_err(|e| format!("cannot compare HEAD with its upstream (was it deleted?): {e}"))?;
+    if behind != "0" {
         return Err(format!(
             "HEAD is {behind} commits behind its upstream; update it first"
         ));
@@ -395,6 +395,15 @@ fn drive(arg: &str, retry: bool) -> Result<Record, String> {
         let path = record.ticket_path.display();
         return Err(format!("{arg} is not the ticket of this run ({path})"));
     }
+    // A person updated the PR branch or resolved a conflict: `retry` checks the new HEAD again.
+    let updated = retry && record.phase == "merge" && {
+        let now = git(&record.worktree, &["rev-parse", "HEAD"]).ok();
+        let url = push_url(&record.repo, &record.remote)?;
+        now.is_some() && now != record.head && read_ci(&record, &config, &url)?.0["state"] == "OPEN"
+    };
+    if updated {
+        record.phase = "check".into();
+    }
     // After the PR is green, only the merge and the close are left; close sets `completed`.
     if ["merge", "done"].contains(&record.phase.as_str()) {
         record.blocked = None;
@@ -409,7 +418,7 @@ fn drive(arg: &str, retry: bool) -> Result<Record, String> {
         }
         if retry {
             (record.criteria, record.fixes) = (ticket.criteria.clone(), 0);
-            if record.phase != "start" {
+            if record.phase != "start" && !updated {
                 record.phase = "implement".into();
             }
         }
@@ -445,6 +454,7 @@ fn drive(arg: &str, retry: bool) -> Result<Record, String> {
                 ("blocked", reason) => record.blocked = reason,
                 ("ci", note) => {
                     eprintln!("agentctl: {}: {}", record.ticket, note.unwrap_or_default());
+                    sleep(Duration::from_secs(config.poll_seconds));
                     record.phase = "ci".into();
                 }
                 (_, note) => {
@@ -1005,8 +1015,13 @@ fn read_ci(record: &Record, config: &Config, url: &str) -> Result<(Value, Vec<Va
         record,
         config,
         url,
-        &["run", "list", "--commit", head, "--json", fields],
+        &[
+            "run", "list", "--commit", head, "--limit", "100", "--json", fields,
+        ],
     )?;
+    if runs.as_array().is_some_and(|runs| runs.len() >= 100) {
+        return Err(format!("too many runs to judge at {head}: 100 or more"));
+    }
     let rollup = pr["statusCheckRollup"].as_array().into_iter().flatten();
     let mut checks: Vec<Value> = rollup
         .map(|c| {
@@ -1057,18 +1072,20 @@ fn ci(record: &mut Record, config: &Config) -> Result<(), String> {
     };
     let head = record.head.clone().unwrap_or_default();
     let (start, appear) = (Instant::now(), config.ci_seconds.min(120));
+    let mut log_errors = (String::new(), 0);
     loop {
         let read = read_ci(record, config, &url);
         let waited = start.elapsed().as_secs();
         match read {
             Err(error) if waited >= config.ci_seconds => return block(record, error),
             Err(error) => eprintln!("agentctl: {}: {error}; trying again", record.ticket),
-            Ok((pr, _)) if pr["headRefOid"] != head.as_str() => {
-                let moved = &pr["headRefOid"];
-                return block(
-                    record,
-                    format!("the PR head moved to {moved}; reviewed: {head}"),
-                );
+            Ok((pr, _))
+                if pr["state"] != "OPEN"
+                    || pr["baseRefName"] != record.base_branch.as_str()
+                    || pr["headRefOid"] != head.as_str() =>
+            {
+                record.phase = "merge".into();
+                return Ok(());
             }
             Ok((_, checks)) => {
                 record.ci = json!({"head": head, "passed": false, "checks": checks});
@@ -1087,25 +1104,34 @@ fn ci(record: &mut Record, config: &Config) -> Result<(), String> {
                             link.split("/actions/runs/").nth(1)?.split('/').next()
                         })
                         .collect();
-                    let log: String = runs
+                    let log: Result<String, String> = runs
                         .iter()
-                        .filter_map(|id| {
-                            gh(record, config, &url, &["run", "view", id, "--log-failed"]).ok()
-                        })
+                        .map(|id| gh(record, config, &url, &["run", "view", id, "--log-failed"]))
                         .collect();
                     let names = failed.join(", ");
-                    if log.trim().is_empty() {
-                        return block(
-                            record,
-                            format!("CI failed without a log (did the job start?): {names}"),
-                        );
+                    // Tried again in this loop, 3 times for the same failure.
+                    let tries = log_errors.1 * u32::from(log_errors.0 == names) + 1;
+                    match log {
+                        Err(error) if tries >= 3 => return block(record, error),
+                        Err(error) => {
+                            eprintln!("agentctl: {}: {error}; trying again", record.ticket);
+                            log_errors = (names, tries);
+                        }
+                        Ok(log) if log.trim().is_empty() => {
+                            return block(
+                                record,
+                                format!("CI failed without a log (did the job start?): {names}"),
+                            );
+                        }
+                        Ok(log) => {
+                            let log = tail(&log, 3000);
+                            fail(
+                                record,
+                                format!("CI failed at {head}: {names}. Log tail:\n{log}"),
+                            );
+                            return Ok(());
+                        }
                     }
-                    let log = tail(&log, 3000);
-                    fail(
-                        record,
-                        format!("CI failed at {head}: {names}. Log tail:\n{log}"),
-                    );
-                    return Ok(());
                 } else if waited >= config.ci_seconds {
                     let limit = config.ci_seconds;
                     let names = pending.join(", ");
@@ -1128,7 +1154,15 @@ fn pr_state(record: &Record, config: &Config) -> Result<(&'static str, Option<St
     let (at, base) = (&pr["headRefOid"], &pr["baseRefName"]);
     let blocked = |reason: String| ("blocked", Some(reason));
     Ok(match (pr["state"].as_str(), at == head) {
-        (Some("OPEN"), false) => blocked(format!("the PR head moved to {at}; reviewed: {head}")),
+        (Some("OPEN"), false) => blocked(format!(
+            "the PR head moved to {at}; reviewed: {head}; bring that commit into the worktree, \
+             then run `agentctl retry {}`",
+            record.ticket
+        )),
+        (Some("OPEN"), _) if base != record.base_branch.as_str() => blocked(format!(
+            "the PR base is {base}, not the recorded base {}",
+            record.base_branch
+        )),
         (Some("OPEN"), _) if !green(&checks, off) => {
             let names = [named(&checks, "pending"), named(&checks, "fail")].concat();
             let note = format!("the checks are no longer green: {}", names.join(", "));
@@ -1163,7 +1197,9 @@ fn close(record: &mut Record) -> Result<(), String> {
     if ticket.state == "canceled" {
         eprintln!("agentctl: {id}: the ticket is canceled; its file is left as it is");
     } else if ticket.criteria != record.criteria {
-        eprintln!("agentctl: {id}: {CHANGED}; the ticket file is left as it is");
+        eprintln!(
+            "agentctl: {id}: {CHANGED}; the ticket file is left as it is; put the new items in a new ticket"
+        );
     } else if ticket.state != "completed" {
         set_state(&record.ticket_path, "completed")?;
     }
