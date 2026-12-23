@@ -119,7 +119,7 @@ pub fn supervise(
         }
     });
     let start = Instant::now();
-    let (mut open, mut stopped) = (true, None);
+    let (mut open, mut stopped, mut exited) = (true, None, None);
     let status = loop {
         let line = if open {
             match lines.recv_timeout(TICK) {
@@ -145,7 +145,11 @@ pub fn supervise(
             stopped = Some(format!("time limit of {max} s"));
             break child.wait();
         }
-        if !open && let Some(status) = child.try_wait().transpose() {
+        // One quiet tick after the supervisor ended, its output is all here, even when an orphan
+        // in another session keeps stdout open and no EOF comes.
+        let drained = !open || (exited.is_some() && line.is_none());
+        exited = exited.or_else(|| child.try_wait().transpose());
+        if drained && let Some(status) = exited {
             break status;
         }
     };

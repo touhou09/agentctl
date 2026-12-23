@@ -781,6 +781,35 @@ fn descendants_in_another_process_group_are_stopped() {
 }
 
 #[test]
+fn an_ai_run_ends_when_its_cli_ends_even_if_an_orphan_keeps_its_stdout() {
+    let lab = Lab::new("orphan", "");
+    let orphan = "perl -MPOSIX -e 'POSIX::setsid(); open my $f, \">\", \"$ENV{FAKE}/sleep.pid\"; print $f $$; close $f; sleep 60' &\n\
+        while [ ! -e \"$FAKE/sleep.pid\" ]; do sleep 0.1; done\n";
+    lab.hook("impl-1", orphan);
+    let start = Instant::now();
+    let (code, record) = lab.run();
+    let orphan = lab.pid("sleep");
+    let _ = Command::new("kill").arg(&orphan).status();
+    assert!(start.elapsed() < Duration::from_secs(30), "{record:#}");
+    assert_eq!(code, 0, "{record:#}");
+    assert_eq!(record["ai_runs"][0]["tokens"]["total"], 460, "{record:#}");
+}
+
+#[test]
+fn a_check_over_its_time_limit_blocks_and_stops_its_descendants() {
+    let lab = Lab::new("check-time", "");
+    lab.hook("slow", &stubborn("setpgrp(0, 0);"));
+    let checks = r#"{"checks": ["sh \"$FAKE/slow.sh\""], "check_seconds": 1}"#;
+    fs::write(lab.repo.join(".agentctl.json"), checks).unwrap();
+    lab.git(&lab.repo, &["commit", "-qam", "checks"]);
+    let (code, record) = lab.run();
+    assert_eq!(code, 1);
+    assert!(blocked(&record).contains("time limit of 1 s"), "{record:#}");
+    let escaped = lab.pid("sleep");
+    wait_until(|| !alive(&escaped));
+}
+
+#[test]
 fn a_killed_engine_keeps_the_lock_until_its_ai_is_stopped() {
     let lab = Lab::new("lock", "");
     lab.hook("impl-1", &stubborn(""));

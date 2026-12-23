@@ -27,7 +27,7 @@ practice repository.
 | One run per ticket | `the_same_ticket_cannot_run_twice_at_once` |
 | Usable worktree | `the_worktree_must_be_ours_before_the_ai_runs`, `a_dirty_worktree_is_not_ready_and_blocks_the_checks`, `checks_that_leave_files_block_and_name_them` |
 | A failed AI run, unknown tokens | `a_failed_ai_run_blocks_without_using_a_fix`, `unknown_tokens_are_null` |
-| Descendants in other process groups, the lock after a kill | `descendants_in_another_process_group_are_stopped`, `a_killed_engine_keeps_the_lock_until_its_ai_is_stopped` |
+| Descendants in other process groups, the lock after a kill, a check over its time limit, an orphan that keeps stdout | `descendants_in_another_process_group_are_stopped`, `a_killed_engine_keeps_the_lock_until_its_ai_is_stopped`, `a_check_over_its_time_limit_blocks_and_stops_its_descendants`, `an_ai_run_ends_when_its_cli_ends_even_if_an_orphan_keeps_its_stdout` |
 | Answer formats | `evidence_is_the_first_object_with_a1`, `pass_with_findings_is_invalid`, `pass_with_any_list_item_is_invalid_and_changes_count_each_item` |
 | Safe writes | `writing_the_ticket_and_the_record_keeps_their_neighbours`, `writing_the_ticket_keeps_its_permissions` |
 | Resume checks and `retry` | `a_resumed_run_checks_the_ticket_again`, `retry_resets_the_fixes_and_reads_the_items_again`, `retry_in_phase_merge_checks_and_reviews_a_new_head_of_the_worktree` |

@@ -183,7 +183,8 @@ error before any write and any AI run.
   stops the group on Ctrl+C, on `TERM`, and when the engine dies. A stop first collects the
   live descendants by parent PID (`ps`), so it also stops those in other process groups.
   Limit: after a normal end, an orphan that made its own session has no parent link left, and
-  the engine cannot find it.
+  the engine cannot find it. The engine does not wait for such an orphan: a command ends when
+  its supervisor ends, even if the orphan keeps its stdout open.
 - `gh` runs under the same supervisor with a time limit of 120 s. Its error text goes into the
   reason. A `gh` error is an error, never an empty answer.
 - A killed engine leaves the record at the last finished step. `run` starts that step again.
