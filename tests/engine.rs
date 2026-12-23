@@ -781,9 +781,9 @@ fn descendants_in_another_process_group_are_stopped() {
 }
 
 #[test]
-fn an_ai_run_ends_when_its_cli_ends_even_if_an_orphan_keeps_its_stdout() {
+fn an_ai_run_ends_when_its_cli_ends_even_if_an_orphan_keeps_writing_to_its_stdout() {
     let lab = Lab::new("orphan", "");
-    let orphan = "perl -MPOSIX -e 'POSIX::setsid(); open my $f, \">\", \"$ENV{FAKE}/sleep.pid\"; print $f $$; close $f; sleep 60' &\n\
+    let orphan = "perl -MPOSIX -e 'POSIX::setsid(); open my $f, \">\", \"$ENV{FAKE}/sleep.pid\"; print $f $$; close $f; $| = 1; for (1..1200) { print qq(x\\n); select undef, undef, undef, 0.05 }' &\n\
         while [ ! -e \"$FAKE/sleep.pid\" ]; do sleep 0.1; done\n";
     lab.hook("impl-1", orphan);
     let start = Instant::now();

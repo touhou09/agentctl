@@ -120,6 +120,14 @@ pub fn supervise(
     });
     let start = Instant::now();
     let (mut open, mut stopped, mut exited) = (true, None, None);
+    let mut take = |line: Option<&str>| {
+        if let (Some(line), Ok(log)) = (line, &mut log) {
+            let _ = writeln!(log, "{line}");
+        }
+        watch(line);
+    };
+    // ponytail: an orphan that keeps stdout open also keeps the reader thread; it ends with the
+    // orphan.
     let status = loop {
         let line = if open {
             match lines.recv_timeout(TICK) {
@@ -134,22 +142,24 @@ pub fn supervise(
             thread::sleep(TICK);
             None
         };
-        if let (Some(line), Ok(log)) = (&line, &mut log) {
-            let _ = writeln!(log, "{line}");
+        take(line.as_deref());
+        // One tick after the supervisor ended, what it wrote is here, even when an orphan in
+        // another session keeps stdout open and no EOF comes.
+        if let Some(status) = exited {
+            lines.try_iter().for_each(|line| take(Some(&line)));
+            break status;
         }
-        watch(line.as_deref());
-        if let Some(max) = max_seconds.filter(|max| start.elapsed() > Duration::from_secs(*max)) {
+        exited = child.try_wait().transpose();
+        if exited.is_none()
+            && let Some(max) = max_seconds.filter(|max| start.elapsed() > Duration::from_secs(*max))
+        {
             let _ = Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
             stopped = Some(format!("time limit of {max} s"));
             break child.wait();
         }
-        // One quiet tick after the supervisor ended, its output is all here, even when an orphan
-        // in another session keeps stdout open and no EOF comes.
-        let drained = !open || (exited.is_some() && line.is_none());
-        exited = exited.or_else(|| child.try_wait().transpose());
-        if drained && let Some(status) = exited {
+        if !open && let Some(status) = exited {
             break status;
         }
     };
