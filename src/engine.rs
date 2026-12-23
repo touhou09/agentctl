@@ -259,23 +259,35 @@ fn read_ticket(path: &Path) -> Result<(String, Ticket), String> {
             .rev()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'));
         let value = line.unwrap_or_default().trim();
-        serde_json::from_str::<String>(value).unwrap_or_else(|_| value.to_owned())
+        let single = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\''));
+        serde_json::from_str::<String>(value)
+            .ok()
+            .or_else(|| single.map(|v| v.replace("''", "'")))
+            .unwrap_or_else(|| value.to_owned())
     };
-    // ponytail: no nested lists or fenced-code rules; the old adapter in git history has them.
-    let (mut inside, mut fenced, mut criteria) = (false, false, Vec::new());
+    // ponytail: an indented line, a nested item too, joins the item above with one space; no
+    // fenced-code rules inside items; the old adapter in git history has them.
+    let (mut inside, mut fenced, mut open, mut criteria) = (false, false, false, Vec::new());
     for line in body.lines() {
         if line.starts_with("```") || line.starts_with("~~~") {
-            fenced = !fenced;
+            (fenced, open) = (!fenced, false);
         } else if fenced {
         } else if let Some(heading) = line.strip_prefix("## ") {
-            inside = ACCEPTANCE.iter().any(|name| heading.contains(name));
+            (inside, open) = (ACCEPTANCE.iter().any(|name| heading.contains(name)), false);
         } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             let item = ["[ ] ", "[x] ", "[X] "]
                 .iter()
                 .fold(item, |i, b| i.strip_prefix(b).unwrap_or(i));
-            if inside && !item.trim().is_empty() {
+            open = inside && !item.trim().is_empty();
+            if open {
                 criteria.push(item.trim().to_owned());
             }
+        } else if line.starts_with([' ', '\t']) && !line.trim().is_empty() {
+            if let Some(last) = criteria.last_mut().filter(|_| open) {
+                *last = format!("{last} {}", line.trim());
+            }
+        } else if !line.trim().is_empty() {
+            open = false;
         }
     }
     let ticket = Ticket {

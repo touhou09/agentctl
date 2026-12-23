@@ -396,12 +396,21 @@ fn read_session(
 }
 
 /// `codex` next to the record: links to the user's login and its lock and nothing else, so a
-/// token refresh writes the one login file, under the one lock.
+/// token refresh writes the one login file, under the one lock (codex puts `auth.json.lock` next
+/// to the file the link names). A plain `auth.json` there stops the run and stays.
 fn engine_codex_home(log: &Path) -> Result<PathBuf, String> {
     let home = log.with_file_name("codex");
     fs::create_dir_all(&home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
     for name in ["auth.json", "auth.lock"] {
         let (target, link) = (codex_home().join(name), home.join(name));
+        let plain = fs::symlink_metadata(&link).is_ok_and(|m| !m.file_type().is_symlink());
+        if name == "auth.json" && plain {
+            return Err(format!(
+                "{} is not a link and may hold the only current login: keep the newer of it and {}, delete it, then run again",
+                link.display(),
+                target.display()
+            ));
+        }
         if !fs::read_link(&link).is_ok_and(|found| found == target) {
             let _ = fs::remove_file(&link);
             std::os::unix::fs::symlink(&target, &link)

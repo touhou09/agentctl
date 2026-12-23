@@ -480,6 +480,25 @@ cat "$CODEX_HOME/auth.json" > "$FAKE/login"
     assert_eq!(record["ai_runs"][1]["tokens"]["total"], 57);
 }
 
+/// A plain `auth.json` in the engine's `CODEX_HOME` may be the only new login: it stays, and
+/// the review stops with its path.
+#[test]
+fn a_plain_login_file_in_the_engine_codex_home_is_kept() {
+    let lab = Lab::new("codex-home-plain", "");
+    let home = lab.repo.join(".git/agentctl/codex");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("auth.json"), "new login\n").unwrap();
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(lab.count("review"), 0);
+    let path = home.join("auth.json").display().to_string();
+    assert!(stderr(&output).contains(&path), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(home.join("auth.json")).unwrap(),
+        "new login\n"
+    );
+}
+
 #[test]
 fn review_changes_go_back_to_the_implementer() {
     let lab = Lab::new("changes", "");
@@ -1654,19 +1673,38 @@ fn an_unknown_auto_merge_or_one_without_ci_is_refused_before_any_write() {
 }
 
 /// With `auto_merge`, a ticket that a person canceled or whose items they changed while CI ran
-/// is not merged: `blocked`, until they set it back and `run` again.
+/// is not merged: `blocked`, until they set it back and `run` again. A quoted state and a
+/// changed line under an item count too.
 #[test]
 fn auto_merge_does_not_merge_a_canceled_or_changed_ticket() {
-    for (name, change, back) in [
+    for (name, word, before, change, back) in [
         (
             "auto-merge-canceled",
+            "canceled",
+            "",
             r"s/^state: .*/state: canceled/",
             r#"s/^state: .*/state: "started"/"#,
         ),
         (
+            "auto-merge-quoted",
+            "canceled",
+            "",
+            r"s/^state: .*/state: \x27canceled\x27/",
+            r#"s/^state: .*/state: "started"/"#,
+        ),
+        (
             "auto-merge-changed",
+            "changed",
+            "",
             r"s/greet exits 0$/greet exits 0 at once/",
             r"s/ at once$//",
+        ),
+        (
+            "auto-merge-continued",
+            "changed",
+            r"s/greet exits 0$/greet exits 0\n  and quietly\n  - in one second/",
+            r"s/in one second$/in two seconds/",
+            r"s/in two seconds$/in one second/",
         ),
     ] {
         let lab = Lab::new(name, "");
@@ -1676,6 +1714,7 @@ fn auto_merge_does_not_merge_a_canceled_or_changed_ticket() {
             perl.args(["-pi", "-e", rule]).arg(lab.ticket());
             assert!(perl.status().unwrap().success());
         };
+        edit(before);
         let ticket = lab.ticket().display().to_string();
         lab.gh(
             "pr-view-1.sh",
@@ -1685,7 +1724,7 @@ fn auto_merge_does_not_merge_a_canceled_or_changed_ticket() {
             let (code, record) = lab.run();
             assert_eq!((code, record["phase"].as_str()), (1, Some("merge")));
             let reason = blocked(&record);
-            assert!(reason.contains(&name[11..]), "{record:#}");
+            assert!(reason.contains(word), "{record:#}");
             assert!(reason.contains("agentctl run DEMO-1"), "{record:#}");
             assert_eq!(lab.count("pr-merge"), 0);
         }
@@ -1696,6 +1735,10 @@ fn auto_merge_does_not_merge_a_canceled_or_changed_ticket() {
             (0, Some("done")),
             "{record:#}"
         );
+        if name == "auto-merge-continued" {
+            let item = "greet exits 0 and quietly - in one second";
+            assert_eq!(record["criteria"][1], item, "{record:#}");
+        }
         assert_eq!(lab.count("pr-merge"), 1);
         assert!(
             fs::read_to_string(lab.ticket())
