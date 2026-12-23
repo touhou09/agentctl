@@ -67,8 +67,6 @@ pub static LOCK: OnceLock<File> = OnceLock::new();
 pub struct Agent {
     pub command: String,
     pub model: String,
-    pub max_tokens: u64,
-    pub max_seconds: u64,
 }
 
 /// What one supervised process did.
@@ -79,14 +77,14 @@ pub struct Outcome {
 }
 
 /// Runs `argv` in `dir`, with `env` added. Each stdout line, and `None` on each quiet tick, goes
-/// to `watch`; a reason from it stops the process group, like passing `max_seconds`.
+/// to `watch`. After `max_seconds`, if given, it stops the process group.
 pub fn supervise(
     argv: &[String],
     dir: &Path,
     env: &[(&str, &Path)],
-    max_seconds: u64,
+    max_seconds: Option<u64>,
     log: &Path,
-    mut watch: impl FnMut(Option<&str>) -> Option<String>,
+    mut watch: impl FnMut(Option<&str>),
 ) -> Result<Outcome, String> {
     let mut log = File::options().create(true).append(true).open(log);
     let stderr = log
@@ -121,10 +119,20 @@ pub fn supervise(
         }
     });
     let start = Instant::now();
+    let limit = max_seconds.map(Duration::from_secs);
     let (mut open, mut stopped) = (true, None);
+    let mut take = |line: Option<&str>| {
+        if let (Some(line), Ok(log)) = (line, &mut log) {
+            let _ = writeln!(log, "{line}");
+        }
+        watch(line);
+    };
     let status = loop {
+        let wait = limit.map_or(TICK, |limit| {
+            TICK.min(limit.saturating_sub(start.elapsed()))
+        });
         let line = if open {
-            match lines.recv_timeout(TICK) {
+            match lines.recv_timeout(wait) {
                 Ok(line) => Some(line),
                 Err(RecvTimeoutError::Disconnected) => {
                     open = false;
@@ -133,30 +141,36 @@ pub fn supervise(
                 Err(RecvTimeoutError::Timeout) => None,
             }
         } else {
-            thread::sleep(TICK);
+            thread::sleep(wait);
             None
         };
-        if let (Some(line), Ok(log)) = (&line, &mut log) {
-            let _ = writeln!(log, "{line}");
+        take(line.as_deref());
+        if let Some(status) = child.try_wait().transpose() {
+            break status;
         }
-        stopped = stopped.or_else(|| watch(line.as_deref()));
-        if start.elapsed() > Duration::from_secs(max_seconds) {
-            stopped = stopped.or(Some(format!("time limit of {max_seconds} s")));
-        }
-        if stopped.is_some() {
+        if let Some(limit) = limit.filter(|limit| start.elapsed() >= *limit) {
             let _ = Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
+            stopped = Some(format!("time limit of {} s", limit.as_secs()));
             break child.wait();
         }
-        if !open && let Some(status) = child.try_wait().transpose() {
-            break status;
-        }
     };
+    let seconds = (start.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    // What the command wrote is in the pipe when it ends: read it up to EOF or a quiet tick. An
+    // orphan in another session can keep stdout open and keep writing, so stop after 1 s.
+    // ponytail: such an orphan also keeps the reader thread, until it ends.
+    let end = Instant::now() + Duration::from_secs(1);
+    while open
+        && let Some(left) = end.checked_duration_since(Instant::now())
+        && let Ok(line) = lines.recv_timeout(TICK.min(left))
+    {
+        take(Some(&line));
+    }
     Ok(Outcome {
         exit: status.map_err(|e| e.to_string())?.code(),
         stopped,
-        seconds: (start.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        seconds,
     })
 }
 
@@ -179,11 +193,8 @@ impl Run {
                "exit": self.outcome.exit, "stopped": self.outcome.stopped})
     }
 
-    /// Why the answer does not count: the engine stopped the run, or the run did not end well.
+    /// Why the answer does not count: the run did not end well.
     pub fn failure(&self) -> Option<String> {
-        if let Some(reason) = &self.outcome.stopped {
-            return Some(format!("{} stopped: {reason}", self.role));
-        }
         let start: String = self.text.chars().take(300).collect();
         (self.outcome.exit != Some(0) || !self.done).then(|| {
             let exit = self.outcome.exit;
@@ -204,7 +215,6 @@ pub fn implement(
     agent: &Agent,
     dir: &Path,
     prompt: &str,
-    limit: u64,
     tools: &[String],
     log: &Path,
 ) -> Result<Run, String> {
@@ -245,8 +255,10 @@ pub fn implement(
             .map(|u| keys.iter().map(|k| number(u, k)).sum::<u64>())
             .sum()
     };
-    let outcome = supervise(&argv, dir, &[], agent.max_seconds, log, |line| {
-        let event: Value = serde_json::from_str(line?).ok()?;
+    let outcome = supervise(&argv, dir, &[], None, log, |line| {
+        let Some(event) = line.and_then(|line| serde_json::from_str::<Value>(line).ok()) else {
+            return;
+        };
         let message = &event["message"];
         match event["type"].as_str() {
             Some("assistant") => {
@@ -285,8 +297,6 @@ pub fn implement(
             }
             _ => (),
         }
-        let total = total(&usage);
-        (total > limit).then(|| format!("token limit of {limit} (used {total})"))
     })?;
     let sum = |key: &str| usage.values().map(|u| number(u, key)).sum::<u64>();
     let tokens = json!({"input": sum(keys[0]), "cache_write": sum(keys[1]),
@@ -305,13 +315,7 @@ pub fn implement(
 /// can write into the worktree outside the sandbox. Its `CODEX_HOME` is the engine's own, so it
 /// does not read the user's `AGENTS.md` either. Its stdout has no running token count, so the
 /// engine reads the session file that codex keeps under `$CODEX_HOME/sessions`.
-pub fn review(
-    agent: &Agent,
-    dir: &Path,
-    prompt: &str,
-    limit: u64,
-    log: &Path,
-) -> Result<Run, String> {
+pub fn review(agent: &Agent, dir: &Path, prompt: &str, log: &Path) -> Result<Run, String> {
     let argv = [
         agent.command.as_str(),
         "exec",
@@ -328,10 +332,9 @@ pub fn review(
     .map(String::from);
     let (mut thread, mut session, mut text) = (String::new(), None, String::new());
     let mut done = false;
-    let (mut used, mut models, mut last_read) = (Value::Null, BTreeSet::new(), None::<Instant>);
     let home = engine_codex_home(log)?;
     let env = [("CODEX_HOME", home.as_path())];
-    let outcome = supervise(&argv, dir, &env, agent.max_seconds, log, |line| {
+    let outcome = supervise(&argv, dir, &env, None, log, |line| {
         if let Some(event) = line.and_then(|line| serde_json::from_str::<Value>(line).ok()) {
             if let Some(id) = event["thread_id"].as_str() {
                 thread = id.to_owned();
@@ -343,15 +346,9 @@ pub fn review(
                 text = found.to_owned();
             }
             done |= event["type"] == "turn.completed";
-        } else if last_read.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
-            last_read = Some(Instant::now());
-            (used, models) = read_session(&home, &thread, &mut session);
-            let total = number(&used, "total_tokens");
-            return (total > limit).then(|| format!("token limit of {limit} (used {total})"));
         }
-        None
     })?;
-    (used, models) = read_session(&home, &thread, &mut session);
+    let (used, models) = read_session(&home, &thread, &mut session);
     let tokens = (!used.is_null()).then(|| {
         json!({"input": number(&used, "input_tokens"),
         "cache_read": number(&used, "cached_input_tokens"),

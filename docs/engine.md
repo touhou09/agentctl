@@ -147,18 +147,18 @@ so a killed engine keeps the lock until its AI is stopped; the AI gets `/dev/nul
 | `check`, `review` | `{head, passed, ...}`; valid only while `head` is `HEAD` |
 | `remote`, `base_branch` | the upstream of the base branch at start |
 | `pr`, `ci` | `{number, url}`; `{head, passed, checks}` of the last poll, each check `{name, verdict, link}` |
-| `ai_runs` | one entry per AI run: `role`, `models`, `tokens` (null if unknown), `seconds`, `done`, `exit`, `stopped` |
+| `ai_runs` | one entry per AI run: `role`, `models`, `tokens` (null if unknown), `seconds`, `done`, `exit`, `stopped` (null; an older engine wrote its token or time limit here) |
 
 ## Configuration
 
 Engine file: `$AGENTCTL_ENGINE_CONFIG`, else `~/.config/agentctl/engine.json`. A missing file
-or field takes the default.
+or field takes the default. Other fields have no effect. This includes `max_ticket_tokens`,
+and `max_tokens` and `max_seconds` of `implementer` and `reviewer`, which older versions read.
 
 ```json
-{"tickets": "~/tickets", "max_ticket_tokens": 6000000, "gh": "gh", "ci_seconds": 3600,
- "poll_seconds": 15,
- "implementer": {"command": "claude", "model": "claude-opus-5-5", "max_tokens": 3000000, "max_seconds": 1800},
- "reviewer": {"command": "codex", "model": "gpt-6.3-astra", "max_tokens": 1000000, "max_seconds": 900}}
+{"tickets": "~/tickets", "gh": "gh", "ci_seconds": 3600, "poll_seconds": 15,
+ "implementer": {"command": "claude", "model": "claude-opus-5-5"},
+ "reviewer": {"command": "codex", "model": "gpt-6.3-astra"}}
 ```
 
 Repository file `.agentctl.json`, read at the base commit: `{"checks": ["cargo test"],
@@ -173,17 +173,19 @@ error before any write and any AI run.
   (claude: `result` with `is_error` false; codex: `turn.completed`). Otherwise, for example
   on an auth error or a usage limit, the run is `blocked` with the start of the error, no fix
   is used, and `run` tries the same phase again.
-- Tokens count cache reads and writes. Over a run's limit, or the ticket's remaining budget,
-  or over the time limit, the engine stops the AI's process group and sets `blocked`. With no
-  budget left, it sets `blocked` before it starts an AI. Without a codex session file the
-  tokens are unknown (null) and do not count toward the budget.
+- An AI run has no token limit and no time limit. The record keeps the tokens and the seconds
+  of each run, but they never stop a run. Tokens count cache reads and writes. Without a codex
+  session file the tokens are unknown (null). A run that an older engine blocked at a token or
+  time limit goes on with `run` or `retry`.
 - Each child runs under a small `perl` supervisor in its own process group. A `CHLD` handler
   wakes the supervisor when the child ends, so a short call such as `gh` does not wait for the
   next poll (0.2 s). The supervisor
   stops the group on Ctrl+C, on `TERM`, and when the engine dies. A stop first collects the
   live descendants by parent PID (`ps`), so it also stops those in other process groups.
   Limit: after a normal end, an orphan that made its own session has no parent link left, and
-  the engine cannot find it.
+  the engine cannot find it. The engine does not wait for such an orphan: when the supervisor
+  ends, the engine reads the output up to its end or a quiet tick, for at most 1 s more, even
+  if the orphan keeps writing to its stdout. A time limit applies only while the command runs.
 - `gh` runs under the same supervisor with a time limit of 120 s. Its error text goes into the
   reason. A `gh` error is an error, never an empty answer.
 - A killed engine leaves the record at the last finished step. `run` starts that step again.

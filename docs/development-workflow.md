@@ -22,11 +22,12 @@ practice repository.
 | Fix loop and its limit | `a_failed_check_goes_back_to_the_implementer`, `review_changes_go_back_to_the_implementer`, `three_fixes_then_blocked` |
 | Results valid only for their commit | `a_new_commit_after_ready_is_checked_and_reviewed_again`, `a_change_during_review_voids_the_review` |
 | Checks from the base commit | `checks_come_from_the_base_commit` |
-| Resume, limits, no orphan processes | `an_interrupted_run_leaves_no_children_and_resumes`, `token_and_time_limits_stop_the_whole_process_group` |
+| Resume, no orphan processes | `an_interrupted_run_leaves_no_children_and_resumes` |
+| No token or time limit on an AI run: tokens and seconds are recorded, old limit keys have no effect, a run blocked at an old limit goes on | `old_limit_keys_stop_no_ai_run_and_a_run_blocked_at_a_limit_goes_on` |
 | One run per ticket | `the_same_ticket_cannot_run_twice_at_once` |
 | Usable worktree | `the_worktree_must_be_ours_before_the_ai_runs`, `a_dirty_worktree_is_not_ready_and_blocks_the_checks`, `checks_that_leave_files_block_and_name_them` |
-| A failed AI run, the budget, unknown tokens | `a_failed_ai_run_blocks_without_using_a_fix`, `an_empty_budget_blocks_before_the_ai_and_unknown_tokens_are_null` |
-| Descendants in other process groups, the lock after a kill | `descendants_in_another_process_group_are_stopped`, `a_killed_engine_keeps_the_lock_until_its_ai_is_stopped` |
+| A failed AI run, unknown tokens | `a_failed_ai_run_blocks_without_using_a_fix`, `unknown_tokens_are_null` |
+| Descendants in other process groups, the lock after a kill, a check over its time limit, an orphan that keeps writing to stdout | `descendants_in_another_process_group_are_stopped`, `a_killed_engine_keeps_the_lock_until_its_ai_is_stopped`, `a_check_over_its_time_limit_blocks_and_stops_its_descendants`, `an_ai_run_ends_when_its_cli_ends_even_if_an_orphan_keeps_writing_to_its_stdout` |
 | Answer formats | `evidence_is_the_first_object_with_a1`, `pass_with_findings_is_invalid`, `pass_with_any_list_item_is_invalid_and_changes_count_each_item` |
 | Safe writes | `writing_the_ticket_and_the_record_keeps_their_neighbours`, `writing_the_ticket_keeps_its_permissions` |
 | Resume checks and `retry` | `a_resumed_run_checks_the_ticket_again`, `retry_resets_the_fixes_and_reads_the_items_again`, `retry_in_phase_merge_checks_and_reviews_a_new_head_of_the_worktree` |

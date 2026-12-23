@@ -81,7 +81,6 @@ struct Config {
     gh: String,
     ci_seconds: u64,
     poll_seconds: u64,
-    max_ticket_tokens: u64,
     implementer: Agent,
     reviewer: Agent,
 }
@@ -223,12 +222,9 @@ fn config() -> Result<Config, String> {
     let home = std::env::var("HOME").unwrap_or_default();
     let path = std::env::var("AGENTCTL_ENGINE_CONFIG")
         .unwrap_or_else(|_| format!("{home}/.config/agentctl/engine.json"));
-    let mut config = json!({"tickets": "~/tickets", "max_ticket_tokens": 6_000_000,
-        "gh": "gh", "ci_seconds": 3600, "poll_seconds": 15,
-        "implementer": {"command": "claude", "model": "claude-opus-5-5",
-                        "max_tokens": 3_000_000, "max_seconds": 1800},
-        "reviewer": {"command": "codex", "model": "gpt-6.3-astra",
-                     "max_tokens": 1_000_000, "max_seconds": 900}});
+    let mut config = json!({"tickets": "~/tickets", "gh": "gh", "ci_seconds": 3600,
+        "poll_seconds": 15, "implementer": {"command": "claude", "model": "claude-opus-5-5"},
+        "reviewer": {"command": "codex", "model": "gpt-6.3-astra"}});
     if let Ok(text) = fs::read_to_string(&path) {
         let user: Map<String, Value> =
             serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
@@ -594,23 +590,6 @@ fn criteria(record: &Record, evidence: bool) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// The token limit of the next AI run: its own, or what is left of the ticket's budget. Unknown
-/// counts are not in the sum.
-fn token_limit(record: &Record, config: &Config, agent: &Agent) -> Result<u64, String> {
-    let used: u64 = record
-        .ai_runs
-        .iter()
-        .filter_map(|r| r["tokens"]["total"].as_u64())
-        .sum();
-    let max = config.max_ticket_tokens;
-    match agent.max_tokens.min(max.saturating_sub(used)) {
-        0 => Err(format!(
-            "the ticket's token budget is used up ({used} of {max})"
-        )),
-        limit => Ok(limit),
-    }
-}
-
 /// Why the worktree is not this ticket's: another repository, or another branch.
 fn foreign(record: &Record) -> Option<String> {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
@@ -658,10 +637,6 @@ fn implement(record: &mut Record, config: &Config, log: &Path) -> Result<(), Str
     if let Some(reason) = foreign(record) {
         return block(record, reason);
     }
-    let limit = match token_limit(record, config, &config.implementer) {
-        Ok(limit) => limit,
-        Err(error) => return block(record, error),
-    };
     let commands = match checks(record) {
         Ok((commands, _)) => commands,
         Err(error) => return block(record, error),
@@ -683,14 +658,7 @@ fn implement(record: &mut Record, config: &Config, log: &Path) -> Result<(), Str
         .map(|c| format!("Bash({c}:*)"))
         .collect();
     tools.extend(["Read", "Edit", "Write", "Grep", "Glob"].map(String::from));
-    let run = ai::implement(
-        &config.implementer,
-        &record.worktree,
-        &prompt,
-        limit,
-        &tools,
-        log,
-    )?;
+    let run = ai::implement(&config.implementer, &record.worktree, &prompt, &tools, log)?;
     record.ai_runs.push(run.record(&config.implementer));
     if let Some(reason) = run.failure() {
         return block(record, reason);
@@ -793,11 +761,7 @@ fn review(record: &mut Record, config: &Config, file: &Path, log: &Path) -> Resu
         .replace("{checks}", &checks(record)?.0.join("; "))
         .replace("{criteria}", &criteria(record, true))
         .replace("{ticket}", &read_ticket(&record.ticket_path)?.0);
-    let limit = match token_limit(record, config, &config.reviewer) {
-        Ok(limit) => limit,
-        Err(error) => return block(record, error),
-    };
-    let run = ai::review(&config.reviewer, &record.worktree, &prompt, limit, log)?;
+    let run = ai::review(&config.reviewer, &record.worktree, &prompt, log)?;
     record.ai_runs.push(run.record(&config.reviewer));
     if let Some(reason) = run.failure() {
         return block(record, reason);
@@ -886,9 +850,8 @@ fn supervised(
 ) -> Result<(String, Option<String>, ai::Outcome), String> {
     let mut output = String::new();
     let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-    let outcome = ai::supervise(&argv, dir, &[], seconds, log, |line| {
+    let outcome = ai::supervise(&argv, dir, &[], Some(seconds), log, |line| {
         output.extend(line.map(|line| format!("{line}\n")));
-        None
     })?;
     let failed = outcome.exit != Some(0) || outcome.stopped.is_some();
     let why = failed.then(|| {

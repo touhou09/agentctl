@@ -619,25 +619,35 @@ fn an_interrupted_run_leaves_no_children_and_resumes() {
 }
 
 #[test]
-fn token_and_time_limits_stop_the_whole_process_group() {
-    let lab = Lab::new("tokens", r#""max_tokens": 1000,"#);
-    let big = r#"{"type":"assistant","message":{"id":"big","usage":{"input_tokens":5000}}}"#;
-    lab.hook("impl-1", &format!("printf '%s\\n' '{big}'\n{SLEEP}"));
-    let start = Instant::now();
-    let (code, record) = lab.run();
-    assert!(start.elapsed() < Duration::from_secs(10));
-    assert_eq!(code, 1);
-    assert!(record["blocked"].as_str().unwrap().contains("token limit"));
-    assert_eq!(record["ai_runs"][0]["tokens"]["total"], 5000);
-    assert!(!alive(&lab.pid("sleep")));
+fn old_limit_keys_stop_no_ai_run_and_a_run_blocked_at_a_limit_goes_on() {
+    let lab = Lab::new("no-limits", r#""max_tokens": 1000, "max_seconds": 1,"#);
+    lab.config(r#""max_ticket_tokens": 100,"#);
+    let path = lab.root.join("engine.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let old = r#""reviewer": {"max_tokens": 10, "max_seconds": 1,"#;
+    fs::write(&path, text.replacen(r#""reviewer": {"#, old, 1)).unwrap();
+    let error = r#"{"type":"result","is_error":true,"result":"API Error: 500"}"#;
+    lab.hook("impl-1", &format!("printf '%s\\n' '{error}'; exit 1\n"));
+    assert_eq!(lab.run().0, 1);
 
-    let lab = Lab::new("time", r#""max_seconds": 1,"#);
-    lab.hook("impl-1", SLEEP);
-    let (code, record) = lab.run();
-    assert!(start.elapsed() < Duration::from_secs(20));
-    assert_eq!(code, 1);
-    assert!(record["blocked"].as_str().unwrap().contains("time limit"));
-    assert!(!alive(&lab.pid("sleep")));
+    // An older engine blocked the run at a token limit.
+    let file = lab.repo.join(".git/agentctl/DEMO-1.json");
+    let mut record: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    record["blocked"] = "implement stopped: token limit of 1000 (used 5000)".into();
+    fs::write(&file, record.to_string()).unwrap();
+
+    let big = r#"{"type":"assistant","message":{"id":"big","usage":{"input_tokens":5000}}}"#;
+    lab.hook("impl-2", &format!("printf '%s\\n' '{big}'; sleep 2\n"));
+    lab.hook("review-1", "sleep 3\n");
+    let output = lab.agentctl("retry").output().unwrap();
+    let record = parsed(&output);
+    assert_eq!(output.status.code(), Some(0), "{record:#}");
+    assert_ready(&lab, &record);
+    let runs = &record["ai_runs"];
+    assert_eq!(runs[1]["tokens"]["total"], 460, "{record:#}");
+    assert!(runs[1]["seconds"].as_f64().unwrap() >= 2.0, "{record:#}");
+    assert_eq!(runs[2]["tokens"]["total"], 57, "{record:#}");
+    assert!(runs[2]["seconds"].as_f64().unwrap() >= 3.0, "{record:#}");
 }
 
 #[test]
@@ -664,7 +674,7 @@ fn the_same_ticket_cannot_run_twice_at_once() {
 
 #[test]
 fn the_worktree_must_be_ours_before_the_ai_runs() {
-    let lab = Lab::new("ours", r#""max_tokens": 1000,"#);
+    let lab = Lab::new("ours", "");
     fs::create_dir_all(lab.worktree()).unwrap();
     let output = lab.agentctl("run").output().unwrap();
     assert_eq!(output.status.code(), Some(1));
@@ -673,10 +683,10 @@ fn the_worktree_must_be_ours_before_the_ai_runs() {
     assert!(!lab.repo.join(".git/agentctl/DEMO-1.json").exists());
     fs::remove_dir(lab.worktree()).unwrap();
 
-    // The implementer stops at its token limit; a person then moves the worktree to another branch.
-    let big = r#"{"type":"assistant","message":{"id":"big","usage":{"input_tokens":5000}}}"#;
-    lab.hook("impl-1", &format!("printf '%s\\n' '{big}'\n"));
-    assert!(blocked(&lab.run().1).contains("token limit"));
+    // The implementer fails; a person then moves the worktree to another branch.
+    let error = r#"{"type":"result","is_error":true,"result":"API Error: 500"}"#;
+    lab.hook("impl-1", &format!("printf '%s\\n' '{error}'; exit 1\n"));
+    assert!(blocked(&lab.run().1).contains("API Error: 500"));
     lab.git(&lab.worktree(), &["checkout", "-q", "-b", "other"]);
     let (code, record) = lab.run();
     assert_eq!(code, 1);
@@ -751,14 +761,7 @@ fn a_failed_ai_run_blocks_without_using_a_fix() {
 }
 
 #[test]
-fn an_empty_budget_blocks_before_the_ai_and_unknown_tokens_are_null() {
-    let lab = Lab::new("budget", "");
-    lab.config(r#""max_ticket_tokens": 460,"#);
-    let (code, record) = lab.run();
-    assert_eq!(code, 1);
-    assert!(blocked(&record).contains("budget"), "{record:#}");
-    assert_eq!(lab.count("review"), 0);
-
+fn unknown_tokens_are_null() {
     let lab = Lab::new("unknown-tokens", "");
     lab.hook("review-1", "rm \"$s/rollout-x-fake-$n.jsonl\"\n");
     let (code, record) = lab.run();
@@ -768,11 +771,40 @@ fn an_empty_budget_blocks_before_the_ai_and_unknown_tokens_are_null() {
 
 #[test]
 fn descendants_in_another_process_group_are_stopped() {
-    let lab = Lab::new("setpgrp", r#""max_seconds": 1,"#);
+    let lab = Lab::new("setpgrp", "");
     lab.hook("impl-1", &stubborn("setpgrp(0, 0);"));
+    let mut engine = lab.agentctl("run").spawn().unwrap();
+    let escaped = lab.pid("sleep");
+    engine.kill().unwrap();
+    engine.wait().unwrap();
+    wait_until(|| !alive(&escaped));
+}
+
+#[test]
+fn an_ai_run_ends_when_its_cli_ends_even_if_an_orphan_keeps_writing_to_its_stdout() {
+    let lab = Lab::new("orphan", "");
+    let orphan = "perl -MPOSIX -e 'POSIX::setsid(); open my $f, \">\", \"$ENV{FAKE}/sleep.pid\"; print $f $$; close $f; $| = 1; for (1..1200) { print qq(x\\n); select undef, undef, undef, 0.05 }' &\n\
+        while [ ! -e \"$FAKE/sleep.pid\" ]; do sleep 0.1; done\n";
+    lab.hook("impl-1", orphan);
+    let start = Instant::now();
+    let (code, record) = lab.run();
+    let orphan = lab.pid("sleep");
+    let _ = Command::new("kill").arg(&orphan).status();
+    assert!(start.elapsed() < Duration::from_secs(30), "{record:#}");
+    assert_eq!(code, 0, "{record:#}");
+    assert_eq!(record["ai_runs"][0]["tokens"]["total"], 460, "{record:#}");
+}
+
+#[test]
+fn a_check_over_its_time_limit_blocks_and_stops_its_descendants() {
+    let lab = Lab::new("check-time", "");
+    lab.hook("slow", &stubborn("setpgrp(0, 0);"));
+    let checks = r#"{"checks": ["sh \"$FAKE/slow.sh\""], "check_seconds": 1}"#;
+    fs::write(lab.repo.join(".agentctl.json"), checks).unwrap();
+    lab.git(&lab.repo, &["commit", "-qam", "checks"]);
     let (code, record) = lab.run();
     assert_eq!(code, 1);
-    assert!(blocked(&record).contains("time limit"));
+    assert!(blocked(&record).contains("time limit of 1 s"), "{record:#}");
     let escaped = lab.pid("sleep");
     wait_until(|| !alive(&escaped));
 }
