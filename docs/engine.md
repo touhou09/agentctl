@@ -48,10 +48,13 @@ never enables GitHub's auto-merge (`--auto`).
    answer, and sets phase `check`: if the failure was flaky, `run` checks that commit again.
 3. **check.** Read `.agentctl.json` from the **base commit**, not the worktree. Run each
    command with `sh -c` in the worktree. Only exit codes count. Each command has a time limit.
-4. **review.** Run `codex exec -s read-only`. The answer is `PASS` alone, or `CHANGES` and at
-   least one finding. A finding is a list item: `-`, `*`, or a number with `.` or `)`. Any other
-   answer, `PASS` with a list item included, is not a pass; a plain sentence after `PASS` is. If
-   `HEAD` or `git status` changes during the review, the review does not count.
+4. **review.** Run `codex exec -s read-only` with the engine's own `CODEX_HOME`
+   (`.git/agentctl/codex`), which links only to the user's login, so the reviewer follows the
+   repository's `AGENTS.md` and the engine's prompt, never the user's personal one. The answer
+   is `PASS` alone, or `CHANGES` and at least one finding. A finding is a list item: `-`, `*`,
+   or a number with `.` or `)`. Any other answer, `PASS` with a list item included, is not a
+   pass; a plain sentence after `PASS` is. If `HEAD` or `git status` changes during the review,
+   the review does not count.
 5. **fix.** A refusal, a failed check or `CHANGES` sends the reason to the implementer. After
    3 fixes the next failure sets `blocked` and shows the last reason.
 6. **ready.** Only when check and review passed on the current `HEAD`, and the worktree is

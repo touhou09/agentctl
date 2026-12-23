@@ -461,6 +461,26 @@ fn a_failed_check_goes_back_to_the_implementer() {
 }
 
 #[test]
+fn the_reviewer_has_the_login_but_not_the_personal_instructions() {
+    let lab = Lab::new("codex-home", "");
+    let home = lab.root.join("codex");
+    fs::write(home.join("AGENTS.md"), "personal\n").unwrap();
+    fs::write(home.join("auth.json"), "login\n").unwrap();
+    let probe = r#"test -e "$CODEX_HOME/AGENTS.md" && touch "$FAKE/personal"
+cat "$CODEX_HOME/auth.json" > "$FAKE/login"
+"#;
+    lab.hook("review-1", probe);
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert!(!lab.fake.join("personal").exists());
+    assert_eq!(
+        fs::read_to_string(lab.fake.join("login")).unwrap(),
+        "login\n"
+    );
+    assert_eq!(record["ai_runs"][1]["tokens"]["total"], 57);
+}
+
+#[test]
 fn review_changes_go_back_to_the_implementer() {
     let lab = Lab::new("changes", "");
     lab.hook(

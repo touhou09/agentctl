@@ -874,7 +874,7 @@ fn supervised(
 ) -> Result<(String, Option<String>, ai::Outcome), String> {
     let mut output = String::new();
     let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
-    let outcome = ai::supervise(&argv, dir, seconds, log, |line| {
+    let outcome = ai::supervise(&argv, dir, &[], seconds, log, |line| {
         output.extend(line.map(|line| format!("{line}\n")));
         None
     })?;
