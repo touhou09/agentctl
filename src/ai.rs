@@ -162,8 +162,8 @@ pub fn supervise(
     // ponytail: such an orphan also keeps the reader thread, until it ends.
     let end = Instant::now() + Duration::from_secs(1);
     while open
-        && Instant::now() < end
-        && let Ok(line) = lines.recv_timeout(TICK)
+        && let Some(left) = end.checked_duration_since(Instant::now())
+        && let Ok(line) = lines.recv_timeout(TICK.min(left))
     {
         take(Some(&line));
     }
