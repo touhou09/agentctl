@@ -491,8 +491,9 @@ fn a_plain_login_file_in_the_engine_codex_home_is_kept() {
     let output = lab.agentctl("run").output().unwrap();
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert_eq!(lab.count("review"), 0);
-    let path = home.join("auth.json").display().to_string();
-    assert!(stderr(&output).contains(&path), "{output:?}");
+    // Only the end of the path: git resolves a symlinked temporary directory.
+    let path = "/repo/.git/agentctl/codex/auth.json is not a link";
+    assert!(stderr(&output).contains(path), "{output:?}");
     assert_eq!(
         fs::read_to_string(home.join("auth.json")).unwrap(),
         "new login\n"
