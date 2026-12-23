@@ -1,8 +1,10 @@
-# Engine: one command takes a ticket to the PR; a person merges; the engine closes
+# Engine: one command takes a ticket to the PR; a person or `auto_merge` merges; the engine closes
 
 ```text
 agentctl run <ticket>      start or resume; stops at waiting for merge, done or blocked
-agentctl status <ticket>   prints the record and the live state (in phase merge: the PR); changes nothing;
+                           (with `auto_merge`: merges a mergeable green PR, then closes)
+agentctl status <ticket>   prints the record and the live state (in phase merge: the PR); changes nothing,
+                           never merges;
                            a PR it cannot read gives state `unknown`, the error as the note, exit 1
 agentctl retry <ticket>    after the fix limit or changed acceptance items: fixes 0, items
                            read again, phase implement; keeps the branch and commits; then runs.
@@ -17,12 +19,14 @@ agentctl retry <ticket>    after the fix limit or changed acceptance items: fixe
 ## Steps
 
 ```text
-start -> implement (AI) -> check -> review (other AI) -> ready -> pr -> ci -> merge (person)
+start -> implement (AI) -> check -> review (other AI) -> ready -> pr -> ci -> merge (person, or auto_merge)
               ^__ check fails / review CHANGES / output refused / CI fails (3 fixes) __|
 agentctl run after the merge -> close -> done
 ```
 
-The engine never merges, approves, or enables auto-merge.
+By default the engine never merges. With `"auto_merge"` in `.agentctl.json` it merges in step 9,
+only through `gh pr merge --match-head-commit`. It never approves, never uses `--admin`, and
+never enables GitHub's auto-merge (`--auto`).
 
 1. **start.** Read the ticket. Refuse a `completed` or `canceled` ticket and a ticket without
    a list under an acceptance heading (`Acceptance`, `인수 조건`, `완료 조건`, `확인 방법`).
@@ -44,10 +48,13 @@ The engine never merges, approves, or enables auto-merge.
    answer, and sets phase `check`: if the failure was flaky, `run` checks that commit again.
 3. **check.** Read `.agentctl.json` from the **base commit**, not the worktree. Run each
    command with `sh -c` in the worktree. Only exit codes count. Each command has a time limit.
-4. **review.** Run `codex exec -s read-only`. The answer is `PASS` alone, or `CHANGES` and at
-   least one finding. A finding is a list item: `-`, `*`, or a number with `.` or `)`. Any other
-   answer, `PASS` with a list item included, is not a pass; a plain sentence after `PASS` is. If
-   `HEAD` or `git status` changes during the review, the review does not count.
+4. **review.** Run `codex exec -s read-only` with the engine's own `CODEX_HOME`
+   (`.git/agentctl/codex`), which links only to the user's login, so the reviewer follows the
+   repository's `AGENTS.md` and the engine's prompt, never the user's personal one. The answer
+   is `PASS` alone, or `CHANGES` and at least one finding. A finding is a list item: `-`, `*`,
+   or a number with `.` or `)`. Any other answer, `PASS` with a list item included, is not a
+   pass; a plain sentence after `PASS` is. If `HEAD` or `git status` changes during the review,
+   the review does not count.
 5. **fix.** A refusal, a failed check or `CHANGES` sends the reason to the implementer. After
    3 fixes the next failure sets `blocked` and shows the last reason.
 6. **ready.** Only when check and review passed on the current `HEAD`, and the worktree is
@@ -85,6 +92,19 @@ The engine never merges, approves, or enables auto-merge.
    `blocked`; bring that commit into the worktree, then `retry` (see the command list). Open
    on another base: `blocked`, with both names. Open with checks no longer green: `run` waits
    `poll_seconds` and goes back to phase `ci`, `status` says so in the note. Open: `waiting for merge`, with a note when it conflicts. Closed: `blocked`.
+   **Auto-merge.** Only `run`, and only with `"auto_merge"`: a PR that is open at `head`, on the
+   recorded base, with all checks passed and `mergeable` `MERGEABLE`, gets
+   `gh pr merge <number> --<way> --match-head-commit <head>` (`-R <url>`, no `--delete-branch`).
+   A conflict: no merge, `waiting for merge` with the note. `mergeable` `UNKNOWN` (GitHub is
+   still computing it): read again every `poll_seconds`, then `blocked` at `ci_seconds`. After
+   the command, the engine reads the PR again; its state decides, not the exit code. Merged at
+   `head`: close, below. Still open: `blocked` with the answer of `gh`; `run` tries again. After a
+   kill, `run` reads the PR again, so a merged PR is closed and never merged twice.
+   Just before `gh pr merge` the engine reads the ticket again: when it cannot be read, is
+   `completed` or `canceled`, or its acceptance items changed since start, no merge and
+   `blocked`; set the ticket back, then `run` merges.
+   A branch that requires a merge queue is not supported: `gh pr merge` only adds the PR to the
+   queue, so the engine stops at `blocked`, and a `run` after the merge closes.
    Merged at another commit than `head`, or into another base branch: `blocked`, nothing
    closed. Merged at `head`: read the ticket; set its `state` to `completed`, but leave the file
    as it is (and say so on stderr) when a person canceled it or changed its acceptance items;
@@ -143,6 +163,9 @@ or field takes the default.
 
 Repository file `.agentctl.json`, read at the base commit: `{"checks": ["cargo test"],
 "check_seconds": 600, "public": false, "ci": true}`. Without it the check step is blocked.
+`"auto_merge": "squash"`, `"merge"` or `"rebase"` lets `run` merge (step 9); without it a person
+merges. Another value, or `"auto_merge"` with `"ci": false` (no passed CI to merge on), is an
+error before any write and any AI run.
 
 ## Failure
 

@@ -69,6 +69,7 @@ pr-list) ours=; [ "$STATE" = OPEN ] && [ "$base" = "$BASE" ] && ours=",{\"headRe
   echo "[{\"headRefOid\":\"f00d\",\"isCrossRepository\":true,\"number\":9,\"url\":\"https://github.invalid/fork/r/pull/9\"}$ours]";;
 pr-create) echo OPEN > "$FAKE/pr-state"; echo "$base" > "$FAKE/pr-base"; cp "$body" "$FAKE/pr-body.md"; echo "$url";;
 pr-edit) cp "$body" "$FAKE/pr-body.md"; echo "$url";;
+pr-merge) echo MERGED > "$FAKE/pr-state";;
 pr-view) [ "$STATE" = MERGED ] && tip=$MERGED
   echo "{\"baseRefName\":\"$BASE\",\"headRefOid\":\"$tip\",\"mergeable\":\"$MERGEABLE\",\"state\":\"$STATE\",\"statusCheckRollup\":$CHECKS}";;
 run-list) [ "$commit" = "$tip" ] || RUNS='[]'
@@ -457,6 +458,46 @@ fn a_failed_check_goes_back_to_the_implementer() {
     assert_eq!(record["fixes"], 1);
     let prompt = fs::read_to_string(lab.fake.join("impl-2.prompt")).unwrap();
     assert!(prompt.contains("test ! -e BROKEN"), "{prompt}");
+}
+
+#[test]
+fn the_reviewer_has_the_login_but_not_the_personal_instructions() {
+    let lab = Lab::new("codex-home", "");
+    let home = lab.root.join("codex");
+    fs::write(home.join("AGENTS.md"), "personal\n").unwrap();
+    fs::write(home.join("auth.json"), "login\n").unwrap();
+    let probe = r#"test -e "$CODEX_HOME/AGENTS.md" && touch "$FAKE/personal"
+cat "$CODEX_HOME/auth.json" > "$FAKE/login"
+"#;
+    lab.hook("review-1", probe);
+    let (code, record) = lab.run();
+    assert_eq!(code, 0, "{record:#}");
+    assert!(!lab.fake.join("personal").exists());
+    assert_eq!(
+        fs::read_to_string(lab.fake.join("login")).unwrap(),
+        "login\n"
+    );
+    assert_eq!(record["ai_runs"][1]["tokens"]["total"], 57);
+}
+
+/// A plain `auth.json` in the engine's `CODEX_HOME` may be the only new login: it stays, and
+/// the review stops with its path.
+#[test]
+fn a_plain_login_file_in_the_engine_codex_home_is_kept() {
+    let lab = Lab::new("codex-home-plain", "");
+    let home = lab.repo.join(".git/agentctl/codex");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("auth.json"), "new login\n").unwrap();
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!(lab.count("review"), 0);
+    // Only the end of the path: git resolves a symlinked temporary directory.
+    let path = "/repo/.git/agentctl/codex/auth.json is not a link";
+    assert!(stderr(&output).contains(path), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(home.join("auth.json")).unwrap(),
+        "new login\n"
+    );
 }
 
 #[test]
@@ -1522,4 +1563,188 @@ fn git_does_not_leave_the_lab() {
     let ceiling = fs::read_to_string(lab.fake.join("ceiling")).unwrap();
     let target = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
     assert_eq!(Path::new(&ceiling), target);
+}
+
+/// With `auto_merge`, `run` merges only an open PR at the reviewed head, on the recorded base,
+/// with green checks, that GitHub can merge; `status` never merges.
+#[test]
+fn auto_merge_merges_only_an_open_green_mergeable_pr_at_its_head() {
+    let lab = Lab::new("auto-merge", "");
+    lab.settings(r#""auto_merge": "squash""#);
+    lab.gh("pr-view.sh", "MERGEABLE=CONFLICTING\n");
+    let output = lab.agentctl("run").output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(stderr(&output).contains("conflicts"), "{output:?}");
+    fs::remove_file(lab.fake.join("pr-view.sh")).unwrap();
+    assert_eq!(lab.status()["state"], "waiting for merge");
+
+    lab.gh(
+        "pr-view.sh",
+        "tip=0123456789012345678901234567890123456789\n",
+    );
+    assert!(blocked(&lab.run().1).contains("0123456789"));
+    fs::remove_file(lab.fake.join("pr-view.sh")).unwrap();
+    lab.gh("pr-base", "release");
+    assert!(blocked(&lab.run().1).contains("release"));
+    lab.gh("pr-base", "main");
+    lab.gh("checks.json", &format!("[{}]", check("test", "QUEUED", "")));
+    lab.config(r#""ci_seconds": 1,"#);
+    assert!(blocked(&lab.run().1).contains("did not finish"));
+    fs::remove_file(lab.fake.join("checks.json")).unwrap();
+    // GitHub has not computed whether the PR can merge: read again up to `ci_seconds`.
+    lab.gh("pr-view.sh", "MERGEABLE=UNKNOWN\n");
+    let (code, record) = lab.run();
+    assert_eq!((code, record["phase"].as_str()), (1, Some("merge")));
+    assert!(blocked(&record).contains("computed"), "{record:#}");
+    assert_eq!(lab.count("pr-merge"), 0);
+
+    let once = "[ -f \"$FAKE/computed\" ] || { touch \"$FAKE/computed\"; MERGEABLE=UNKNOWN; }\n";
+    lab.gh("pr-view.sh", once);
+    let (code, record) = lab.run();
+    assert_eq!(
+        (code, record["state"].as_str()),
+        (0, Some("done")),
+        "{record:#}"
+    );
+    assert_eq!(lab.count("pr-merge"), 1);
+    assert!(!lab.worktree().exists());
+    assert!(
+        fs::read_to_string(lab.ticket())
+            .unwrap()
+            .contains("state: \"completed\"")
+    );
+    let log = fs::read_to_string(lab.fake.join("gh.log")).unwrap();
+    let head = record["head"].as_str().unwrap();
+    let remote = lab.remote().display().to_string();
+    let call = format!("pr merge -R {remote} 1 --squash --match-head-commit {head}");
+    assert!(log.contains(&call), "{log}");
+    let forbidden = ["--auto", "--admin", "--delete-branch", "--approve"];
+    assert!(
+        !log.split_whitespace().any(|w| forbidden.contains(&w)),
+        "{log}"
+    );
+}
+
+/// The PR state after `gh pr merge` decides, not its exit code.
+#[test]
+fn a_merge_error_blocks_an_open_pr_and_closes_a_merged_one() {
+    let lab = Lab::new("auto-merge-error", "");
+    lab.settings(r#""auto_merge": "rebase""#);
+    lab.gh(
+        "pr-merge.sh",
+        "echo 'the base branch policy prohibits the merge' >&2; exit 1\n",
+    );
+    let (code, record) = lab.run();
+    assert_eq!((code, record["phase"].as_str()), (1, Some("merge")));
+    assert!(blocked(&record).contains("policy prohibits"), "{record:#}");
+    assert!(lab.worktree().exists());
+
+    let lost = "echo MERGED > \"$FAKE/pr-state\"; echo 'HTTP 502: Bad Gateway' >&2; exit 1\n";
+    lab.gh("pr-merge.sh", lost);
+    let (code, record) = lab.run();
+    assert_eq!(
+        (code, record["state"].as_str()),
+        (0, Some("done")),
+        "{record:#}"
+    );
+    assert_eq!(lab.count("pr-merge"), 2);
+    assert!(!lab.worktree().exists());
+    let log = fs::read_to_string(lab.fake.join("gh.log")).unwrap();
+    assert!(log.contains(" --rebase --match-head-commit "), "{log}");
+}
+
+#[test]
+fn an_unknown_auto_merge_or_one_without_ci_is_refused_before_any_write() {
+    for (name, fields) in [
+        ("auto-merge-bad", r#""auto_merge": "fast""#),
+        ("auto-merge-no-ci", r#""auto_merge": "squash", "ci": false"#),
+    ] {
+        let lab = Lab::new(name, "");
+        lab.settings(fields);
+        let output = lab.agentctl("run").output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(stderr(&output).contains("auto_merge"), "{output:?}");
+        assert!(!lab.worktree().exists() && lab.count("impl") == 0);
+        assert!(
+            fs::read_to_string(lab.ticket())
+                .unwrap()
+                .contains("state: todo")
+        );
+    }
+}
+
+/// With `auto_merge`, a ticket that a person canceled or whose items they changed while CI ran
+/// is not merged: `blocked`, until they set it back and `run` again. A quoted state and a
+/// changed line under an item count too.
+#[test]
+fn auto_merge_does_not_merge_a_canceled_or_changed_ticket() {
+    for (name, word, before, change, back) in [
+        (
+            "auto-merge-canceled",
+            "canceled",
+            "",
+            r"s/^state: .*/state: canceled/",
+            r#"s/^state: .*/state: "started"/"#,
+        ),
+        (
+            "auto-merge-quoted",
+            "canceled",
+            "",
+            r"s/^state: .*/state: \x27canceled\x27/",
+            r#"s/^state: .*/state: "started"/"#,
+        ),
+        (
+            "auto-merge-changed",
+            "changed",
+            "",
+            r"s/greet exits 0$/greet exits 0 at once/",
+            r"s/ at once$//",
+        ),
+        (
+            "auto-merge-continued",
+            "changed",
+            r"s/greet exits 0$/greet exits 0\n  and quietly\n  - in one second/",
+            r"s/in one second$/in two seconds/",
+            r"s/in two seconds$/in one second/",
+        ),
+    ] {
+        let lab = Lab::new(name, "");
+        lab.settings(r#""auto_merge": "squash""#);
+        let edit = |rule: &str| {
+            let mut perl = lab.command("perl");
+            perl.args(["-pi", "-e", rule]).arg(lab.ticket());
+            assert!(perl.status().unwrap().success());
+        };
+        edit(before);
+        let ticket = lab.ticket().display().to_string();
+        lab.gh(
+            "pr-view-1.sh",
+            &format!("perl -pi -e '{change}' '{ticket}'\n"),
+        );
+        for _ in 0..2 {
+            let (code, record) = lab.run();
+            assert_eq!((code, record["phase"].as_str()), (1, Some("merge")));
+            let reason = blocked(&record);
+            assert!(reason.contains(word), "{record:#}");
+            assert!(reason.contains("agentctl run DEMO-1"), "{record:#}");
+            assert_eq!(lab.count("pr-merge"), 0);
+        }
+        edit(back);
+        let (code, record) = lab.run();
+        assert_eq!(
+            (code, record["state"].as_str()),
+            (0, Some("done")),
+            "{record:#}"
+        );
+        if name == "auto-merge-continued" {
+            let item = "greet exits 0 and quietly - in one second";
+            assert_eq!(record["criteria"][1], item, "{record:#}");
+        }
+        assert_eq!(lab.count("pr-merge"), 1);
+        assert!(
+            fs::read_to_string(lab.ticket())
+                .unwrap()
+                .contains("state: \"completed\"")
+        );
+    }
 }

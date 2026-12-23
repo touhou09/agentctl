@@ -78,11 +78,12 @@ pub struct Outcome {
     pub seconds: f64,
 }
 
-/// Runs `argv` in `dir`. Each stdout line, and `None` on each quiet tick, goes
+/// Runs `argv` in `dir`, with `env` added. Each stdout line, and `None` on each quiet tick, goes
 /// to `watch`; a reason from it stops the process group, like passing `max_seconds`.
 pub fn supervise(
     argv: &[String],
     dir: &Path,
+    env: &[(&str, &Path)],
     max_seconds: u64,
     log: &Path,
     mut watch: impl FnMut(Option<&str>) -> Option<String>,
@@ -95,6 +96,7 @@ pub fn supervise(
     command
         .args(["-e", SUPERVISOR, "--"])
         .args(argv)
+        .envs(env.iter().copied())
         .current_dir(dir);
     for (key, _) in std::env::vars_os() {
         let key = key.to_string_lossy().into_owned();
@@ -243,7 +245,7 @@ pub fn implement(
             .map(|u| keys.iter().map(|k| number(u, k)).sum::<u64>())
             .sum()
     };
-    let outcome = supervise(&argv, dir, agent.max_seconds, log, |line| {
+    let outcome = supervise(&argv, dir, &[], agent.max_seconds, log, |line| {
         let event: Value = serde_json::from_str(line?).ok()?;
         let message = &event["message"];
         match event["type"].as_str() {
@@ -300,8 +302,9 @@ pub fn implement(
 }
 
 /// `codex exec` in a read-only sandbox, without the user's configuration: an MCP server from it
-/// can write into the worktree outside the sandbox. Its stdout has no running token count, so the engine
-/// reads the session file that codex keeps under `$CODEX_HOME/sessions`.
+/// can write into the worktree outside the sandbox. Its `CODEX_HOME` is the engine's own, so it
+/// does not read the user's `AGENTS.md` either. Its stdout has no running token count, so the
+/// engine reads the session file that codex keeps under `$CODEX_HOME/sessions`.
 pub fn review(
     agent: &Agent,
     dir: &Path,
@@ -326,7 +329,9 @@ pub fn review(
     let (mut thread, mut session, mut text) = (String::new(), None, String::new());
     let mut done = false;
     let (mut used, mut models, mut last_read) = (Value::Null, BTreeSet::new(), None::<Instant>);
-    let outcome = supervise(&argv, dir, agent.max_seconds, log, |line| {
+    let home = engine_codex_home(log)?;
+    let env = [("CODEX_HOME", home.as_path())];
+    let outcome = supervise(&argv, dir, &env, agent.max_seconds, log, |line| {
         if let Some(event) = line.and_then(|line| serde_json::from_str::<Value>(line).ok()) {
             if let Some(id) = event["thread_id"].as_str() {
                 thread = id.to_owned();
@@ -340,13 +345,13 @@ pub fn review(
             done |= event["type"] == "turn.completed";
         } else if last_read.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
             last_read = Some(Instant::now());
-            (used, models) = read_session(&thread, &mut session);
+            (used, models) = read_session(&home, &thread, &mut session);
             let total = number(&used, "total_tokens");
             return (total > limit).then(|| format!("token limit of {limit} (used {total})"));
         }
         None
     })?;
-    (used, models) = read_session(&thread, &mut session);
+    (used, models) = read_session(&home, &thread, &mut session);
     let tokens = (!used.is_null()).then(|| {
         json!({"input": number(&used, "input_tokens"),
         "cache_read": number(&used, "cached_input_tokens"),
@@ -364,9 +369,13 @@ pub fn review(
 }
 
 /// The last token count and the models in the session file of `thread`, once it exists.
-fn read_session(thread: &str, session: &mut Option<PathBuf>) -> (Value, BTreeSet<String>) {
+fn read_session(
+    home: &Path,
+    thread: &str,
+    session: &mut Option<PathBuf>,
+) -> (Value, BTreeSet<String>) {
     if session.is_none() && !thread.is_empty() {
-        *session = find_session(&codex_home().join("sessions"), thread);
+        *session = find_session(&home.join("sessions"), thread);
     }
     let (mut used, mut models) = (Value::Null, BTreeSet::new());
     let text = session
@@ -384,6 +393,31 @@ fn read_session(thread: &str, session: &mut Option<PathBuf>) -> (Value, BTreeSet
         }
     }
     (used, models)
+}
+
+/// `codex` next to the record: links to the user's login and its lock and nothing else, so a
+/// token refresh writes the one login file, under the one lock (codex puts `auth.json.lock` next
+/// to the file the link names). A plain `auth.json` there stops the run and stays.
+fn engine_codex_home(log: &Path) -> Result<PathBuf, String> {
+    let home = log.with_file_name("codex");
+    fs::create_dir_all(&home).map_err(|e| format!("cannot create {}: {e}", home.display()))?;
+    for name in ["auth.json", "auth.lock"] {
+        let (target, link) = (codex_home().join(name), home.join(name));
+        let plain = fs::symlink_metadata(&link).is_ok_and(|m| !m.file_type().is_symlink());
+        if name == "auth.json" && plain {
+            return Err(format!(
+                "{} is not a link and may hold the only current login: keep the newer of it and {}, delete it, then run again",
+                link.display(),
+                target.display()
+            ));
+        }
+        if !fs::read_link(&link).is_ok_and(|found| found == target) {
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link)
+                .map_err(|e| format!("cannot link {}: {e}", link.display()))?;
+        }
+    }
+    Ok(home)
 }
 
 fn codex_home() -> PathBuf {
