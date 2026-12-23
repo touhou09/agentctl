@@ -119,18 +119,20 @@ pub fn supervise(
         }
     });
     let start = Instant::now();
-    let (mut open, mut stopped, mut exited) = (true, None, None);
+    let limit = max_seconds.map(Duration::from_secs);
+    let (mut open, mut stopped) = (true, None);
     let mut take = |line: Option<&str>| {
         if let (Some(line), Ok(log)) = (line, &mut log) {
             let _ = writeln!(log, "{line}");
         }
         watch(line);
     };
-    // ponytail: an orphan that keeps stdout open also keeps the reader thread; it ends with the
-    // orphan.
     let status = loop {
+        let wait = limit.map_or(TICK, |limit| {
+            TICK.min(limit.saturating_sub(start.elapsed()))
+        });
         let line = if open {
-            match lines.recv_timeout(TICK) {
+            match lines.recv_timeout(wait) {
                 Ok(line) => Some(line),
                 Err(RecvTimeoutError::Disconnected) => {
                     open = false;
@@ -139,34 +141,36 @@ pub fn supervise(
                 Err(RecvTimeoutError::Timeout) => None,
             }
         } else {
-            thread::sleep(TICK);
+            thread::sleep(wait);
             None
         };
         take(line.as_deref());
-        // One tick after the supervisor ended, what it wrote is here, even when an orphan in
-        // another session keeps stdout open and no EOF comes.
-        if let Some(status) = exited {
-            lines.try_iter().for_each(|line| take(Some(&line)));
+        if let Some(status) = child.try_wait().transpose() {
             break status;
         }
-        exited = child.try_wait().transpose();
-        if exited.is_none()
-            && let Some(max) = max_seconds.filter(|max| start.elapsed() > Duration::from_secs(*max))
-        {
+        if let Some(limit) = limit.filter(|limit| start.elapsed() >= *limit) {
             let _ = Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
-            stopped = Some(format!("time limit of {max} s"));
+            stopped = Some(format!("time limit of {} s", limit.as_secs()));
             break child.wait();
         }
-        if !open && let Some(status) = exited {
-            break status;
-        }
     };
+    let seconds = (start.elapsed().as_secs_f64() * 10.0).round() / 10.0;
+    // What the command wrote is in the pipe when it ends: read it up to EOF or a quiet tick. An
+    // orphan in another session can keep stdout open and keep writing, so stop after 1 s.
+    // ponytail: such an orphan also keeps the reader thread, until it ends.
+    let end = Instant::now() + Duration::from_secs(1);
+    while open
+        && Instant::now() < end
+        && let Ok(line) = lines.recv_timeout(TICK)
+    {
+        take(Some(&line));
+    }
     Ok(Outcome {
         exit: status.map_err(|e| e.to_string())?.code(),
         stopped,
-        seconds: (start.elapsed().as_secs_f64() * 10.0).round() / 10.0,
+        seconds,
     })
 }
 
